@@ -456,7 +456,7 @@ fn build_fuzzy_snippet(text: &str, query_terms: &[String]) -> Option<String> {
 
     let mut out = String::new();
     if win_start > 0 {
-        out.push_str("…");
+        out.push('…');
     }
     let mut cursor = win_start;
     for (s, e) in matched_ranges {
@@ -477,7 +477,7 @@ fn build_fuzzy_snippet(text: &str, query_terms: &[String]) -> Option<String> {
         out.push_str(&escape_html(&clean[cursor..win_end]));
     }
     if win_end < clean.len() {
-        out.push_str("…");
+        out.push('…');
     }
     Some(out)
 }

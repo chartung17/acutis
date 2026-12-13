@@ -276,4 +276,215 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn gmail_query_parser_handles_operators_quotes_and_dates() {
+        use crate::search::query::parse_gmail_query;
+
+        let parsed = parse_gmail_query(
+            r#"from:elena@linear.app to:alex subject:"Q4 Review" "SQLite WAL" has:attachment is:unread before:2026-12-31 after:2026-01-01 urgent"#,
+        );
+        assert_eq!(parsed.from_terms, vec!["elena@linear.app"]);
+        assert_eq!(parsed.to_terms, vec!["alex"]);
+        assert_eq!(parsed.subject_terms, vec!["Q4 Review"]);
+        assert_eq!(parsed.exact_phrases, vec!["SQLite WAL"]);
+        assert_eq!(parsed.free_terms, vec!["urgent"]);
+        assert_eq!(parsed.has_attachments, Some(true));
+        assert_eq!(parsed.is_read, Some(false));
+        assert!(parsed.before_ts.is_some());
+        assert!(parsed.after_ts.is_some());
+        assert!(parsed.before_ts.unwrap() > parsed.after_ts.unwrap());
+
+        // Invalid date strings are ignored without panicking
+        let invalid = parse_gmail_query("before:not-a-date is:starred");
+        assert!(invalid.before_ts.is_none());
+        assert_eq!(invalid.is_starred, Some(true));
+    }
+
+    #[test]
+    fn crash_recovery_reindexing_does_not_duplicate_documents() {
+        let (_dir, db, search) = setup_test_env(100);
+
+        // Simulate a crash after Tantivy commit but before SQLite flipped needs_index = 0
+        {
+            let conn = db.conn().unwrap();
+            conn.execute("UPDATE messages SET needs_index = 1 WHERE id = 1", [])
+                .unwrap();
+        }
+        let reindexed = drain_all_pending(&db, &search).unwrap();
+        assert_eq!(reindexed, 1);
+
+        let res = execute_search(
+            &db,
+            &search,
+            &SearchQueryRequest {
+                query: r#""ACUTIS-1""#.to_string(),
+                account_id: None,
+                folder_id: None,
+                threaded: false,
+                sort: vec![],
+                limit: 20,
+            },
+        )
+        .unwrap();
+        let matches_for_1 = res.items.iter().filter(|m| m.id == 1).count();
+        assert_eq!(matches_for_1, 1, "Idempotent re-indexing must not duplicate Tantivy hits");
+    }
+
+    #[test]
+    fn mutations_never_dirty_tantivy_and_delete_moves_to_trash_then_soft_deletes() {
+        let (_dir, db, search) = setup_test_env(120);
+
+        let inbox_msg_id: i64 = {
+            let conn = db.conn().unwrap();
+            conn.query_row(
+                "SELECT m.id FROM messages m
+                 JOIN folders f ON f.id = m.folder_id
+                 WHERE f.role = 'inbox' LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        {
+            let mut conn = db.conn().unwrap();
+            queries::set_messages_starred(&mut conn, &[inbox_msg_id], true).unwrap();
+            queries::archive_messages(&mut conn, &[inbox_msg_id]).unwrap();
+
+            let role: String = conn
+                .query_row(
+                    "SELECT f.role FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
+                    [inbox_msg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(role, "archive");
+
+            // First delete moves message to Trash
+            queries::delete_messages(&mut conn, &[inbox_msg_id]).unwrap();
+            let (role_after_del, is_deleted): (String, i64) = conn
+                .query_row(
+                    "SELECT f.role, m.is_deleted FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
+                    [inbox_msg_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(role_after_del, "trash");
+            assert_eq!(is_deleted, 0);
+
+            // Second delete from Trash soft-deletes it
+            queries::delete_messages(&mut conn, &[inbox_msg_id]).unwrap();
+            let is_deleted_2: i64 = conn
+                .query_row(
+                    "SELECT is_deleted FROM messages WHERE id = ?1",
+                    [inbox_msg_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(is_deleted_2, 1);
+
+            // Mutable operations must NEVER flip needs_index back to 1
+            let status = queries::get_index_status(&conn).unwrap();
+            assert_eq!(status.pending_index, 0);
+        }
+
+        // Two-step search must exclude soft-deleted message even though Tantivy still holds it
+        let res = execute_search(
+            &db,
+            &search,
+            &SearchQueryRequest {
+                query: format!(r#""ACUTIS-{inbox_msg_id}""#),
+                account_id: None,
+                folder_id: None,
+                threaded: false,
+                sort: vec![],
+                limit: 20,
+            },
+        )
+        .unwrap();
+        assert!(res.items.iter().all(|m| m.id != inbox_msg_id));
+    }
+
+    #[test]
+    fn account_scoped_search_and_drafts_and_autocomplete() {
+        use crate::models::DraftInput;
+
+        let (_dir, db, search) = setup_test_env(150);
+
+        // Account-scoped search only returns messages belonging to account 1
+        let scoped = execute_search(
+            &db,
+            &search,
+            &SearchQueryRequest {
+                query: "Alex".to_string(),
+                account_id: Some(1),
+                folder_id: None,
+                threaded: false,
+                sort: vec![],
+                limit: 50,
+            },
+        )
+        .unwrap();
+        assert!(!scoped.items.is_empty());
+        assert!(scoped.items.iter().all(|m| m.account_id == 1));
+
+        let conn = db.conn().unwrap();
+
+        // Drafts insert -> update -> list -> delete
+        let created = queries::save_draft(
+            &conn,
+            &DraftInput {
+                id: None,
+                account_id: 1,
+                reply_to_message_id: None,
+                mode: "new".to_string(),
+                to_addrs: "elena.rostova@linear.app".to_string(),
+                cc_addrs: "".to_string(),
+                bcc_addrs: "".to_string(),
+                subject: "Draft v1".to_string(),
+                body_html: "<p>Hello</p>".to_string(),
+                body_text: "Hello".to_string(),
+                attachments_json: "[]".to_string(),
+            },
+        )
+        .unwrap();
+
+        let updated = queries::save_draft(
+            &conn,
+            &DraftInput {
+                id: Some(created.id),
+                account_id: 1,
+                reply_to_message_id: None,
+                mode: "new".to_string(),
+                to_addrs: "elena.rostova@linear.app".to_string(),
+                cc_addrs: "team@acutis.dev".to_string(),
+                bcc_addrs: "".to_string(),
+                subject: "Draft v2".to_string(),
+                body_html: "<p>Updated</p>".to_string(),
+                body_text: "Updated".to_string(),
+                attachments_json: "[]".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.subject, "Draft v2");
+
+        let drafts = queries::list_drafts(&conn, Some(1)).unwrap();
+        assert_eq!(drafts.len(), 1);
+
+        queries::delete_draft(&conn, created.id).unwrap();
+        assert!(queries::list_drafts(&conn, Some(1)).unwrap().is_empty());
+
+        // Address autocomplete from local SQLite history
+        let suggestions = queries::autocomplete_addresses(&conn, "acutis.dev", 5).unwrap();
+        assert!(!suggestions.is_empty());
+        assert!(suggestions
+            .iter()
+            .all(|s| s.email.contains("acutis.dev") || s.name.to_lowercase().contains("acutis")));
+
+        // NotFound error on missing message ID
+        let err = queries::get_message_detail(&conn, 999_999);
+        assert!(matches!(err, Err(crate::error::AppError::NotFound(_))));
+    }
 }

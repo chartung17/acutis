@@ -74,8 +74,17 @@ const ATTACHMENTS: &[(&str, &str, i64)] = &[
     ("notes.md", "text/markdown", 14_200),
 ];
 
-/// Ensures the default demo accounts and folders exist. Returns (account_id, inbox_id, archive_id, sent_id, trash_id) per account.
-pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<(i64, String, i64, i64, i64, i64)>> {
+pub struct SeedAccountFolders {
+    pub account_id: i64,
+    pub email: String,
+    pub inbox_id: i64,
+    pub archive_id: i64,
+    pub sent_id: i64,
+    pub trash_id: i64,
+}
+
+/// Ensures the default demo accounts and folders exist.
+pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccountFolders>> {
     let existing: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
     let now = chrono::Utc::now().timestamp();
 
@@ -153,14 +162,14 @@ pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<(i64, Str
                 |r| r.get(0),
             )?)
         };
-        result.push((
-            aid,
+        result.push(SeedAccountFolders {
+            account_id: aid,
             email,
-            get_folder("inbox")?,
-            get_folder("archive")?,
-            get_folder("sent")?,
-            get_folder("trash")?,
-        ));
+            inbox_id: get_folder("inbox")?,
+            archive_id: get_folder("archive")?,
+            sent_id: get_folder("sent")?,
+            trash_id: get_folder("trash")?,
+        });
     }
 
     Ok(result)
@@ -205,8 +214,14 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
 
         while created < count {
             let acc_idx = rng.gen_range(0..accounts.len());
-            let (account_id, ref account_email, inbox_id, archive_id, sent_id, trash_id) =
-                accounts[acc_idx];
+            let SeedAccountFolders {
+                account_id,
+                email: ref account_email,
+                inbox_id,
+                archive_id,
+                sent_id,
+                trash_id,
+            } = accounts[acc_idx];
 
             let roll: u8 = rng.gen_range(0..100);
             let folder_id = if roll < 68 {
@@ -243,9 +258,7 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
                     SENDERS[rng.gen_range(0..SENDERS.len())]
                 };
 
-                let subject = if step == 0 {
-                    format!("{topic_subject} [#{seq}]")
-                } else if topic_subject.starts_with("Re:") {
+                let subject = if step == 0 || topic_subject.starts_with("Re:") {
                     format!("{topic_subject} [#{seq}]")
                 } else {
                     format!("Re: {topic_subject} [#{seq}]")
