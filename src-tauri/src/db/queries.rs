@@ -520,13 +520,17 @@ fn get_attachments(conn: &Connection, message_id: i64) -> AppResult<Vec<Attachme
     )?;
     let rows = stmt
         .query_map([message_id], |row| {
+            let raw_name: String = row.get(2)?;
+            let safe_name = crate::security::sanitize_attachment_filename(&raw_name);
+            let is_high_risk = crate::security::is_high_risk_attachment(&safe_name);
             Ok(AttachmentInfo {
                 id: row.get(0)?,
                 message_id: row.get(1)?,
-                filename: row.get(2)?,
+                filename: safe_name,
                 content_type: row.get(3)?,
                 size_bytes: row.get(4)?,
                 is_inline: row.get::<_, i64>(5)? != 0,
+                is_high_risk,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

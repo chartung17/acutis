@@ -9,6 +9,7 @@ use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::Connection;
 
 use crate::error::AppResult;
+use crate::security;
 
 pub type DbPool = Pool<SqliteConnectionManager>;
 
@@ -22,7 +23,7 @@ pub struct Database {
 impl Database {
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            security::create_private_dir(parent)?;
         }
 
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {
@@ -39,6 +40,19 @@ impl Database {
             let conn = pool.get()?;
             conn.execute_batch(SCHEMA_SQL)?;
         }
+
+        // Restrict SQLite DB + WAL/SHM files to owner-only (0600 on Unix)
+        security::restrict_file_permissions(path)?;
+        let wal_path = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("acutis.db")
+        ));
+        let shm_path = path.with_file_name(format!(
+            "{}-shm",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("acutis.db")
+        ));
+        security::restrict_file_permissions(&wal_path)?;
+        security::restrict_file_permissions(&shm_path)?;
 
         Ok(Self { pool })
     }

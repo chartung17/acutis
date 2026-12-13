@@ -1,15 +1,73 @@
 import DOMPurify from "dompurify";
 import type { ThemeMode } from "../types/mail";
 
+export interface ExtractedLink {
+  href: string;
+  text: string;
+  host: string;
+  isSpoofed: boolean;
+  claimedHost: string | null;
+}
+
 export interface SanitizedEmailResult {
   srcDoc: string;
   blockedImageCount: number;
+  links: ExtractedLink[];
+}
+
+const ALLOWED_SCHEMES = new Set(["http:", "https:", "mailto:"]);
+
+/**
+ * Validates that a URL uses an allowed external scheme (`http:`, `https:`, or `mailto:`).
+ * Rejects `javascript:`, `file:`, `data:`, `vbscript:`, etc.
+ */
+export function isAllowedExternalUrl(rawHref: string): boolean {
+  const trimmed = rawHref.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return ALLOWED_SCHEMES.has(parsed.protocol.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function normalizeHost(host: string): string {
+  return host.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
 }
 
 /**
- * Sanitizes HTML email content with DOMPurify and blocks remote images / tracking pixels
- * by default unless `allowRemoteImages` is true. Returns a complete `srcDoc` suitable for
- * rendering inside a sandboxed `<iframe>`.
+ * Detects whether visible link text looks like a URL or domain name that differs
+ * from the actual `href` destination host (phishing / link spoofing).
+ */
+function detectClaimedHost(visibleText: string): string | null {
+  const trimmed = visibleText.trim();
+  if (!trimmed) return null;
+
+  // Case 1: visible text starts with http(s)://
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return normalizeHost(new URL(trimmed).hostname);
+    } catch {
+      return null;
+    }
+  }
+
+  // Case 2: visible text looks like a bare domain/path (e.g. "paypal.com/verify")
+  const domainMatch = trimmed.match(
+    /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?:[/:?#].*)?$/i
+  );
+  if (domainMatch) {
+    return normalizeHost(domainMatch[1]);
+  }
+
+  return null;
+}
+
+/**
+ * Sanitizes HTML email content with DOMPurify, strips remote stylesheets/fonts/media/embeds,
+ * blocks remote images / tracking pixels by default, validates link schemes, and flags
+ * spoofed domain mismatches. Returns a complete `srcDoc` for a strictly sandboxed `<iframe>`.
  */
 export function buildSanitizedEmailSrcDoc(
   rawHtml: string,
@@ -18,26 +76,102 @@ export function buildSanitizedEmailSrcDoc(
 ): SanitizedEmailResult {
   const clean = DOMPurify.sanitize(rawHtml, {
     USE_PROFILES: { html: true },
-    FORBID_TAGS: ["script", "iframe", "object", "embed", "form", "input", "button", "meta", "base"],
-    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus"],
-    ADD_ATTR: ["target"],
+    FORBID_TAGS: [
+      "script",
+      "iframe",
+      "object",
+      "embed",
+      "applet",
+      "form",
+      "input",
+      "button",
+      "meta",
+      "base",
+      "link",
+      "style",
+      "audio",
+      "video",
+      "source",
+      "track",
+      "svg",
+      "math",
+    ],
+    FORBID_ATTR: [
+      "onerror",
+      "onload",
+      "onclick",
+      "onmouseover",
+      "onfocus",
+      "formaction",
+      "xlink:href",
+    ],
   });
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(clean, "text/html");
   let blockedImageCount = 0;
+  const links: ExtractedLink[] = [];
+  const seenHrefs = new Set<string>();
 
-  // Enforce safe external links
+  // Validate links, add hover destination tooltip, and flag domain spoofing
   doc.querySelectorAll("a").forEach((anchor) => {
-    anchor.setAttribute("target", "_blank");
+    const rawHref = (anchor.getAttribute("href") ?? "").trim();
+    if (!isAllowedExternalUrl(rawHref)) {
+      anchor.removeAttribute("href");
+      anchor.setAttribute("title", "Blocked unsafe link");
+      return;
+    }
+
+    const parsed = new URL(rawHref);
+    const actualHost =
+      parsed.protocol === "mailto:"
+        ? parsed.pathname
+        : normalizeHost(parsed.hostname);
+    const visibleText = (anchor.textContent ?? "").trim();
+    const claimedHost =
+      parsed.protocol === "mailto:" ? null : detectClaimedHost(visibleText);
+    const isSpoofed = Boolean(
+      claimedHost && actualHost && claimedHost !== actualHost
+    );
+
+    anchor.setAttribute(
+      "title",
+      isSpoofed
+        ? `WARNING: Destination mismatch — actually links to ${rawHref}`
+        : `Destination: ${rawHref}`
+    );
     anchor.setAttribute("rel", "noopener noreferrer");
+
+    if (isSpoofed) {
+      const badge = doc.createElement("span");
+      badge.textContent = ` [⚠ links to ${actualHost}]`;
+      badge.setAttribute(
+        "style",
+        "color:#dc2626;font-weight:600;font-size:11px;background:#fef2f2;padding:1px 4px;border-radius:3px;margin-left:3px;"
+      );
+      anchor.insertAdjacentElement("afterend", badge);
+    }
+
+    if (!seenHrefs.has(rawHref)) {
+      seenHrefs.add(rawHref);
+      links.push({
+        href: rawHref,
+        text: visibleText || rawHref,
+        host: actualHost,
+        isSpoofed,
+        claimedHost,
+      });
+    }
   });
 
   if (!allowRemoteImages) {
     doc.querySelectorAll("img").forEach((img) => {
-      const src = img.getAttribute("src") ?? "";
-      const srcset = img.getAttribute("srcset") ?? "";
-      if (/^https?:\/\//i.test(src) || /https?:\/\//i.test(srcset)) {
+      const src = (img.getAttribute("src") ?? "").trim();
+      const srcset = (img.getAttribute("srcset") ?? "").trim();
+      if (
+        /^(?:https?:)?\/\//i.test(src) ||
+        /(?:https?:)?\/\//i.test(srcset)
+      ) {
         blockedImageCount += 1;
         img.removeAttribute("src");
         img.removeAttribute("srcset");
@@ -49,15 +183,22 @@ export function buildSanitizedEmailSrcDoc(
       }
     });
 
-    // Strip remote background-image urls in inline styles
+    // Strip remote CSS url(...) and @import in inline styles
     doc.querySelectorAll("[style]").forEach((el) => {
       const style = el.getAttribute("style") ?? "";
-      if (/url\(\s*['"]?https?:\/\//i.test(style)) {
+      let nextStyle = style;
+      if (/url\(\s*['"]?(?:https?:)?\/\//i.test(nextStyle)) {
         blockedImageCount += 1;
-        el.setAttribute(
-          "style",
-          style.replace(/url\(\s*['"]?https?:\/\/[^)]+\)/gi, "none")
+        nextStyle = nextStyle.replace(
+          /url\(\s*['"]?(?:https?:)?\/\/[^)]+\)/gi,
+          "none"
         );
+      }
+      if (/@import/i.test(nextStyle)) {
+        nextStyle = nextStyle.replace(/@import[^;]*;?/gi, "");
+      }
+      if (nextStyle !== style) {
+        el.setAttribute("style", nextStyle);
       }
     });
   }
@@ -71,7 +212,6 @@ export function buildSanitizedEmailSrcDoc(
           color-scheme: dark;
         }
         a { color: #60a5fa; }
-        /* Soften hardcoded white-background email cards when user keeps dark mode active */
         body > div[style*="background: #ffffff"],
         body > div[style*="background:#ffffff"],
         body > div[style*="background-color: #ffffff"] {
@@ -92,13 +232,15 @@ export function buildSanitizedEmailSrcDoc(
         a { color: #2563eb; }
       `;
 
-  const cspImgSrc = allowRemoteImages ? "img-src https: http: data: blob:;" : "img-src data:;";
+  const cspImgSrc = allowRemoteImages
+    ? "img-src https: http: data: blob:;"
+    : "img-src data:;";
 
   const srcDoc = `<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; ${cspImgSrc}" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; ${cspImgSrc}" />
     <style>
       * { box-sizing: border-box; }
       html, body {
@@ -123,7 +265,7 @@ export function buildSanitizedEmailSrcDoc(
   <body>${doc.body.innerHTML}</body>
 </html>`;
 
-  return { srcDoc, blockedImageCount };
+  return { srcDoc, blockedImageCount, links };
 }
 
 /**

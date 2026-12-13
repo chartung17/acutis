@@ -1,41 +1,68 @@
 import { describe, expect, it } from "vitest";
 import {
   buildSanitizedEmailSrcDoc,
+  isAllowedExternalUrl,
   sanitizeSnippetHtml,
 } from "./sanitize";
 
+describe("isAllowedExternalUrl", () => {
+  it("allows only http, https, and mailto schemes", () => {
+    expect(isAllowedExternalUrl("https://acutis.dev")).toBe(true);
+    expect(isAllowedExternalUrl("http://example.com")).toBe(true);
+    expect(isAllowedExternalUrl("mailto:alex@acutis.dev")).toBe(true);
+
+    expect(isAllowedExternalUrl("javascript:alert(1)")).toBe(false);
+    expect(isAllowedExternalUrl("file:///etc/passwd")).toBe(false);
+    expect(isAllowedExternalUrl("data:text/html,<b>hi</b>")).toBe(false);
+    expect(isAllowedExternalUrl("vbscript:msgbox(1)")).toBe(false);
+  });
+});
+
 describe("buildSanitizedEmailSrcDoc", () => {
-  it("strips scripts, iframes, and inline event handlers", () => {
+  it("strips scripts, iframes, stylesheets, links, media, and inline event handlers", () => {
     const dirty = `
       <div>
+        <link rel="stylesheet" href="https://tracker.example/style.css" />
+        <style>@import url('https://tracker.example/font.css');</style>
         <script>alert("xss")</script>
         <iframe src="https://evil.example"></iframe>
+        <object data="https://evil.example/exploit.swf"></object>
         <p onclick="steal()">Hello</p>
         <a href="https://acutis.dev">Acutis</a>
+        <a href="javascript:alert(1)">Bad Link</a>
       </div>
     `;
-    const { srcDoc } = buildSanitizedEmailSrcDoc(dirty, false, "light");
+    const { srcDoc, links } = buildSanitizedEmailSrcDoc(dirty, false, "light");
 
     expect(srcDoc).not.toContain("<script");
     expect(srcDoc).not.toContain("<iframe");
+    expect(srcDoc).not.toContain("<object");
+    expect(srcDoc).not.toContain("tracker.example");
     expect(srcDoc).not.toContain("onclick");
+    expect(srcDoc).not.toContain("javascript:");
     expect(srcDoc).toContain("Hello");
-    expect(srcDoc).toContain('target="_blank"');
     expect(srcDoc).toContain('rel="noopener noreferrer"');
+    expect(srcDoc).toContain("font-src 'none'");
+    expect(srcDoc).toContain("object-src 'none'");
+    expect(links).toHaveLength(1);
+    expect(links[0].href).toBe("https://acutis.dev");
+    expect(links[0].isSpoofed).toBe(false);
   });
 
-  it("blocks remote images and CSS background URLs by default", () => {
+  it("blocks remote images, protocol-relative URLs, and CSS background URLs by default", () => {
     const html = `
       <div style="background-image: url('https://tracker.example/pixel.gif')">
         <img src="https://cdn.example/banner.png" alt="Banner" />
+        <img src="//cdn.example/proto-relative.png" alt="Relative" />
         <img src="http://tracker.example/open.gif" alt="Pixel" />
         <img src="data:image/png;base64,AAAA" alt="Inline" />
       </div>
     `;
 
     const blocked = buildSanitizedEmailSrcDoc(html, false, "light");
-    expect(blocked.blockedImageCount).toBe(3);
+    expect(blocked.blockedImageCount).toBe(4);
     expect(blocked.srcDoc).not.toContain("https://cdn.example/banner.png");
+    expect(blocked.srcDoc).not.toContain("//cdn.example/proto-relative.png");
     expect(blocked.srcDoc).not.toContain("http://tracker.example/open.gif");
     expect(blocked.srcDoc).not.toContain("https://tracker.example/pixel.gif");
     expect(blocked.srcDoc).toContain("data:image/png;base64,AAAA");
@@ -45,6 +72,21 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(allowed.blockedImageCount).toBe(0);
     expect(allowed.srcDoc).toContain("https://cdn.example/banner.png");
     expect(allowed.srcDoc).toContain("img-src https: http: data: blob:;");
+  });
+
+  it("flags spoofed links whose visible domain mismatches the href host", () => {
+    const html = `
+      <p>Verify at <a href="https://evil-phish.example/login">https://paypal.com/verify</a></p>
+      <p>Normal <a href="https://github.com/chartung17/acutis">GitHub Repo</a></p>
+    `;
+
+    const res = buildSanitizedEmailSrcDoc(html, false, "light");
+    expect(res.links).toHaveLength(2);
+    expect(res.links[0].isSpoofed).toBe(true);
+    expect(res.links[0].claimedHost).toBe("paypal.com");
+    expect(res.links[0].host).toBe("evil-phish.example");
+    expect(res.srcDoc).toContain("links to evil-phish.example");
+    expect(res.links[1].isSpoofed).toBe(false);
   });
 
   it("injects light or dark theme styles per effectiveTheme", () => {

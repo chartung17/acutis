@@ -115,6 +115,7 @@ pub struct AttachmentInfo {
     pub content_type: String,
     pub size_bytes: i64,
     pub is_inline: bool,
+    pub is_high_risk: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

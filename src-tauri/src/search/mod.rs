@@ -11,6 +11,7 @@ use tokio::sync::Notify;
 
 use crate::error::AppResult;
 use crate::search::schema::{build_schema, SearchFields};
+use crate::security;
 
 #[derive(Clone)]
 pub struct SearchEngine {
@@ -23,7 +24,7 @@ pub struct SearchEngine {
 
 impl SearchEngine {
     pub fn open(index_dir: &Path) -> AppResult<Self> {
-        std::fs::create_dir_all(index_dir)?;
+        security::create_private_dir(index_dir)?;
         let (schema, fields) = build_schema();
         let dir = MmapDirectory::open(index_dir)?;
         let index = Index::open_or_create(dir, schema)?;

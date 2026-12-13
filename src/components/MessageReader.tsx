@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Archive,
+  ExternalLink,
   Forward,
   Image as ImageIcon,
   Mail,
@@ -9,14 +11,19 @@ import {
   Paperclip,
   Reply,
   ReplyAll,
+  ShieldAlert,
   Star,
   Sun,
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
 import { formatBytes, formatFullDate } from "../lib/format";
-import { buildSanitizedEmailSrcDoc } from "../lib/sanitize";
+import {
+  buildSanitizedEmailSrcDoc,
+  type ExtractedLink,
+} from "../lib/sanitize";
 import type {
+  AttachmentInfo,
   MessageDetail,
   TabThemeOverride,
   ThemeMode,
@@ -45,16 +52,37 @@ function EmailBodyFrame({
   effectiveTheme: ThemeMode;
 }) {
   const [allowImages, setAllowImages] = useState(false);
+  const [pendingSpoofedLink, setPendingSpoofedLink] =
+    useState<ExtractedLink | null>(null);
+  const [hoveredHref, setHoveredHref] = useState<string | null>(null);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
-  // Reset image permission when switching messages
+  // Reset image permission & warnings when switching messages
   useEffect(() => {
     setAllowImages(false);
+    setPendingSpoofedLink(null);
+    setHoveredHref(null);
+    setLinkError(null);
   }, [msg.id]);
 
   const sanitized = useMemo(() => {
     if (!msg.bodyHtml) return null;
     return buildSanitizedEmailSrcDoc(msg.bodyHtml, allowImages, effectiveTheme);
   }, [msg.bodyHtml, allowImages, effectiveTheme]);
+
+  const handleOpenLink = async (link: ExtractedLink, confirmed = false) => {
+    if (link.isSpoofed && !confirmed) {
+      setPendingSpoofedLink(link);
+      return;
+    }
+    setPendingSpoofedLink(null);
+    setLinkError(null);
+    try {
+      await api.openExternalUrl(link.href);
+    } catch (err) {
+      setLinkError(String(err));
+    }
+  };
 
   if (!sanitized) {
     return (
@@ -70,10 +98,29 @@ function EmailBodyFrame({
     );
   }
 
+  const spoofedLinks = sanitized.links.filter((l) => l.isSpoofed);
+
   return (
-    <div className="flex flex-col">
+    <div className="flex flex-col gap-2">
+      {spoofedLinks.length > 0 && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
+        >
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+          <div>
+            <span className="font-semibold">
+              Potential phishing link detected:
+            </span>{" "}
+            {spoofedLinks.length}{" "}
+            {spoofedLinks.length === 1 ? "link displays" : "links display"} a
+            different domain than the actual destination URL.
+          </div>
+        </div>
+      )}
+
       {sanitized.blockedImageCount > 0 && !allowImages && (
-        <div className="mb-2 flex items-center justify-between rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
+        <div className="flex items-center justify-between rounded-md border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/40 dark:text-amber-200">
           <div className="flex items-center gap-2">
             <ImageIcon className="h-3.5 w-3.5 shrink-0" />
             <span>
@@ -92,9 +139,10 @@ function EmailBodyFrame({
         </div>
       )}
 
+      {/* Strictly sandboxed iframe: no scripts, no same-origin, no popups */}
       <iframe
         title={`Email content ${msg.id}`}
-        sandbox="allow-popups allow-popups-to-escape-sandbox"
+        sandbox=""
         srcDoc={sanitized.srcDoc}
         className={`min-h-[340px] w-full rounded-md border ${
           effectiveTheme === "dark"
@@ -102,6 +150,80 @@ function EmailBodyFrame({
             : "border-slate-200 bg-white"
         }`}
       />
+
+      {/* Safe external links bar — opens strictly in system browser via validated Rust command */}
+      {sanitized.links.length > 0 && (
+        <div className="rounded-md border border-slate-200 bg-slate-50/70 p-2 text-xs dark:border-slate-800 dark:bg-slate-950/50">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="font-medium">
+              Links in email ({sanitized.links.length}) — opens in system
+              browser
+            </span>
+            {hoveredHref && (
+              <span className="max-w-[60%] truncate font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                {hoveredHref}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {sanitized.links.map((link) => (
+              <button
+                key={link.href}
+                type="button"
+                title={`Open in system browser: ${link.href}`}
+                onMouseEnter={() => setHoveredHref(link.href)}
+                onMouseLeave={() => setHoveredHref(null)}
+                onClick={() => handleOpenLink(link)}
+                className={`inline-flex max-w-xs items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                  link.isSpoofed
+                    ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+                    : "border-slate-200 bg-white text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-slate-800"
+                }`}
+              >
+                {link.isSpoofed ? (
+                  <AlertTriangle className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" />
+                ) : (
+                  <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
+                )}
+                <span className="truncate">{link.host || link.href}</span>
+              </button>
+            ))}
+          </div>
+
+          {pendingSpoofedLink && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded border border-red-300 bg-red-50 px-2.5 py-1.5 text-[11px] text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200">
+              <span>
+                Link text claims{" "}
+                <strong>{pendingSpoofedLink.claimedHost}</strong>, but points to{" "}
+                <strong className="font-mono">{pendingSpoofedLink.href}</strong>
+                . Open anyway?
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setPendingSpoofedLink(null)}
+                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenLink(pendingSpoofedLink, true)}
+                  className="rounded bg-red-600 px-2 py-0.5 font-medium text-white hover:bg-red-700"
+                >
+                  Open in browser
+                </button>
+              </div>
+            </div>
+          )}
+
+          {linkError && (
+            <div className="mt-1.5 text-[11px] text-red-600 dark:text-red-400">
+              {linkError}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -123,11 +245,14 @@ export function MessageReader({
   const [messages, setMessages] = useState<MessageDetail[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [warningAttachment, setWarningAttachment] =
+    useState<AttachmentInfo | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setWarningAttachment(null);
 
     const load = threaded
       ? api.getThreadMessages(accountId, threadId)
@@ -311,6 +436,30 @@ export function MessageReader({
           )}
         </div>
 
+        {warningAttachment && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+          >
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
+              <span>
+                <strong>High-risk attachment:</strong>{" "}
+                <span className="font-mono">{warningAttachment.filename}</span>{" "}
+                may contain executable code or active scripts. Only open files
+                from senders you trust.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWarningAttachment(null)}
+              className="rounded border border-red-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 dark:border-red-700 dark:bg-slate-900 dark:text-red-200"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {messages.map((msg) => (
           <article
             key={msg.id}
@@ -341,16 +490,35 @@ export function MessageReader({
             {msg.attachments.length > 0 && (
               <div className="mt-3 flex flex-wrap gap-1.5 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
                 {msg.attachments.map((att) => (
-                  <div
+                  <button
                     key={att.id}
-                    className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                    type="button"
+                    onClick={() => {
+                      if (att.isHighRisk) {
+                        setWarningAttachment(att);
+                      }
+                    }}
+                    title={
+                      att.isHighRisk
+                        ? "High-risk file type — click to inspect warning"
+                        : att.filename
+                    }
+                    className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
+                      att.isHighRisk
+                        ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/50 dark:text-red-200"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                    }`}
                   >
-                    <Paperclip className="h-3 w-3 text-slate-400" />
+                    {att.isHighRisk ? (
+                      <AlertTriangle className="h-3 w-3 text-red-600 dark:text-red-400" />
+                    ) : (
+                      <Paperclip className="h-3 w-3 text-slate-400" />
+                    )}
                     <span className="font-medium">{att.filename}</span>
-                    <span className="text-slate-400">
+                    <span className="opacity-70">
                       ({formatBytes(att.sizeBytes)})
                     </span>
-                  </div>
+                  </button>
                 ))}
               </div>
             )}

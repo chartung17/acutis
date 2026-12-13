@@ -16,7 +16,29 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+  tools:
+    gitleaks:
+      enabled: true
+    semgrep:
+      enabled: true
+    clippy:
+      enabled: true
+    eslint:
+      enabled: true
+    trivy:
+      enabled: true
+    actionlint:
+      enabled: true
   path_instructions:
+    - path: "src-tauri/**"
+      instructions: |
+        Security & Architecture Rules for Rust/Tauri Backend:
+        - Credentials & Tokens: Flag any plaintext storage of IMAP/SMTP passwords or OAuth2 tokens in SQLite, JSON config files, or environment dumps; secrets must live exclusively in the OS keychain (`keyring`). Flag any logging (`tracing`, `log`, `println!`, `dbg!`) of tokens, passwords, or raw Authorization headers.
+        - Data at Rest: Verify app data directories (SQLite DB, Tantivy index, temp attachment dirs) use restrictive permissions (`0700` dirs, `0600` files on Unix) via `security::create_private_dir` / `security::restrict_file_permissions`.
+        - Attachments & Path Traversal: Flag any attachment path handling that writes untrusted filenames without `security::sanitize_attachment_filename` (stripping `../`, `/`, `\`, null bytes, Windows reserved names) or auto-executes files.
+        - Network Transport & OAuth2: Flag any disabled TLS verification (`danger_accept_invalid_certs`, invalid hostname bypasses), plaintext IMAP/SMTP fallbacks, or embedded WebView OAuth2 flows (must use system browser + PKCE + `127.0.0.1` ephemeral loopback).
+        - External URLs: Verify external links validate schemes (`http://`, `https://`, `mailto:` only) and launch via the system browser without shell interpolation.
+        - Flag any unnecessary `unsafe` Rust blocks.
     - path: "src-tauri/src/db/**"
       instructions: |
         Acutis Mail uses SQLite in WAL mode as the single source of truth for mutable state.
@@ -29,17 +51,21 @@ reviews:
         - Flag any code that attempts to mutate Tantivy on read/unread, star, or folder move operations.
         - Verify crash-safe ordering in the background indexer: Tantivy commit + reader reload must succeed BEFORE SQLite flips `needs_index = 0`.
         - Verify two-step search hydrates live mutable filters (is_read, is_starred, has_attachments, folder_id, is_deleted) from SQLite.
-    - path: "src-tauri/src/sync/**"
+    - path: "src-tauri/tauri.conf.json"
       instructions: |
-        IMAP/SMTP sync must be resilient and never block the UI or Tauri main thread.
-        - Check for aggressive socket/read/write timeouts and clean reconnection handling after sleep or network drops.
-        - Ensure OAuth2 tokens and passwords are never stored in plaintext in SQLite or logged.
-        - Use `tauri::async_runtime::spawn` (not bare `tokio::spawn`) when spawning from Tauri setup hooks.
+        - Flag any weakened Content Security Policy (CSP) such as adding `unsafe-eval`, `'unsafe-inline'` in `script-src`, wildcard `*` origins, or removing `object-src 'none'` / `base-uri 'none'` / `form-action 'none'`.
+        - If a Tauri updater plugin is added, verify cryptographic signature verification (`pubkey`) is strictly enforced.
+    - path: "src-tauri/capabilities/**"
+      instructions: |
+        - Enforce least privilege: flag any overly broad Tauri v2 capability permissions (e.g., unrestricted filesystem, shell execute, or wildcard HTTP permissions) that are not strictly required.
     - path: "src/**"
       instructions: |
-        - Email HTML must always be sanitized with DOMPurify and rendered inside a sandboxed `<iframe>` with remote images blocked by default.
-        - Keep the message list virtualized (`@tanstack/react-virtual`) and avoid O(N) re-renders over 150k+ rows.
-        - Flag scope creep into explicit non-goals (Calendar, Tasks, Notes, Contacts/CardDAV, POP3, RSS, Chat, EWS, AI features, cloud proxies, OpenPGP/S/MIME).
+        Security & Frontend Rules:
+        - Malicious HTML & XSS: Flag any `dangerouslySetInnerHTML` that is not strictly sanitized with DOMPurify (e.g. `sanitizeSnippetHtml` with `ALLOWED_TAGS: ["b"]`). Email HTML must ALWAYS be sanitized via `buildSanitizedEmailSrcDoc` and rendered inside a strictly sandboxed `<iframe>` (`sandbox=""` — NEVER `allow-scripts` or `allow-same-origin`).
+        - Tracking Pixels & Remote Content: Verify external images, stylesheets (`<link>`/`<style>`), web fonts, and media/embeds remain blocked by default until explicit user opt-in ("Load images").
+        - Phishing & Links: Flag any unvalidated external URL schemes (`javascript:`, `file://`, `data:`) or direct `window.open` calls; links must open in the system browser via `api.openExternalUrl` with hover destination visibility and spoofed-domain warnings.
+        - Secrets: Flag any storage of passwords, tokens, or email credentials in `localStorage` or `sessionStorage`.
+        - Performance & Scope: Keep the message list virtualized (`@tanstack/react-virtual`) for 150k+ rows and flag scope creep into explicit non-goals (Calendar, Tasks, Notes, Contacts/CardDAV, POP3, RSS, Chat, EWS, AI features, cloud proxies, OpenPGP/S/MIME).
 
 chat:
   auto_reply: true

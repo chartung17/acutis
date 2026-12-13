@@ -3,6 +3,7 @@ pub mod db;
 pub mod error;
 pub mod models;
 pub mod search;
+pub mod security;
 pub mod sync;
 
 use std::path::PathBuf;
@@ -22,6 +23,7 @@ pub struct AppState {
 const INITIAL_SEED_COUNT: usize = 2_500;
 
 fn init_app_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Error>> {
+    security::create_private_dir(&data_dir)?;
     let db_path = data_dir.join("acutis.db");
     let index_dir = data_dir.join("tantivy_index");
 
@@ -84,6 +86,7 @@ pub fn run() {
             commands::drafts::list_drafts,
             commands::drafts::delete_draft,
             commands::drafts::autocomplete_addresses,
+            commands::security::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Acutis Mail");

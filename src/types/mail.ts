@@ -89,6 +89,7 @@ export interface AttachmentInfo {
   contentType: string;
   sizeBytes: number;
   isInline: boolean;
+  isHighRisk: boolean;
 }
 
 export interface MessageDetail {

@@ -56,4 +56,7 @@ export const api = {
 
   autocompleteAddresses: (prefix: string, limit = 8) =>
     invoke<AddressSuggestion[]>("autocomplete_addresses", { prefix, limit }),
+
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
 };
