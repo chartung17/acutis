@@ -118,12 +118,12 @@ pub fn drain_all_pending(db: &Database, search: &SearchEngine) -> AppResult<usiz
 
 /// Spawns the background Tokio worker that continuously indexes `needs_index = 1` rows.
 pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         loop {
             let db_clone = db.clone();
             let search_clone = search.clone();
 
-            let res = tokio::task::spawn_blocking(move || {
+            let res = tauri::async_runtime::spawn_blocking(move || {
                 index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
             })
             .await;
