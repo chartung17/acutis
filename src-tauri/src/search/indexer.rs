@@ -84,6 +84,7 @@ pub fn index_pending_batch(
         writer.commit()?;
     }
 
+    let _ = crate::security::restrict_dir_files_permissions(&search.index_dir);
     search.reader.reload()?;
 
     // Flip needs_index = 0 only AFTER Tantivy commit succeeded

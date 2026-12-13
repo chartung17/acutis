@@ -118,9 +118,13 @@ export function App() {
   const [draftsById, setDraftsById] = useState<
     Record<number, import("./types/mail").Draft>
   >({});
+  const [isDraftView, setIsDraftView] = useState(false);
+  const viewGenRef = useRef(0);
 
   const fetchMessages = useCallback(
-    async (appendOffset = 0, limitOverride?: number) => {
+    async (appendOffset = 0, limitOverride?: number, expectedGen?: number) => {
+      const gen = expectedGen ?? ++viewGenRef.current;
+      if (gen !== viewGenRef.current) return;
       setIsLoading(true);
       const effectiveLimit = limitOverride ?? PAGE_SIZE;
       try {
@@ -134,12 +138,15 @@ export function App() {
             sort,
             limit: effectiveLimit,
           });
+          if (gen !== viewGenRef.current) return;
+          setIsDraftView(false);
           setItems(res.items);
           setTotal(res.total);
           setQueryMs(res.queryMs);
         } else if (activeMailbox.folderRole === "drafts") {
           const started = performance.now();
           const drafts = await api.listDrafts(activeMailbox.accountId);
+          if (gen !== viewGenRef.current) return;
           const map: Record<number, import("./types/mail").Draft> = {};
           const accEmailMap = new Map(accounts.map((a) => [a.id, a.email]));
           const mapped: MessageListItem[] = drafts.map((d) => {
@@ -161,10 +168,12 @@ export function App() {
               sizeBytes: d.bodyText.length,
               isRead: true,
               isStarred: false,
-              hasAttachments: d.attachmentsJson !== "[]" && d.attachmentsJson.length > 2,
+              hasAttachments:
+                d.attachmentsJson !== "[]" && d.attachmentsJson.length > 2,
             };
           });
           setDraftsById(map);
+          setIsDraftView(true);
           setItems(mapped);
           setTotal(mapped.length);
           setQueryMs(Math.round(performance.now() - started));
@@ -178,6 +187,8 @@ export function App() {
             limit: effectiveLimit,
             offset: appendOffset,
           });
+          if (gen !== viewGenRef.current) return;
+          setIsDraftView(false);
           if (appendOffset > 0) {
             setItems((prev) => [...prev, ...res.items]);
           } else {
@@ -187,31 +198,29 @@ export function App() {
           setQueryMs(res.queryMs);
         }
       } catch (err) {
-        setBackendError(String(err));
+        if (gen === viewGenRef.current) {
+          setBackendError(String(err));
+        }
       } finally {
-        setIsLoading(false);
+        if (gen === viewGenRef.current) {
+          setIsLoading(false);
+        }
       }
     },
     [debouncedQuery, searchScope, activeMailbox, threaded, sort, accounts]
   );
 
   useEffect(() => {
-    fetchMessages(0);
+    const gen = ++viewGenRef.current;
+    fetchMessages(0, undefined, gen);
   }, [fetchMessages]);
 
   const handleLoadMore = useCallback(() => {
-    if (debouncedQuery.length > 0 || activeMailbox.folderRole === "drafts") return;
+    if (debouncedQuery.length > 0 || isDraftView) return;
     if (items.length < total && !isLoading) {
-      fetchMessages(items.length);
+      fetchMessages(items.length, undefined, viewGenRef.current);
     }
-  }, [
-    debouncedQuery,
-    activeMailbox.folderRole,
-    items.length,
-    total,
-    isLoading,
-    fetchMessages,
-  ]);
+  }, [debouncedQuery, isDraftView, items.length, total, isLoading, fetchMessages]);
 
   const handleSortClick = (column: SortColumn, shiftKey: boolean) => {
     setSort((prev) => {
@@ -241,9 +250,10 @@ export function App() {
 
   const openMessageInTab = useCallback(
     (item: MessageListItem) => {
-      // If viewing Drafts, open the saved draft in a ComposerTab
-      if (activeMailbox.folderRole === "drafts" && draftsById[item.id]) {
+      // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
+      if (isDraftView) {
         const draft = draftsById[item.id];
+        if (!draft) return;
         const tabId = `compose-draft-${draft.id}`;
         setTabs((prev) => {
           if (prev.some((t) => t.id === tabId)) return prev;
@@ -286,26 +296,37 @@ export function App() {
       });
       setActiveTabId(tabId);
 
-      // Mark read on open (entire thread in threaded mode so row doesn't snap back to unread)
+      // Mark read on open (scoped to active folder/role in threaded mode)
       if (!item.isRead) {
+        const gen = viewGenRef.current;
         const markReadPromise = threaded
-          ? api.setThreadRead(item.accountId, item.threadId, true)
+          ? api.setThreadRead(
+              item.accountId,
+              item.threadId,
+              true,
+              debouncedQuery.length > 0 ? null : activeMailbox.folderId,
+              debouncedQuery.length > 0 ? null : activeMailbox.folderRole
+            )
           : api.setMessagesRead([item.id], true);
         markReadPromise.then(() => {
+          if (gen !== viewGenRef.current) return;
           setItems((prev) =>
             prev.map((m) => (m.id === item.id ? { ...m, isRead: true } : m))
           );
           refreshMetadata();
           if (items.length < total) {
-            fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+            fetchMessages(0, Math.max(PAGE_SIZE, items.length), gen);
           }
         });
       }
     },
     [
-      activeMailbox.folderRole,
+      isDraftView,
       draftsById,
       threaded,
+      debouncedQuery,
+      activeMailbox.folderId,
+      activeMailbox.folderRole,
       refreshMetadata,
       items.length,
       total,
@@ -391,40 +412,62 @@ export function App() {
       currentIsRead: boolean,
       threadRef?: { accountId: number; threadId: string }
     ) => {
+      if (isDraftView && threadRef) return;
+      const gen = viewGenRef.current;
       const next = !currentIsRead;
       if (threaded && threadRef) {
-        await api.setThreadRead(threadRef.accountId, threadRef.threadId, next);
+        await api.setThreadRead(
+          threadRef.accountId,
+          threadRef.threadId,
+          next,
+          debouncedQuery.length > 0 ? null : activeMailbox.folderId,
+          debouncedQuery.length > 0 ? null : activeMailbox.folderRole
+        );
       } else {
         await api.setMessagesRead([id], next);
       }
+      if (gen !== viewGenRef.current) return;
       setItems((prev) =>
         prev.map((m) => (m.id === id ? { ...m, isRead: next } : m))
       );
       refreshMetadata();
-      // Invalidate offset pagination when a sort-key field changes on a partially loaded list
       if (items.length < total) {
-        await fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+        await fetchMessages(0, Math.max(PAGE_SIZE, items.length), gen);
       }
     },
-    [threaded, refreshMetadata, items.length, total, fetchMessages]
+    [
+      isDraftView,
+      threaded,
+      debouncedQuery,
+      activeMailbox.folderId,
+      activeMailbox.folderRole,
+      refreshMetadata,
+      items.length,
+      total,
+      fetchMessages,
+    ]
   );
 
   const handleToggleStar = useCallback(
-    async (id: number, currentIsStarred: boolean) => {
+    async (id: number, currentIsStarred: boolean, fromList = false) => {
+      if (isDraftView && fromList) return;
+      const gen = viewGenRef.current;
       const next = !currentIsStarred;
       await api.setMessagesStarred([id], next);
+      if (gen !== viewGenRef.current) return;
       setItems((prev) =>
         prev.map((m) => (m.id === id ? { ...m, isStarred: next } : m))
       );
       if (items.length < total && sort.some((s) => s.column === "isStarred")) {
-        await fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+        await fetchMessages(0, Math.max(PAGE_SIZE, items.length), gen);
       }
     },
-    [items.length, total, sort, fetchMessages]
+    [isDraftView, items.length, total, sort, fetchMessages]
   );
 
   const handleArchive = useCallback(
-    async (id: number) => {
+    async (id: number, fromList = false) => {
+      if (isDraftView && fromList) return;
       await api.archiveMessages([id]);
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
@@ -432,19 +475,39 @@ export function App() {
       if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
       refreshMetadata();
     },
-    [selectedId, activeTabId, closeTab, refreshMetadata]
+    [isDraftView, selectedId, activeTabId, closeTab, refreshMetadata]
   );
 
   const handleDelete = useCallback(
-    async (id: number) => {
-      await api.deleteMessages([id]);
+    async (id: number, fromList = false) => {
+      if (isDraftView && fromList) {
+        await api.deleteDraft(id);
+        setItems((prev) => prev.filter((m) => m.id !== id));
+        setTotal((t) => Math.max(0, t - 1));
+        if (selectedId === id) setSelectedId(null);
+        closeTab(`compose-draft-${id}`);
+        return;
+      }
+      const fromTrash =
+        fromList &&
+        debouncedQuery.length === 0 &&
+        activeMailbox.folderRole === "trash";
+      await api.deleteMessages([id], fromTrash);
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
       if (selectedId === id) setSelectedId(null);
       if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
       refreshMetadata();
     },
-    [selectedId, activeTabId, closeTab, refreshMetadata]
+    [
+      isDraftView,
+      debouncedQuery,
+      activeMailbox.folderRole,
+      selectedId,
+      activeTabId,
+      closeTab,
+      refreshMetadata,
+    ]
   );
 
   const handleSeedMessages = useCallback(
@@ -516,10 +579,10 @@ export function App() {
         openMessageInTab(items[idx]);
       } else if (e.key === "e" && idx >= 0) {
         e.preventDefault();
-        handleArchive(items[idx].id);
+        handleArchive(items[idx].id, true);
       } else if (e.key === "#" && idx >= 0) {
         e.preventDefault();
-        handleDelete(items[idx].id);
+        handleDelete(items[idx].id, true);
       }
     };
 
@@ -614,12 +677,12 @@ export function App() {
                   })
                 }
                 onToggleStar={(item) =>
-                  handleToggleStar(item.id, item.isStarred)
+                  handleToggleStar(item.id, item.isStarred, true)
                 }
                 onLoadMore={handleLoadMore}
                 hasMore={
                   debouncedQuery.length === 0 &&
-                  activeMailbox.folderRole !== "drafts" &&
+                  !isDraftView &&
                   items.length < total
                 }
                 isLoading={isLoading}
@@ -628,7 +691,7 @@ export function App() {
               {/* Toggleable Reading Preview Pane (Off by default) */}
               {previewPane && (
                 <div className="flex w-[46%] min-w-[360px] shrink-0 border-l border-slate-200 dark:border-slate-800">
-                  {selectedItem && activeMailbox.folderRole !== "drafts" ? (
+                  {selectedItem && !isDraftView ? (
                     <MessageReader
                       key={`preview-${selectedItem.id}`}
                       messageId={selectedItem.id}

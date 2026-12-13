@@ -33,8 +33,20 @@ export const api = {
   setMessagesRead: (ids: number[], isRead: boolean) =>
     invoke<number>("set_messages_read", { ids, isRead }),
 
-  setThreadRead: (accountId: number, threadId: string, isRead: boolean) =>
-    invoke<number>("set_thread_read", { accountId, threadId, isRead }),
+  setThreadRead: (
+    accountId: number,
+    threadId: string,
+    isRead: boolean,
+    folderId: number | null = null,
+    folderRole: string | null = null
+  ) =>
+    invoke<number>("set_thread_read", {
+      accountId,
+      threadId,
+      isRead,
+      folderId,
+      folderRole,
+    }),
 
   setMessagesStarred: (ids: number[], isStarred: boolean) =>
     invoke<number>("set_messages_starred", { ids, isStarred }),
@@ -42,8 +54,8 @@ export const api = {
   archiveMessages: (ids: number[]) =>
     invoke<number>("archive_messages", { ids }),
 
-  deleteMessages: (ids: number[]) =>
-    invoke<number>("delete_messages", { ids }),
+  deleteMessages: (ids: number[], fromTrash = false) =>
+    invoke<number>("delete_messages", { ids, fromTrash }),
 
   seedMockMessages: (count: number) =>
     invoke<number>("seed_mock_messages", { count }),

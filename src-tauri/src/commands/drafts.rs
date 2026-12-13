@@ -7,6 +7,7 @@ use crate::AppState;
 
 #[tauri::command]
 pub async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> AppResult<Draft> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn()?;
@@ -32,6 +33,7 @@ pub async fn list_drafts(
 
 #[tauri::command]
 pub async fn delete_draft(state: State<'_, AppState>, draft_id: i64) -> AppResult<()> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn()?;

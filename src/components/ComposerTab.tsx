@@ -56,15 +56,19 @@ export function ComposerTab({
   const [body, setBody] = useState(initialBody);
   const [attachments, setAttachments] = useState<string[]>([]);
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
-  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [saveState, setSaveState] = useState<
+    "idle" | "saving" | "saved" | "not_found" | "error"
+  >("idle");
   const [sendNotice, setSendNotice] = useState<string | null>(null);
   const [discardError, setDiscardError] = useState<string | null>(null);
+  const [retrySaveTick, setRetrySaveTick] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<number | null> | null>(null);
   const discardingRef = useRef(false);
   const draftIdRef = useRef<number | null>(initialDraftId);
+  const saveSeqRef = useRef(0);
 
   useEffect(() => {
     draftIdRef.current = draftId;
@@ -101,16 +105,15 @@ export function ComposerTab({
     return () => clearTimeout(timer);
   }, [toAddrs]);
 
-  // Debounced auto-save to SQLite drafts table
-  useEffect(() => {
-    if (discardingRef.current) return;
-    if (!toAddrs && !subject && !body) return;
-    setSaveState("saving");
-    const timer = setTimeout(() => {
-      if (discardingRef.current) return;
-      const promise = api
-        .saveDraft({
-          id: draftIdRef.current,
+  const persistCurrentDraft = (overrideId?: number | null) => {
+    const seq = ++saveSeqRef.current;
+    const prev = inFlightSaveRef.current ?? Promise.resolve(draftIdRef.current);
+    const next = prev.then(async () => {
+      if (discardingRef.current) return draftIdRef.current;
+      const targetId = overrideId !== undefined ? overrideId : draftIdRef.current;
+      try {
+        const saved = await api.saveDraft({
+          id: targetId,
           accountId,
           replyToMessageId,
           mode,
@@ -121,23 +124,37 @@ export function ComposerTab({
           bodyHtml: body.replace(/\n/g, "<br/>"),
           bodyText: body,
           attachmentsJson: JSON.stringify(attachments),
-        })
-        .then((saved) => {
-          if (!discardingRef.current) {
-            draftIdRef.current = saved.id;
-            setDraftId(saved.id);
-            setSaveState("saved");
-          }
-          return saved.id;
-        })
-        .catch(() => {
-          if (!discardingRef.current) setSaveState("idle");
-          return draftIdRef.current;
         });
-      inFlightSaveRef.current = promise;
+        if (!discardingRef.current && seq === saveSeqRef.current) {
+          draftIdRef.current = saved.id;
+          setDraftId(saved.id);
+          setSaveState("saved");
+        }
+        return saved.id;
+      } catch (err) {
+        if (!discardingRef.current && seq === saveSeqRef.current) {
+          const msg = String(err);
+          setSaveState(msg.includes("Not found") ? "not_found" : "error");
+        }
+        return draftIdRef.current;
+      }
+    });
+    inFlightSaveRef.current = next;
+    return next;
+  };
+
+  // Debounced auto-save to SQLite drafts table (serialized behind any in-flight save)
+  useEffect(() => {
+    if (discardingRef.current || saveState === "not_found") return;
+    if (!toAddrs && !subject && !body) return;
+    setSaveState("saving");
+    const timer = setTimeout(() => {
+      if (discardingRef.current) return;
+      persistCurrentDraft();
     }, 600);
     saveTimerRef.current = timer;
     return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     accountId,
     replyToMessageId,
@@ -148,7 +165,15 @@ export function ComposerTab({
     subject,
     body,
     attachments,
+    retrySaveTick,
   ]);
+
+  const handleSaveAsNewDraft = () => {
+    draftIdRef.current = null;
+    setDraftId(null);
+    setSaveState("saving");
+    persistCurrentDraft(null);
+  };
 
   const applySuggestion = (s: AddressSuggestion) => {
     const parts = toAddrs.split(",");
@@ -175,6 +200,7 @@ export function ComposerTab({
   const handleDiscard = async () => {
     discardingRef.current = true;
     setDiscardError(null);
+    const hadPendingTimer = saveTimerRef.current !== null;
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
@@ -189,7 +215,13 @@ export function ComposerTab({
         await api.deleteDraft(idToDelete);
       } catch (err) {
         discardingRef.current = false;
+        // Retain the saved ID so subsequent edits update the existing draft rather than duplicating
+        draftIdRef.current = idToDelete;
+        setDraftId(idToDelete);
         setDiscardError(`Failed to delete draft: ${String(err)}`);
+        if (hadPendingTimer) {
+          setRetrySaveTick((t) => t + 1);
+        }
         return;
       }
     }
@@ -251,8 +283,35 @@ export function ComposerTab({
               <span>Draft auto-saved</span>
             </span>
           )}
+          {saveState === "not_found" && (
+            <span className="text-amber-600 dark:text-amber-400">
+              Draft not saved (deleted)
+            </span>
+          )}
+          {saveState === "error" && (
+            <span className="text-red-500">Draft save failed</span>
+          )}
         </div>
       </div>
+
+      {saveState === "not_found" && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/50 dark:text-amber-200"
+        >
+          <span>
+            This draft was deleted elsewhere. Your current edits are still in
+            the editor.
+          </span>
+          <button
+            type="button"
+            onClick={handleSaveAsNewDraft}
+            className="rounded bg-amber-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+          >
+            Save as new draft
+          </button>
+        </div>
+      )}
 
       {sendNotice && (
         <div className="border-b border-blue-200 bg-blue-50 px-4 py-1.5 text-xs text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/50 dark:text-blue-200">

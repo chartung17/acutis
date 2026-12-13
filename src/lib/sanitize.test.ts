@@ -74,8 +74,9 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(allowed.srcDoc).toContain("img-src https: http: data: blob:;");
   });
 
-  it("flags spoofed links whose visible domain mismatches the href host", () => {
+  it("flags spoofed links whose visible domain mismatches the href host (even when deduplicated)", () => {
     const html = `
+      <p><a href="https://evil-phish.example/login">Read more</a></p>
       <p>Verify at <a href="https://evil-phish.example/login">https://paypal.com/verify</a></p>
       <p>Normal <a href="https://github.com/chartung17/acutis">GitHub Repo</a></p>
     `;

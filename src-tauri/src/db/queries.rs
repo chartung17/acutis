@@ -339,6 +339,21 @@ pub fn hydrate_search_results(
         let limit_i64 = limit_clamped as i64;
         let limit_idx = base_binds.len() + 1;
 
+        let count_sql = if threaded {
+            format!(
+                "SELECT COUNT(*) FROM (
+                    SELECT 1 FROM messages m
+                    WHERE {where_sql}
+                    GROUP BY m.account_id, m.thread_id
+                )"
+            )
+        } else {
+            format!("SELECT COUNT(*) FROM messages m WHERE {where_sql}")
+        };
+
+        let count_refs: Vec<&dyn ToSql> = base_binds.iter().map(|b| b.as_ref()).collect();
+        let total: i64 = conn.query_row(&count_sql, count_refs.as_slice(), |r| r.get(0))?;
+
         let sql = if threaded {
             let order_by = build_order_by(sort, "t.");
             format!(
@@ -410,7 +425,6 @@ pub fn hydrate_search_results(
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let total = items.len() as i64;
         return Ok(MessageListPage {
             items,
             total,
@@ -434,8 +448,10 @@ pub fn hydrate_search_results(
         rank_map.entry(*msg_id).or_insert(idx);
     }
 
-    // Hydrate matching rows in chunks of 500 to stay well below SQLite's bind parameter limit
-    // and avoid applying SQLite LIMIT before Tantivy relevance ranking.
+    // Wrap all chunk reads and optional thread aggregation in a single SQLite read transaction
+    // so every chunk observes one consistent WAL snapshot.
+    let tx = conn.unchecked_transaction()?;
+
     let mut items: Vec<MessageListItem> = Vec::new();
     for chunk in hits.chunks(500) {
         let mut chunk_where = base_where.clone();
@@ -462,7 +478,7 @@ pub fn hydrate_search_results(
             param_refs.push(msg_id);
         }
 
-        let mut stmt = conn.prepare(&sql)?;
+        let mut stmt = tx.prepare(&sql)?;
         let chunk_items = stmt
             .query_map(param_refs.as_slice(), |row| {
                 let id: i64 = row.get(0)?;
@@ -490,32 +506,53 @@ pub fn hydrate_search_results(
         items.extend(chunk_items);
     }
 
-    // Group matching hits by (account_id, thread_id) when threaded view is active
+    // Group matching hits by (account_id, thread_id) when threaded view is active,
+    // and compute complete thread aggregates from SQLite inside the same WAL snapshot.
     if threaded {
-        // Sort by Tantivy rank first so each thread keeps its highest-relevance hit as representative
         items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
-        let mut grouped: HashMap<(i64, String), usize> = HashMap::new();
+        let mut seen_threads: std::collections::HashSet<(i64, String)> =
+            std::collections::HashSet::new();
         let mut deduped: Vec<MessageListItem> = Vec::with_capacity(items.len());
         for item in items {
             let key = (item.account_id, item.thread_id.clone());
-            if let Some(&pos) = grouped.get(&key) {
-                let rep = &mut deduped[pos];
-                rep.thread_count += 1;
-                rep.is_read = rep.is_read && item.is_read;
-                rep.is_starred = rep.is_starred || item.is_starred;
-                rep.has_attachments = rep.has_attachments || item.has_attachments;
-                if item.date > rep.date {
-                    rep.date = item.date;
-                }
-            } else {
-                grouped.insert(key, deduped.len());
+            if seen_threads.insert(key) {
                 deduped.push(item);
+            }
+        }
+
+        // Hydrate complete thread metadata (count, unread, starred, attachments, latest date)
+        let mut agg_stmt = tx.prepare_cached(
+            "SELECT COUNT(*), MIN(is_read), MAX(is_starred), MAX(has_attachments), MAX(date)
+             FROM messages
+             WHERE account_id = ?1 AND thread_id = ?2 AND is_deleted = 0",
+        )?;
+        for rep in &mut deduped {
+            if let Ok((cnt, min_read, max_star, max_att, max_date)) = agg_stmt.query_row(
+                params![rep.account_id, &rep.thread_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            ) {
+                rep.thread_count = cnt;
+                rep.is_read = min_read != 0;
+                rep.is_starred = max_star != 0;
+                rep.has_attachments = max_att != 0;
+                rep.date = max_date;
             }
         }
         items = deduped;
     }
 
-    // Apply relevance order (default) or explicit user sort BEFORE truncating to `limit`
+    drop(tx);
+
+    // Apply relevance order (default) or explicit user sort BEFORE truncating to `limit`.
+    // Uses ASCII case-folding to match SQLite's built-in LOWER(...) collation.
     if sort.is_empty() {
         items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
     } else {
@@ -535,9 +572,12 @@ pub fn hydrate_search_results(
                         } else {
                             &b.from_name
                         };
-                        fa.to_lowercase().cmp(&fb.to_lowercase())
+                        fa.to_ascii_lowercase().cmp(&fb.to_ascii_lowercase())
                     }
-                    SortColumn::Subject => a.subject.to_lowercase().cmp(&b.subject.to_lowercase()),
+                    SortColumn::Subject => a
+                        .subject
+                        .to_ascii_lowercase()
+                        .cmp(&b.subject.to_ascii_lowercase()),
                     SortColumn::Date => a.date.cmp(&b.date),
                     SortColumn::Size => a.size_bytes.cmp(&b.size_bytes),
                     SortColumn::HasAttachments => a.has_attachments.cmp(&b.has_attachments),
@@ -708,14 +748,48 @@ pub fn set_thread_read(
     account_id: i64,
     thread_id: &str,
     is_read: bool,
+    folder_id: Option<i64>,
+    folder_role: Option<&str>,
 ) -> AppResult<usize> {
     let val = if is_read { 1i64 } else { 0i64 };
-    let updated = conn.execute(
-        "UPDATE messages
-         SET is_read = ?1
-         WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0",
-        params![val, account_id, thread_id],
-    )?;
+    let updated = if let Some(fid) = folder_id {
+        conn.execute(
+            "UPDATE messages
+             SET is_read = ?1
+             WHERE account_id = ?2 AND thread_id = ?3 AND folder_id = ?4 AND is_deleted = 0",
+            params![val, account_id, thread_id, fid],
+        )?
+    } else if let Some(role) = folder_role {
+        match role {
+            "starred" => conn.execute(
+                "UPDATE messages
+                 SET is_read = ?1
+                 WHERE account_id = ?2 AND thread_id = ?3 AND is_starred = 1 AND is_deleted = 0",
+                params![val, account_id, thread_id],
+            )?,
+            "all" => conn.execute(
+                "UPDATE messages
+                 SET is_read = ?1
+                 WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
+                   AND folder_id IN (SELECT id FROM folders WHERE role NOT IN ('trash', 'spam'))",
+                params![val, account_id, thread_id],
+            )?,
+            other => conn.execute(
+                "UPDATE messages
+                 SET is_read = ?1
+                 WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
+                   AND folder_id IN (SELECT id FROM folders WHERE account_id = ?2 AND role = ?4)",
+                params![val, account_id, thread_id, other],
+            )?,
+        }
+    } else {
+        conn.execute(
+            "UPDATE messages
+             SET is_read = ?1
+             WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0",
+            params![val, account_id, thread_id],
+        )?
+    };
     Ok(updated)
 }
 
@@ -768,40 +842,43 @@ pub fn archive_messages(conn: &mut Connection, ids: &[i64]) -> AppResult<usize> 
     Ok(updated)
 }
 
-pub fn delete_messages(conn: &mut Connection, ids: &[i64]) -> AppResult<usize> {
+/// Moves messages to Trash when `from_trash == false`, or soft-deletes messages already in Trash
+/// when `from_trash == true`. Separating the two transitions prevents repeated Inbox Delete
+/// actions from accidentally skipping Trash.
+pub fn delete_messages(conn: &mut Connection, ids: &[i64], from_trash: bool) -> AppResult<usize> {
     if ids.is_empty() {
         return Ok(0);
     }
     let tx = conn.transaction()?;
     let mut updated = 0;
     {
-        // If already in Trash, mark is_deleted = 1; otherwise move to Trash.
-        let mut soft_delete = tx.prepare_cached(
-            "UPDATE messages
-             SET is_deleted = 1
-             WHERE id = ?1
-               AND folder_id IN (SELECT id FROM folders WHERE role = 'trash')",
-        )?;
-        let mut move_to_trash = tx.prepare_cached(
-            "UPDATE messages
-             SET folder_id = (
-                 SELECT f.id FROM folders f
-                 WHERE f.account_id = messages.account_id AND f.role = 'trash'
-                 LIMIT 1
-             )
-             WHERE id = ?1
-               AND is_deleted = 0
-               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'trash')
-               AND EXISTS (
-                   SELECT 1 FROM folders f
-                   WHERE f.account_id = messages.account_id AND f.role = 'trash'
-               )",
-        )?;
-        for id in ids {
-            let n = soft_delete.execute([id])?;
-            if n > 0 {
-                updated += n;
-            } else {
+        if from_trash {
+            let mut soft_delete = tx.prepare_cached(
+                "UPDATE messages
+                 SET is_deleted = 1
+                 WHERE id = ?1
+                   AND folder_id IN (SELECT id FROM folders WHERE role = 'trash')",
+            )?;
+            for id in ids {
+                updated += soft_delete.execute([id])?;
+            }
+        } else {
+            let mut move_to_trash = tx.prepare_cached(
+                "UPDATE messages
+                 SET folder_id = (
+                     SELECT f.id FROM folders f
+                     WHERE f.account_id = messages.account_id AND f.role = 'trash'
+                     LIMIT 1
+                 )
+                 WHERE id = ?1
+                   AND is_deleted = 0
+                   AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'trash')
+                   AND EXISTS (
+                       SELECT 1 FROM folders f
+                       WHERE f.account_id = messages.account_id AND f.role = 'trash'
+                   )",
+            )?;
+            for id in ids {
                 updated += move_to_trash.execute([id])?;
             }
         }

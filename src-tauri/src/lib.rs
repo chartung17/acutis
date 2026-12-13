@@ -18,6 +18,7 @@ use crate::search::SearchEngine;
 pub struct AppState {
     pub db: Database,
     pub search: SearchEngine,
+    pub mutation_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 const INITIAL_SEED_COUNT: usize = 2_500;
@@ -60,7 +61,11 @@ fn init_app_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Err
         }
     }
 
-    Ok(AppState { db, search })
+    Ok(AppState {
+        db,
+        search,
+        mutation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -382,8 +387,9 @@ mod tests {
                 .unwrap();
             assert_eq!(role, "archive");
 
-            // First delete moves message to Trash
-            queries::delete_messages(&mut conn, &[inbox_msg_id]).unwrap();
+            // First delete (from_trash = false) moves message to Trash; repeating it does NOT skip Trash
+            queries::delete_messages(&mut conn, &[inbox_msg_id], false).unwrap();
+            queries::delete_messages(&mut conn, &[inbox_msg_id], false).unwrap();
             let (role_after_del, is_deleted): (String, i64) = conn
                 .query_row(
                     "SELECT f.role, m.is_deleted FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1",
@@ -394,8 +400,8 @@ mod tests {
             assert_eq!(role_after_del, "trash");
             assert_eq!(is_deleted, 0);
 
-            // Second delete from Trash soft-deletes it
-            queries::delete_messages(&mut conn, &[inbox_msg_id]).unwrap();
+            // Explicit delete from Trash (from_trash = true) soft-deletes it
+            queries::delete_messages(&mut conn, &[inbox_msg_id], true).unwrap();
             let is_deleted_2: i64 = conn
                 .query_row(
                     "SELECT is_deleted FROM messages WHERE id = ?1",

@@ -54,6 +54,7 @@ pub async fn set_messages_read(
     ids: Vec<i64>,
     is_read: bool,
 ) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = db.conn()?;
@@ -69,11 +70,21 @@ pub async fn set_thread_read(
     account_id: i64,
     thread_id: String,
     is_read: bool,
+    folder_id: Option<i64>,
+    folder_role: Option<String>,
 ) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn()?;
-        queries::set_thread_read(&conn, account_id, &thread_id, is_read)
+        queries::set_thread_read(
+            &conn,
+            account_id,
+            &thread_id,
+            is_read,
+            folder_id,
+            folder_role.as_deref(),
+        )
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))?
@@ -85,6 +96,7 @@ pub async fn set_messages_starred(
     ids: Vec<i64>,
     is_starred: bool,
 ) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = db.conn()?;
@@ -96,6 +108,7 @@ pub async fn set_messages_starred(
 
 #[tauri::command]
 pub async fn archive_messages(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = db.conn()?;
@@ -106,11 +119,17 @@ pub async fn archive_messages(state: State<'_, AppState>, ids: Vec<i64>) -> AppR
 }
 
 #[tauri::command]
-pub async fn delete_messages(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<usize> {
+pub async fn delete_messages(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    from_trash: Option<bool>,
+) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
     let db = state.db.clone();
+    let delete_from_trash = from_trash.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let mut conn = db.conn()?;
-        queries::delete_messages(&mut conn, &ids)
+        queries::delete_messages(&mut conn, &ids, delete_from_trash)
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))?

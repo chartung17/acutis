@@ -23,7 +23,9 @@ pub struct Database {
 impl Database {
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent() {
-            security::create_private_dir(parent)?;
+            if !parent.as_os_str().is_empty() {
+                security::create_private_dir(parent)?;
+            }
         }
 
         let manager = SqliteConnectionManager::file(path).with_init(|conn| {

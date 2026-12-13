@@ -111,7 +111,7 @@ export function buildSanitizedEmailSrcDoc(
   const doc = parser.parseFromString(clean, "text/html");
   let blockedImageCount = 0;
   const links: ExtractedLink[] = [];
-  const seenHrefs = new Set<string>();
+  const linksByHref = new Map<string, ExtractedLink>();
 
   // Validate links, add hover destination tooltip, and flag domain spoofing
   doc.querySelectorAll("a").forEach((anchor) => {
@@ -152,15 +152,22 @@ export function buildSanitizedEmailSrcDoc(
       anchor.insertAdjacentElement("afterend", badge);
     }
 
-    if (!seenHrefs.has(rawHref)) {
-      seenHrefs.add(rawHref);
-      links.push({
+    const existing = linksByHref.get(rawHref);
+    if (!existing) {
+      const entry: ExtractedLink = {
         href: rawHref,
         text: visibleText || rawHref,
         host: actualHost,
         isSpoofed,
         claimedHost,
-      });
+      };
+      linksByHref.set(rawHref, entry);
+      links.push(entry);
+    } else if (isSpoofed && !existing.isSpoofed) {
+      // Never let a benign earlier anchor mask a spoofed later anchor to the same URL
+      existing.isSpoofed = true;
+      existing.claimedHost = claimedHost;
+      if (visibleText) existing.text = visibleText;
     }
   });
 

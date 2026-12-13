@@ -15,6 +15,7 @@ use crate::security;
 
 #[derive(Clone)]
 pub struct SearchEngine {
+    pub index_dir: std::path::PathBuf,
     pub index: Index,
     pub reader: IndexReader,
     pub writer: Arc<Mutex<IndexWriter>>,
@@ -36,7 +37,10 @@ impl SearchEngine {
             .reload_policy(ReloadPolicy::Manual)
             .try_into()?;
 
+        security::restrict_dir_files_permissions(index_dir)?;
+
         Ok(Self {
+            index_dir: index_dir.to_path_buf(),
             index,
             reader,
             writer: Arc::new(Mutex::new(writer)),

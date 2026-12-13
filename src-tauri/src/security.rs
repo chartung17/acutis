@@ -43,6 +43,27 @@ pub fn restrict_file_permissions(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Restricts all regular files inside `dir` to `0600` on Unix (e.g. Tantivy segment/meta files).
+pub fn restrict_dir_files_permissions(dir: &Path) -> AppResult<()> {
+    #[cfg(unix)]
+    {
+        if dir.is_dir() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.is_file() {
+                    restrict_file_permissions(&path)?;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
 /// Strips path traversal sequences, path separators, null bytes, control chars,
 /// and Windows reserved device names from an untrusted attachment filename.
 pub fn sanitize_attachment_filename(raw: &str) -> String {
