@@ -1,0 +1,50 @@
+pub mod indexer;
+pub mod query;
+pub mod schema;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use tantivy::directory::MmapDirectory;
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
+use tokio::sync::Notify;
+
+use crate::error::AppResult;
+use crate::search::schema::{build_schema, SearchFields};
+
+#[derive(Clone)]
+pub struct SearchEngine {
+    pub index: Index,
+    pub reader: IndexReader,
+    pub writer: Arc<Mutex<IndexWriter>>,
+    pub fields: SearchFields,
+    pub notify: Arc<Notify>,
+}
+
+impl SearchEngine {
+    pub fn open(index_dir: &Path) -> AppResult<Self> {
+        std::fs::create_dir_all(index_dir)?;
+        let (schema, fields) = build_schema();
+        let dir = MmapDirectory::open(index_dir)?;
+        let index = Index::open_or_create(dir, schema)?;
+
+        // 50 MB heap budget for fast batched indexing of 150k+ messages
+        let writer = index.writer(50_000_000)?;
+        let reader = index
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()?;
+
+        Ok(Self {
+            index,
+            reader,
+            writer: Arc::new(Mutex::new(writer)),
+            fields,
+            notify: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn notify_indexer(&self) {
+        self.notify.notify_one();
+    }
+}

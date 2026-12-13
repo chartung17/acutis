@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+dist/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Local data & env
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.DS_Store

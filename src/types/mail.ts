@@ -1,0 +1,194 @@
+export interface Account {
+  id: number;
+  email: string;
+  displayName: string;
+  provider: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  authType: string;
+  isEnabled: boolean;
+}
+
+export interface Folder {
+  id: number;
+  accountId: number;
+  name: string;
+  imapPath: string;
+  role: string;
+  totalCount: number;
+  unreadCount: number;
+}
+
+export type SortColumn =
+  | "isRead"
+  | "isStarred"
+  | "from"
+  | "subject"
+  | "date"
+  | "size"
+  | "hasAttachments";
+
+export type SortDirection = "asc" | "desc";
+
+export interface SortKey {
+  column: SortColumn;
+  direction: SortDirection;
+}
+
+export interface MessageListQuery {
+  accountId: number | null;
+  folderId: number | null;
+  folderRole: string | null;
+  threaded: boolean;
+  sort: SortKey[];
+  limit: number;
+  offset: number;
+}
+
+export interface SearchQueryRequest {
+  query: string;
+  accountId: number | null;
+  folderId: number | null;
+  threaded: boolean;
+  sort: SortKey[];
+  limit: number;
+}
+
+export interface MessageListItem {
+  id: number;
+  accountId: number;
+  accountEmail: string;
+  folderId: number;
+  threadId: string;
+  threadCount: number;
+  fromName: string;
+  fromAddr: string;
+  toAddrs: string;
+  subject: string;
+  snippet: string;
+  highlightedSnippet: string | null;
+  date: number;
+  sizeBytes: number;
+  isRead: boolean;
+  isStarred: boolean;
+  hasAttachments: boolean;
+}
+
+export interface MessageListPage {
+  items: MessageListItem[];
+  total: number;
+  queryMs: number;
+}
+
+export interface AttachmentInfo {
+  id: number;
+  messageId: number;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  isInline: boolean;
+}
+
+export interface MessageDetail {
+  id: number;
+  accountId: number;
+  accountEmail: string;
+  folderId: number;
+  threadId: string;
+  messageIdHeader: string | null;
+  fromName: string;
+  fromAddr: string;
+  toAddrs: string;
+  ccAddrs: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml: string | null;
+  date: number;
+  sizeBytes: number;
+  isRead: boolean;
+  isStarred: boolean;
+  hasAttachments: boolean;
+  attachments: AttachmentInfo[];
+}
+
+export interface DraftInput {
+  id: number | null;
+  accountId: number;
+  replyToMessageId: number | null;
+  mode: "new" | "reply" | "reply_all" | "forward";
+  toAddrs: string;
+  ccAddrs: string;
+  bccAddrs: string;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  attachmentsJson: string;
+}
+
+export interface Draft {
+  id: number;
+  accountId: number;
+  replyToMessageId: number | null;
+  mode: "new" | "reply" | "reply_all" | "forward";
+  toAddrs: string;
+  ccAddrs: string;
+  bccAddrs: string;
+  subject: string;
+  bodyHtml: string;
+  bodyText: string;
+  attachmentsJson: string;
+  updatedAt: number;
+}
+
+export interface IndexStatus {
+  totalMessages: number;
+  pendingIndex: number;
+  indexedMessages: number;
+}
+
+export interface AddressSuggestion {
+  name: string;
+  email: string;
+  frequency: number;
+}
+
+export type ThemeMode = "light" | "dark";
+export type TabThemeOverride = "inherit" | "light" | "dark";
+
+export type OpenTab =
+  | {
+      id: "inbox";
+      kind: "inbox";
+      title: string;
+    }
+  | {
+      id: string;
+      kind: "message";
+      title: string;
+      messageId: number;
+      accountId: number;
+      threadId: string;
+      themeOverride: TabThemeOverride;
+    }
+  | {
+      id: string;
+      kind: "compose";
+      title: string;
+      draftId: number | null;
+      accountId: number;
+      mode: "new" | "reply" | "reply_all" | "forward";
+      replyToMessageId: number | null;
+      initialTo: string;
+      initialCc: string;
+      initialSubject: string;
+      initialBody: string;
+    };
+
+export interface ActiveMailbox {
+  label: string;
+  accountId: number | null;
+  folderId: number | null;
+  folderRole: string | null;
+}

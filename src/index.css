@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+  }
+}
+
+/* Highlight styling for Tantivy search snippets */
+.search-snippet b {
+  font-weight: 600;
+  color: inherit;
+  background-color: rgba(250, 204, 21, 0.35);
+  border-radius: 2px;
+  padding: 0 2px;
+}
+
+.dark .search-snippet b {
+  background-color: rgba(234, 179, 8, 0.28);
+  color: #fef08a;
+}
+
+/* Subtle desktop scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}

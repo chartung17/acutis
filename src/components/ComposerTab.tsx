@@ -1,0 +1,354 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  Bold,
+  Check,
+  Italic,
+  Link2,
+  List,
+  Paperclip,
+  Send,
+  Trash2,
+} from "lucide-react";
+import { api } from "../lib/api";
+import type { Account, AddressSuggestion } from "../types/mail";
+
+interface ComposerTabProps {
+  accounts: Account[];
+  initialAccountId: number;
+  initialDraftId: number | null;
+  mode: "new" | "reply" | "reply_all" | "forward";
+  replyToMessageId: number | null;
+  initialTo: string;
+  initialCc: string;
+  initialSubject: string;
+  initialBody: string;
+  onClose: () => void;
+}
+
+export function ComposerTab({
+  accounts,
+  initialAccountId,
+  initialDraftId,
+  mode,
+  replyToMessageId,
+  initialTo,
+  initialCc,
+  initialSubject,
+  initialBody,
+  onClose,
+}: ComposerTabProps) {
+  const [accountId, setAccountId] = useState(initialAccountId);
+  const [draftId, setDraftId] = useState<number | null>(initialDraftId);
+  const [toAddrs, setToAddrs] = useState(initialTo);
+  const [ccAddrs, setCcAddrs] = useState(initialCc);
+  const [bccAddrs, setBccAddrs] = useState("");
+  const [showCcBcc, setShowCcBcc] = useState(Boolean(initialCc));
+  const [subject, setSubject] = useState(initialSubject);
+  const [body, setBody] = useState(initialBody);
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
+  const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
+  const [sendNotice, setSendNotice] = useState<string | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Local SQLite address autocomplete on "To" field
+  useEffect(() => {
+    const lastPart = toAddrs.split(",").pop()?.trim() ?? "";
+    if (lastPart.length < 2) {
+      setSuggestions([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      api
+        .autocompleteAddresses(lastPart, 6)
+        .then(setSuggestions)
+        .catch(() => setSuggestions([]));
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [toAddrs]);
+
+  // Debounced auto-save to SQLite drafts table
+  useEffect(() => {
+    if (!toAddrs && !subject && !body) return;
+    setSaveState("saving");
+    const timer = setTimeout(() => {
+      api
+        .saveDraft({
+          id: draftId,
+          accountId,
+          replyToMessageId,
+          mode,
+          toAddrs,
+          ccAddrs,
+          bccAddrs,
+          subject,
+          bodyHtml: body.replace(/\n/g, "<br/>"),
+          bodyText: body,
+          attachmentsJson: JSON.stringify(attachments),
+        })
+        .then((saved) => {
+          setDraftId(saved.id);
+          setSaveState("saved");
+        })
+        .catch(() => setSaveState("idle"));
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [
+    accountId,
+    draftId,
+    replyToMessageId,
+    mode,
+    toAddrs,
+    ccAddrs,
+    bccAddrs,
+    subject,
+    body,
+    attachments,
+  ]);
+
+  const applySuggestion = (s: AddressSuggestion) => {
+    const parts = toAddrs.split(",");
+    parts[parts.length - 1] = ` ${s.email}`;
+    setToAddrs(parts.join(",").replace(/^,\s*/, "").trim() + ", ");
+    setSuggestions([]);
+  };
+
+  const insertFormat = (prefix: string, suffix = "") => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const selected = body.slice(start, end);
+    const next =
+      body.slice(0, start) + prefix + selected + suffix + body.slice(end);
+    setBody(next);
+    setTimeout(() => {
+      el.focus();
+      el.setSelectionRange(start + prefix.length, end + prefix.length);
+    }, 0);
+  };
+
+  const handleDiscard = async () => {
+    if (draftId != null) {
+      await api.deleteDraft(draftId).catch(() => {});
+    }
+    onClose();
+  };
+
+  return (
+    <div className="flex min-w-0 flex-1 flex-col bg-white dark:bg-slate-900">
+      {/* Composer Header */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50/80 px-3 dark:border-slate-800 dark:bg-slate-950/60">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              setSendNotice(
+                "SMTP sending will be wired in Phase 2 — your draft is safely saved in SQLite."
+              )
+            }
+            className="flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700"
+          >
+            <Send className="h-3.5 w-3.5" />
+            <span>Send</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-600 hover:bg-slate-200/80 dark:text-slate-300 dark:hover:bg-slate-800"
+          >
+            <Paperclip className="h-3.5 w-3.5" />
+            <span>Attach</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []).map((f) => f.name);
+              if (files.length) setAttachments((prev) => [...prev, ...files]);
+            }}
+          />
+
+          <button
+            type="button"
+            onClick={handleDiscard}
+            className="flex items-center gap-1 rounded px-2 py-1 text-xs text-slate-500 hover:bg-red-100 hover:text-red-600 dark:text-slate-400 dark:hover:bg-red-950/60 dark:hover:text-red-400"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            <span>Discard</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 text-[11px] text-slate-400">
+          {saveState === "saving" && <span>Saving draft...</span>}
+          {saveState === "saved" && (
+            <span className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+              <Check className="h-3 w-3" />
+              <span>Draft auto-saved</span>
+            </span>
+          )}
+        </div>
+      </div>
+
+      {sendNotice && (
+        <div className="border-b border-blue-200 bg-blue-50 px-4 py-1.5 text-xs text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/50 dark:text-blue-200">
+          {sendNotice}
+        </div>
+      )}
+
+      {/* Fields */}
+      <div className="border-b border-slate-200 px-4 py-2 space-y-1.5 text-xs dark:border-slate-800">
+        <div className="flex items-center gap-2">
+          <label className="w-14 shrink-0 text-slate-400">From</label>
+          <select
+            value={accountId}
+            onChange={(e) => setAccountId(Number(e.target.value))}
+            className="flex-1 rounded border border-transparent bg-transparent py-1 text-slate-800 outline-none focus:border-slate-300 dark:text-slate-200 dark:focus:border-slate-700"
+          >
+            {accounts.map((a) => (
+              <option key={a.id} value={a.id} className="dark:bg-slate-900">
+                {a.displayName} &lt;{a.email}&gt;
+              </option>
+            ))}
+          </select>
+          {!showCcBcc && (
+            <button
+              type="button"
+              onClick={() => setShowCcBcc(true)}
+              className="text-[11px] text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              Cc / Bcc
+            </button>
+          )}
+        </div>
+
+        <div className="relative flex items-center gap-2">
+          <label className="w-14 shrink-0 text-slate-400">To</label>
+          <input
+            type="text"
+            value={toAddrs}
+            onChange={(e) => setToAddrs(e.target.value)}
+            placeholder="Recipients (autocompletes from local mail history)"
+            className="flex-1 border-b border-slate-100 bg-transparent py-1 text-slate-900 outline-none focus:border-blue-500 dark:border-slate-800 dark:text-slate-100"
+          />
+          {suggestions.length > 0 && (
+            <div className="absolute top-7 left-16 z-20 w-80 rounded-md border border-slate-200 bg-white py-1 shadow-lg dark:border-slate-700 dark:bg-slate-900">
+              {suggestions.map((s) => (
+                <button
+                  key={s.email}
+                  type="button"
+                  onClick={() => applySuggestion(s)}
+                  className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs hover:bg-blue-50 dark:hover:bg-slate-800"
+                >
+                  <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                    {s.name || s.email}
+                  </span>
+                  <span className="ml-2 truncate text-[11px] text-slate-400">
+                    {s.email}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {showCcBcc && (
+          <>
+            <div className="flex items-center gap-2">
+              <label className="w-14 shrink-0 text-slate-400">Cc</label>
+              <input
+                type="text"
+                value={ccAddrs}
+                onChange={(e) => setCcAddrs(e.target.value)}
+                className="flex-1 border-b border-slate-100 bg-transparent py-1 text-slate-900 outline-none focus:border-blue-500 dark:border-slate-800 dark:text-slate-100"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <label className="w-14 shrink-0 text-slate-400">Bcc</label>
+              <input
+                type="text"
+                value={bccAddrs}
+                onChange={(e) => setBccAddrs(e.target.value)}
+                className="flex-1 border-b border-slate-100 bg-transparent py-1 text-slate-900 outline-none focus:border-blue-500 dark:border-slate-800 dark:text-slate-100"
+              />
+            </div>
+          </>
+        )}
+
+        <div className="flex items-center gap-2">
+          <label className="w-14 shrink-0 text-slate-400">Subject</label>
+          <input
+            type="text"
+            value={subject}
+            onChange={(e) => setSubject(e.target.value)}
+            placeholder="Subject"
+            className="flex-1 bg-transparent py-1 font-medium text-slate-900 outline-none dark:text-slate-100"
+          />
+        </div>
+      </div>
+
+      {/* Basic Formatting Bar */}
+      <div className="flex items-center gap-1 border-b border-slate-100 px-4 py-1 dark:border-slate-800">
+        <button
+          type="button"
+          onClick={() => insertFormat("**", "**")}
+          title="Bold"
+          className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          <Bold className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => insertFormat("_", "_")}
+          title="Italic"
+          className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          <Italic className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => insertFormat("\n- ")}
+          title="Bullet list"
+          className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          <List className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => insertFormat("[", "](https://)")}
+          title="Insert link"
+          className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          <Link2 className="h-3.5 w-3.5" />
+        </button>
+
+        {attachments.length > 0 && (
+          <div className="ml-3 flex flex-wrap gap-1">
+            {attachments.map((name, idx) => (
+              <span
+                key={`${name}-${idx}`}
+                className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+              >
+                <Paperclip className="h-3 w-3" />
+                {name}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Body Editor */}
+      <textarea
+        ref={textareaRef}
+        value={body}
+        onChange={(e) => setBody(e.target.value)}
+        placeholder="Write your message..."
+        className="flex-1 resize-none bg-transparent p-4 text-[13.5px] leading-relaxed text-slate-900 outline-none dark:text-slate-100"
+      />
+    </div>
+  );
+}

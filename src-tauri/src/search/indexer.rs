@@ -1,0 +1,156 @@
+use std::time::Duration;
+
+use tantivy::{doc, Term};
+use tracing::{error, info};
+
+use crate::db::Database;
+use crate::error::AppResult;
+use crate::search::SearchEngine;
+
+const INDEX_BATCH_SIZE: usize = 2000;
+
+struct PendingRow {
+    id: i64,
+    account_id: i64,
+    date: i64,
+    subject: String,
+    from: String,
+    to: String,
+    body: String,
+}
+
+/// Indexes up to `batch_size` rows where `needs_index = 1` into Tantivy, commits,
+/// reloads the reader, and then marks `needs_index = 0` in SQLite.
+/// Crash-safe: if a crash happens before `needs_index = 0` commits, re-indexing deletes
+/// by `message_id` term before adding, preventing duplicate documents.
+pub fn index_pending_batch(
+    db: &Database,
+    search: &SearchEngine,
+    batch_size: usize,
+) -> AppResult<usize> {
+    let rows = {
+        let conn = db.conn()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, account_id, date, subject,
+                    TRIM(from_name || ' ' || from_addr) AS from_full,
+                    to_addrs, body_text
+             FROM messages
+             WHERE needs_index = 1
+             ORDER BY id ASC
+             LIMIT ?1",
+        )?;
+        let fetched = stmt
+            .query_map([batch_size as i64], |r| {
+                Ok(PendingRow {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    date: r.get(2)?,
+                    subject: r.get(3)?,
+                    from: r.get(4)?,
+                    to: r.get(5)?,
+                    body: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        fetched
+    };
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let fields = search.fields;
+    {
+        let mut writer = search
+            .writer
+            .lock()
+            .expect("Tantivy IndexWriter mutex poisoned");
+
+        for row in &rows {
+            let msg_id_u64 = row.id as u64;
+            // Idempotent delete-before-add guarantees crash safety without duplicates
+            writer.delete_term(Term::from_field_u64(fields.message_id, msg_id_u64));
+            writer.add_document(doc!(
+                fields.message_id => msg_id_u64,
+                fields.account_id => row.account_id as u64,
+                fields.date => row.date,
+                fields.subject => row.subject.as_str(),
+                fields.from => row.from.as_str(),
+                fields.to => row.to.as_str(),
+                fields.body => row.body.as_str(),
+            ))?;
+        }
+
+        writer.commit()?;
+    }
+
+    search.reader.reload()?;
+
+    // Flip needs_index = 0 only AFTER Tantivy commit succeeded
+    {
+        let mut conn = db.conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE messages SET needs_index = 0 WHERE id = ?1")?;
+            for row in &rows {
+                stmt.execute([row.id])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    Ok(rows.len())
+}
+
+/// Drains all currently pending `needs_index = 1` rows synchronously (useful in tests or CLI).
+pub fn drain_all_pending(db: &Database, search: &SearchEngine) -> AppResult<usize> {
+    let mut total = 0;
+    loop {
+        let count = index_pending_batch(db, search, INDEX_BATCH_SIZE)?;
+        total += count;
+        if count < INDEX_BATCH_SIZE {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Spawns the background Tokio worker that continuously indexes `needs_index = 1` rows.
+pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
+    tokio::spawn(async move {
+        loop {
+            let db_clone = db.clone();
+            let search_clone = search.clone();
+
+            let res = tokio::task::spawn_blocking(move || {
+                index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
+            })
+            .await;
+
+            match res {
+                Ok(Ok(indexed)) if indexed > 0 => {
+                    info!(indexed, "Tantivy background indexer committed batch");
+                    if indexed == INDEX_BATCH_SIZE {
+                        // More rows likely pending — immediately continue without sleeping
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    error!(%err, "Tantivy background indexing batch failed");
+                }
+                Err(join_err) => {
+                    error!(%join_err, "Tantivy background indexing task panicked");
+                }
+            }
+
+            // Wait for explicit notification or periodic 3s crash-recovery sweep
+            tokio::select! {
+                _ = search.notify.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {},
+            }
+        }
+    });
+}
