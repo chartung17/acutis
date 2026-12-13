@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  path_filters:
+    - "!**/package-lock.json"
+    - "!**/Cargo.lock"
+    - "!**/dist/**"
+    - "!src-tauri/icons/**"
+  auto_review:
+    enabled: true
+    drafts: false
+  path_instructions:
+    - path: "src-tauri/src/db/**"
+      instructions: |
+        Acutis Mail uses SQLite in WAL mode as the single source of truth for mutable state.
+        - Verify all SQL queries use bound parameters and that dynamic ORDER BY clauses only interpolate allowlisted column/direction tokens.
+        - Enforce indexing discipline: do not suggest adding B-tree indexes for every sortable column (only keep default sort composite indexes and sync/index internals).
+        - Ensure write transactions are concise so WAL readers are never starved.
+    - path: "src-tauri/src/search/**"
+      instructions: |
+        Tantivy stores ONLY immutable text fields (message_id, account_id, date, subject, from, to, body).
+        - Flag any code that attempts to mutate Tantivy on read/unread, star, or folder move operations.
+        - Verify crash-safe ordering in the background indexer: Tantivy commit + reader reload must succeed BEFORE SQLite flips `needs_index = 0`.
+        - Verify two-step search hydrates live mutable filters (is_read, is_starred, has_attachments, folder_id, is_deleted) from SQLite.
+    - path: "src-tauri/src/sync/**"
+      instructions: |
+        IMAP/SMTP sync must be resilient and never block the UI or Tauri main thread.
+        - Check for aggressive socket/read/write timeouts and clean reconnection handling after sleep or network drops.
+        - Ensure OAuth2 tokens and passwords are never stored in plaintext in SQLite or logged.
+        - Use `tauri::async_runtime::spawn` (not bare `tokio::spawn`) when spawning from Tauri setup hooks.
+    - path: "src/**"
+      instructions: |
+        - Email HTML must always be sanitized with DOMPurify and rendered inside a sandboxed `<iframe>` with remote images blocked by default.
+        - Keep the message list virtualized (`@tanstack/react-virtual`) and avoid O(N) re-renders over 150k+ rows.
+        - Flag scope creep into explicit non-goals (Calendar, Tasks, Notes, Contacts/CardDAV, POP3, RSS, Chat, EWS, AI features, cloud proxies, OpenPGP/S/MIME).
+
+chat:
+  auto_reply: true
