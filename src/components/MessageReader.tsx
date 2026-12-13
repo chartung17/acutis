@@ -280,7 +280,10 @@ export function MessageReader({
   const effectiveTheme: ThemeMode =
     themeOverride === "inherit" ? globalTheme : themeOverride;
 
-  const primaryMsg = messages[messages.length - 1] ?? null;
+  const primaryMsg =
+    messages.find((m) => m.id === messageId) ??
+    messages[messages.length - 1] ??
+    null;
 
   const cycleThemeOverride = () => {
     if (themeOverride === "inherit") {

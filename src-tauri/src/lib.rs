@@ -40,6 +40,23 @@ fn init_app_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Err
                 "Seeding initial demo dataset for Acutis Mail"
             );
             seed::seed_messages(&mut conn, INITIAL_SEED_COUNT)?;
+        } else {
+            // Reconcile if Tantivy index directory was recreated/empty while SQLite holds indexed mail
+            let indexed_in_sqlite: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE is_deleted = 0 AND needs_index = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            if indexed_in_sqlite > 0 && search.reader.searcher().num_docs() == 0 {
+                info!(
+                    indexed_in_sqlite,
+                    "Tantivy index is empty while SQLite has acknowledged rows; scheduling full rebuild"
+                );
+                conn.execute(
+                    "UPDATE messages SET needs_index = 1 WHERE is_deleted = 0",
+                    [],
+                )?;
+            }
         }
     }
 
@@ -76,6 +93,7 @@ pub fn run() {
             commands::messages::get_message_detail,
             commands::messages::get_thread_messages,
             commands::messages::set_messages_read,
+            commands::messages::set_thread_read,
             commands::messages::set_messages_starred,
             commands::messages::archive_messages,
             commands::messages::delete_messages,

@@ -33,6 +33,9 @@ export const api = {
   setMessagesRead: (ids: number[], isRead: boolean) =>
     invoke<number>("set_messages_read", { ids, isRead }),
 
+  setThreadRead: (accountId: number, threadId: string, isRead: boolean) =>
+    invoke<number>("set_thread_read", { accountId, threadId, isRead }),
+
   setMessagesStarred: (ids: number[], isStarred: boolean) =>
     invoke<number>("set_messages_starred", { ids, isStarred }),
 

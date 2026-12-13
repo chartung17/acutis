@@ -115,9 +115,14 @@ export function App() {
     return accounts.find((a) => a.id === activeMailbox.accountId) ?? null;
   }, [accounts, activeMailbox.accountId]);
 
+  const [draftsById, setDraftsById] = useState<
+    Record<number, import("./types/mail").Draft>
+  >({});
+
   const fetchMessages = useCallback(
-    async (appendOffset = 0) => {
+    async (appendOffset = 0, limitOverride?: number) => {
       setIsLoading(true);
+      const effectiveLimit = limitOverride ?? PAGE_SIZE;
       try {
         if (debouncedQuery.length > 0) {
           const res = await api.searchMessages({
@@ -127,11 +132,42 @@ export function App() {
             folderId: null,
             threaded,
             sort,
-            limit: PAGE_SIZE,
+            limit: effectiveLimit,
           });
           setItems(res.items);
           setTotal(res.total);
           setQueryMs(res.queryMs);
+        } else if (activeMailbox.folderRole === "drafts") {
+          const started = performance.now();
+          const drafts = await api.listDrafts(activeMailbox.accountId);
+          const map: Record<number, import("./types/mail").Draft> = {};
+          const accEmailMap = new Map(accounts.map((a) => [a.id, a.email]));
+          const mapped: MessageListItem[] = drafts.map((d) => {
+            map[d.id] = d;
+            return {
+              id: d.id,
+              accountId: d.accountId,
+              accountEmail: accEmailMap.get(d.accountId) ?? "",
+              folderId: activeMailbox.folderId ?? 0,
+              threadId: `draft-${d.id}`,
+              threadCount: 1,
+              fromName: "Draft",
+              fromAddr: d.toAddrs || "(No recipients)",
+              toAddrs: d.toAddrs,
+              subject: d.subject || "(No subject)",
+              snippet: d.bodyText.replace(/\n/g, " ").slice(0, 140),
+              highlightedSnippet: null,
+              date: d.updatedAt,
+              sizeBytes: d.bodyText.length,
+              isRead: true,
+              isStarred: false,
+              hasAttachments: d.attachmentsJson !== "[]" && d.attachmentsJson.length > 2,
+            };
+          });
+          setDraftsById(map);
+          setItems(mapped);
+          setTotal(mapped.length);
+          setQueryMs(Math.round(performance.now() - started));
         } else {
           const res = await api.listMessages({
             accountId: activeMailbox.accountId,
@@ -139,7 +175,7 @@ export function App() {
             folderRole: activeMailbox.folderRole,
             threaded,
             sort,
-            limit: PAGE_SIZE,
+            limit: effectiveLimit,
             offset: appendOffset,
           });
           if (appendOffset > 0) {
@@ -156,7 +192,7 @@ export function App() {
         setIsLoading(false);
       }
     },
-    [debouncedQuery, searchScope, activeMailbox, threaded, sort]
+    [debouncedQuery, searchScope, activeMailbox, threaded, sort, accounts]
   );
 
   useEffect(() => {
@@ -164,11 +200,18 @@ export function App() {
   }, [fetchMessages]);
 
   const handleLoadMore = useCallback(() => {
-    if (debouncedQuery.length > 0) return;
+    if (debouncedQuery.length > 0 || activeMailbox.folderRole === "drafts") return;
     if (items.length < total && !isLoading) {
       fetchMessages(items.length);
     }
-  }, [debouncedQuery, items.length, total, isLoading, fetchMessages]);
+  }, [
+    debouncedQuery,
+    activeMailbox.folderRole,
+    items.length,
+    total,
+    isLoading,
+    fetchMessages,
+  ]);
 
   const handleSortClick = (column: SortColumn, shiftKey: boolean) => {
     setSort((prev) => {
@@ -198,6 +241,33 @@ export function App() {
 
   const openMessageInTab = useCallback(
     (item: MessageListItem) => {
+      // If viewing Drafts, open the saved draft in a ComposerTab
+      if (activeMailbox.folderRole === "drafts" && draftsById[item.id]) {
+        const draft = draftsById[item.id];
+        const tabId = `compose-draft-${draft.id}`;
+        setTabs((prev) => {
+          if (prev.some((t) => t.id === tabId)) return prev;
+          return [
+            ...prev,
+            {
+              id: tabId,
+              kind: "compose",
+              title: draft.subject || "Draft",
+              draftId: draft.id,
+              accountId: draft.accountId,
+              mode: draft.mode,
+              replyToMessageId: draft.replyToMessageId,
+              initialTo: draft.toAddrs,
+              initialCc: draft.ccAddrs,
+              initialSubject: draft.subject,
+              initialBody: draft.bodyText,
+            },
+          ];
+        });
+        setActiveTabId(tabId);
+        return;
+      }
+
       const tabId = `msg-${item.id}`;
       setTabs((prev) => {
         if (prev.some((t) => t.id === tabId)) return prev;
@@ -216,17 +286,31 @@ export function App() {
       });
       setActiveTabId(tabId);
 
-      // Mark read on open
+      // Mark read on open (entire thread in threaded mode so row doesn't snap back to unread)
       if (!item.isRead) {
-        api.setMessagesRead([item.id], true).then(() => {
+        const markReadPromise = threaded
+          ? api.setThreadRead(item.accountId, item.threadId, true)
+          : api.setMessagesRead([item.id], true);
+        markReadPromise.then(() => {
           setItems((prev) =>
             prev.map((m) => (m.id === item.id ? { ...m, isRead: true } : m))
           );
           refreshMetadata();
+          if (items.length < total) {
+            fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+          }
         });
       }
     },
-    [refreshMetadata]
+    [
+      activeMailbox.folderRole,
+      draftsById,
+      threaded,
+      refreshMetadata,
+      items.length,
+      total,
+      fetchMessages,
+    ]
   );
 
   const openComposerTab = useCallback(
@@ -302,15 +386,27 @@ export function App() {
   );
 
   const handleToggleRead = useCallback(
-    async (id: number, currentIsRead: boolean) => {
+    async (
+      id: number,
+      currentIsRead: boolean,
+      threadRef?: { accountId: number; threadId: string }
+    ) => {
       const next = !currentIsRead;
-      await api.setMessagesRead([id], next);
+      if (threaded && threadRef) {
+        await api.setThreadRead(threadRef.accountId, threadRef.threadId, next);
+      } else {
+        await api.setMessagesRead([id], next);
+      }
       setItems((prev) =>
         prev.map((m) => (m.id === id ? { ...m, isRead: next } : m))
       );
       refreshMetadata();
+      // Invalidate offset pagination when a sort-key field changes on a partially loaded list
+      if (items.length < total) {
+        await fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+      }
     },
-    [refreshMetadata]
+    [threaded, refreshMetadata, items.length, total, fetchMessages]
   );
 
   const handleToggleStar = useCallback(
@@ -320,8 +416,11 @@ export function App() {
       setItems((prev) =>
         prev.map((m) => (m.id === id ? { ...m, isStarred: next } : m))
       );
+      if (items.length < total && sort.some((s) => s.column === "isStarred")) {
+        await fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+      }
     },
-    []
+    [items.length, total, sort, fetchMessages]
   );
 
   const handleArchive = useCallback(
@@ -508,20 +607,30 @@ export function App() {
                 onResetSort={() => setSort([])}
                 onSelect={(item) => setSelectedId(item.id)}
                 onOpenTab={openMessageInTab}
-                onToggleRead={(item) => handleToggleRead(item.id, item.isRead)}
+                onToggleRead={(item) =>
+                  handleToggleRead(item.id, item.isRead, {
+                    accountId: item.accountId,
+                    threadId: item.threadId,
+                  })
+                }
                 onToggleStar={(item) =>
                   handleToggleStar(item.id, item.isStarred)
                 }
                 onLoadMore={handleLoadMore}
-                hasMore={debouncedQuery.length === 0 && items.length < total}
+                hasMore={
+                  debouncedQuery.length === 0 &&
+                  activeMailbox.folderRole !== "drafts" &&
+                  items.length < total
+                }
                 isLoading={isLoading}
               />
 
               {/* Toggleable Reading Preview Pane (Off by default) */}
               {previewPane && (
                 <div className="flex w-[46%] min-w-[360px] shrink-0 border-l border-slate-200 dark:border-slate-800">
-                  {selectedItem ? (
+                  {selectedItem && activeMailbox.folderRole !== "drafts" ? (
                     <MessageReader
+                      key={`preview-${selectedItem.id}`}
                       messageId={selectedItem.id}
                       accountId={selectedItem.accountId}
                       threadId={selectedItem.threadId}
@@ -553,6 +662,7 @@ export function App() {
 
         {activeTab.kind === "message" && (
           <MessageReader
+            key={activeTab.id}
             messageId={activeTab.messageId}
             accountId={activeTab.accountId}
             threadId={activeTab.threadId}
@@ -578,6 +688,7 @@ export function App() {
 
         {activeTab.kind === "compose" && (
           <ComposerTab
+            key={activeTab.id}
             accounts={accounts}
             initialAccountId={activeTab.accountId}
             initialDraftId={activeTab.draftId}
@@ -587,7 +698,28 @@ export function App() {
             initialCc={activeTab.initialCc}
             initialSubject={activeTab.initialSubject}
             initialBody={activeTab.initialBody}
-            onClose={() => closeTab(activeTab.id)}
+            onDraftChange={(patch) =>
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.id === activeTab.id && t.kind === "compose"
+                    ? {
+                        ...t,
+                        ...patch,
+                        title:
+                          patch.initialSubject !== undefined
+                            ? patch.initialSubject || "New Message"
+                            : t.title,
+                      }
+                    : t
+                )
+              )
+            }
+            onClose={() => {
+              closeTab(activeTab.id);
+              if (activeMailbox.folderRole === "drafts") {
+                fetchMessages(0);
+              }
+            }}
           />
         )}
       </div>

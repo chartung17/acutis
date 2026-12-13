@@ -288,125 +288,274 @@ pub fn list_messages(conn: &Connection, query: &MessageListQuery) -> AppResult<M
 /// Step 2 of the two-step search architecture:
 /// Hydrates Tantivy-matched `message_id`s from SQLite and applies live mutable filters
 /// (`is_read`, `is_starred`, `has_attachments`, `folder_id`, `is_deleted = 0`).
+/// Preserves Tantivy relevance order BEFORE applying `limit`, and respects `threaded`.
 /// If `tantivy_hits` is `None`, runs a pure SQLite filter query (e.g. `is:unread has:attachment`).
 pub fn hydrate_search_results(
     conn: &Connection,
     tantivy_hits: Option<&[(i64, Option<String>)]>,
     filters: &LiveSearchFilters,
     sort: &[SortKey],
+    threaded: bool,
     limit: usize,
 ) -> AppResult<MessageListPage> {
     let started = Instant::now();
+    let limit_clamped = limit.clamp(1, 2000);
 
-    let mut where_clauses = vec!["m.is_deleted = 0".to_string()];
-    let mut bind_values: Vec<Box<dyn ToSql>> = Vec::new();
+    let mut base_where = vec!["m.is_deleted = 0".to_string()];
+    let mut base_binds: Vec<Box<dyn ToSql>> = Vec::new();
 
     if let Some(aid) = filters.account_id {
-        bind_values.push(Box::new(aid));
-        where_clauses.push(format!("m.account_id = ?{}", bind_values.len()));
+        base_binds.push(Box::new(aid));
+        base_where.push(format!("m.account_id = ?{}", base_binds.len()));
     }
     if let Some(fid) = filters.folder_id {
-        bind_values.push(Box::new(fid));
-        where_clauses.push(format!("m.folder_id = ?{}", bind_values.len()));
+        base_binds.push(Box::new(fid));
+        base_where.push(format!("m.folder_id = ?{}", base_binds.len()));
     }
     if let Some(is_read) = filters.is_read {
-        bind_values.push(Box::new(if is_read { 1i64 } else { 0i64 }));
-        where_clauses.push(format!("m.is_read = ?{}", bind_values.len()));
+        base_binds.push(Box::new(if is_read { 1i64 } else { 0i64 }));
+        base_where.push(format!("m.is_read = ?{}", base_binds.len()));
     }
     if let Some(is_starred) = filters.is_starred {
-        bind_values.push(Box::new(if is_starred { 1i64 } else { 0i64 }));
-        where_clauses.push(format!("m.is_starred = ?{}", bind_values.len()));
+        base_binds.push(Box::new(if is_starred { 1i64 } else { 0i64 }));
+        base_where.push(format!("m.is_starred = ?{}", base_binds.len()));
     }
     if let Some(has_att) = filters.has_attachments {
-        bind_values.push(Box::new(if has_att { 1i64 } else { 0i64 }));
-        where_clauses.push(format!("m.has_attachments = ?{}", bind_values.len()));
+        base_binds.push(Box::new(if has_att { 1i64 } else { 0i64 }));
+        base_where.push(format!("m.has_attachments = ?{}", base_binds.len()));
     }
     if let Some(before) = filters.before_ts {
-        bind_values.push(Box::new(before));
-        where_clauses.push(format!("m.date <= ?{}", bind_values.len()));
+        base_binds.push(Box::new(before));
+        base_where.push(format!("m.date <= ?{}", base_binds.len()));
     }
     if let Some(after) = filters.after_ts {
-        bind_values.push(Box::new(after));
-        where_clauses.push(format!("m.date >= ?{}", bind_values.len()));
+        base_binds.push(Box::new(after));
+        base_where.push(format!("m.date >= ?{}", base_binds.len()));
     }
 
-    let mut snippet_map: HashMap<i64, Option<String>> = HashMap::new();
-    let mut rank_map: HashMap<i64, usize> = HashMap::new();
+    // Pure SQLite filter query (no Tantivy text clauses)
+    if tantivy_hits.is_none() {
+        let where_sql = base_where.join(" AND ");
+        let limit_i64 = limit_clamped as i64;
+        let limit_idx = base_binds.len() + 1;
 
-    if let Some(hits) = tantivy_hits {
-        if hits.is_empty() {
-            return Ok(MessageListPage {
-                items: Vec::new(),
-                total: 0,
-                query_ms: started.elapsed().as_millis() as u64,
-            });
-        }
-        let mut placeholders = Vec::with_capacity(hits.len());
-        for (idx, (msg_id, snippet)) in hits.iter().enumerate() {
-            bind_values.push(Box::new(*msg_id));
-            placeholders.push(format!("?{}", bind_values.len()));
-            snippet_map.insert(*msg_id, snippet.clone());
-            rank_map.insert(*msg_id, idx);
-        }
-        where_clauses.push(format!("m.id IN ({})", placeholders.join(",")));
+        let sql = if threaded {
+            let order_by = build_order_by(sort, "t.");
+            format!(
+                "WITH ranked AS (
+                    SELECT
+                        m.id, m.account_id, a.email AS account_email, m.folder_id, m.thread_id,
+                        COUNT(*) OVER (PARTITION BY m.account_id, m.thread_id) AS thread_count,
+                        m.from_name, m.from_addr, m.to_addrs, m.subject, m.snippet,
+                        m.date, m.size_bytes,
+                        MIN(m.is_read) OVER (PARTITION BY m.account_id, m.thread_id) AS is_read,
+                        MAX(m.is_starred) OVER (PARTITION BY m.account_id, m.thread_id) AS is_starred,
+                        MAX(m.has_attachments) OVER (PARTITION BY m.account_id, m.thread_id) AS has_attachments,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY m.account_id, m.thread_id
+                            ORDER BY m.date DESC, m.id DESC
+                        ) AS rn
+                    FROM messages m
+                    JOIN accounts a ON a.id = m.account_id
+                    WHERE {where_sql}
+                )
+                SELECT
+                    t.id, t.account_id, t.account_email, t.folder_id, t.thread_id,
+                    t.thread_count, t.from_name, t.from_addr, t.to_addrs, t.subject,
+                    t.snippet, t.date, t.size_bytes, t.is_read, t.is_starred, t.has_attachments
+                FROM ranked t
+                WHERE t.rn = 1
+                ORDER BY {order_by}
+                LIMIT ?{limit_idx}"
+            )
+        } else {
+            let order_by = build_order_by(sort, "m.");
+            format!(
+                "SELECT
+                    m.id, m.account_id, a.email AS account_email, m.folder_id, m.thread_id,
+                    1 AS thread_count, m.from_name, m.from_addr, m.to_addrs, m.subject,
+                    m.snippet, m.date, m.size_bytes, m.is_read, m.is_starred, m.has_attachments
+                 FROM messages m
+                 JOIN accounts a ON a.id = m.account_id
+                 WHERE {where_sql}
+                 ORDER BY {order_by}
+                 LIMIT ?{limit_idx}"
+            )
+        };
+
+        let mut param_refs: Vec<&dyn ToSql> = base_binds.iter().map(|b| b.as_ref()).collect();
+        param_refs.push(&limit_i64);
+        let mut stmt = conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(param_refs.as_slice(), |row| {
+                Ok(MessageListItem {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    account_email: row.get(2)?,
+                    folder_id: row.get(3)?,
+                    thread_id: row.get(4)?,
+                    thread_count: row.get(5)?,
+                    from_name: row.get(6)?,
+                    from_addr: row.get(7)?,
+                    to_addrs: row.get(8)?,
+                    subject: row.get(9)?,
+                    snippet: row.get(10)?,
+                    highlighted_snippet: None,
+                    date: row.get(11)?,
+                    size_bytes: row.get(12)?,
+                    is_read: row.get::<_, i64>(13)? != 0,
+                    is_starred: row.get::<_, i64>(14)? != 0,
+                    has_attachments: row.get::<_, i64>(15)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let total = items.len() as i64;
+        return Ok(MessageListPage {
+            items,
+            total,
+            query_ms: started.elapsed().as_millis() as u64,
+        });
     }
 
-    let where_sql = where_clauses.join(" AND ");
-    let order_clause = if tantivy_hits.is_some() && sort.is_empty() {
-        "m.date DESC".to_string()
-    } else {
-        build_order_by(sort, "m.")
-    };
+    let hits = tantivy_hits.unwrap();
+    if hits.is_empty() {
+        return Ok(MessageListPage {
+            items: Vec::new(),
+            total: 0,
+            query_ms: started.elapsed().as_millis() as u64,
+        });
+    }
 
-    let limit_i64 = (limit.clamp(1, 2000)) as i64;
-    bind_values.push(Box::new(limit_i64));
-    let limit_param_idx = bind_values.len();
+    let mut snippet_map: HashMap<i64, Option<String>> = HashMap::with_capacity(hits.len());
+    let mut rank_map: HashMap<i64, usize> = HashMap::with_capacity(hits.len());
+    for (idx, (msg_id, snippet)) in hits.iter().enumerate() {
+        snippet_map.insert(*msg_id, snippet.clone());
+        rank_map.entry(*msg_id).or_insert(idx);
+    }
 
-    let sql = format!(
-        "SELECT
-            m.id, m.account_id, a.email AS account_email, m.folder_id, m.thread_id,
-            1 AS thread_count, m.from_name, m.from_addr, m.to_addrs, m.subject,
-            m.snippet, m.date, m.size_bytes, m.is_read, m.is_starred, m.has_attachments
-         FROM messages m
-         JOIN accounts a ON a.id = m.account_id
-         WHERE {where_sql}
-         ORDER BY {order_clause}
-         LIMIT ?{limit_param_idx}"
-    );
+    // Hydrate matching rows in chunks of 500 to stay well below SQLite's bind parameter limit
+    // and avoid applying SQLite LIMIT before Tantivy relevance ranking.
+    let mut items: Vec<MessageListItem> = Vec::new();
+    for chunk in hits.chunks(500) {
+        let mut chunk_where = base_where.clone();
+        let mut placeholders = Vec::with_capacity(chunk.len());
+        let start_idx = base_binds.len() + 1;
+        for (i, _) in chunk.iter().enumerate() {
+            placeholders.push(format!("?{}", start_idx + i));
+        }
+        chunk_where.push(format!("m.id IN ({})", placeholders.join(",")));
 
-    let param_refs: Vec<&dyn ToSql> = bind_values.iter().map(|b| b.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql)?;
-    let mut items = stmt
-        .query_map(param_refs.as_slice(), |row| {
-            let id: i64 = row.get(0)?;
-            Ok(MessageListItem {
-                id,
-                account_id: row.get(1)?,
-                account_email: row.get(2)?,
-                folder_id: row.get(3)?,
-                thread_id: row.get(4)?,
-                thread_count: row.get(5)?,
-                from_name: row.get(6)?,
-                from_addr: row.get(7)?,
-                to_addrs: row.get(8)?,
-                subject: row.get(9)?,
-                snippet: row.get(10)?,
-                highlighted_snippet: snippet_map.get(&id).cloned().flatten(),
-                date: row.get(11)?,
-                size_bytes: row.get(12)?,
-                is_read: row.get::<_, i64>(13)? != 0,
-                is_starred: row.get::<_, i64>(14)? != 0,
-                has_attachments: row.get::<_, i64>(15)? != 0,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        let sql = format!(
+            "SELECT
+                m.id, m.account_id, a.email AS account_email, m.folder_id, m.thread_id,
+                1 AS thread_count, m.from_name, m.from_addr, m.to_addrs, m.subject,
+                m.snippet, m.date, m.size_bytes, m.is_read, m.is_starred, m.has_attachments
+             FROM messages m
+             JOIN accounts a ON a.id = m.account_id
+             WHERE {}",
+            chunk_where.join(" AND ")
+        );
 
-    // Preserve Tantivy relevance order when user has not explicitly sorted search results
-    if tantivy_hits.is_some() && sort.is_empty() {
+        let mut param_refs: Vec<&dyn ToSql> = base_binds.iter().map(|b| b.as_ref()).collect();
+        for (msg_id, _) in chunk {
+            param_refs.push(msg_id);
+        }
+
+        let mut stmt = conn.prepare(&sql)?;
+        let chunk_items = stmt
+            .query_map(param_refs.as_slice(), |row| {
+                let id: i64 = row.get(0)?;
+                Ok(MessageListItem {
+                    id,
+                    account_id: row.get(1)?,
+                    account_email: row.get(2)?,
+                    folder_id: row.get(3)?,
+                    thread_id: row.get(4)?,
+                    thread_count: row.get(5)?,
+                    from_name: row.get(6)?,
+                    from_addr: row.get(7)?,
+                    to_addrs: row.get(8)?,
+                    subject: row.get(9)?,
+                    snippet: row.get(10)?,
+                    highlighted_snippet: snippet_map.get(&id).cloned().flatten(),
+                    date: row.get(11)?,
+                    size_bytes: row.get(12)?,
+                    is_read: row.get::<_, i64>(13)? != 0,
+                    is_starred: row.get::<_, i64>(14)? != 0,
+                    has_attachments: row.get::<_, i64>(15)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        items.extend(chunk_items);
+    }
+
+    // Group matching hits by (account_id, thread_id) when threaded view is active
+    if threaded {
+        // Sort by Tantivy rank first so each thread keeps its highest-relevance hit as representative
         items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
+        let mut grouped: HashMap<(i64, String), usize> = HashMap::new();
+        let mut deduped: Vec<MessageListItem> = Vec::with_capacity(items.len());
+        for item in items {
+            let key = (item.account_id, item.thread_id.clone());
+            if let Some(&pos) = grouped.get(&key) {
+                let rep = &mut deduped[pos];
+                rep.thread_count += 1;
+                rep.is_read = rep.is_read && item.is_read;
+                rep.is_starred = rep.is_starred || item.is_starred;
+                rep.has_attachments = rep.has_attachments || item.has_attachments;
+                if item.date > rep.date {
+                    rep.date = item.date;
+                }
+            } else {
+                grouped.insert(key, deduped.len());
+                deduped.push(item);
+            }
+        }
+        items = deduped;
+    }
+
+    // Apply relevance order (default) or explicit user sort BEFORE truncating to `limit`
+    if sort.is_empty() {
+        items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
+    } else {
+        items.sort_by(|a, b| {
+            for key in sort {
+                let ord = match key.column {
+                    SortColumn::IsRead => a.is_read.cmp(&b.is_read),
+                    SortColumn::IsStarred => a.is_starred.cmp(&b.is_starred),
+                    SortColumn::From => {
+                        let fa = if a.from_name.is_empty() {
+                            &a.from_addr
+                        } else {
+                            &a.from_name
+                        };
+                        let fb = if b.from_name.is_empty() {
+                            &b.from_addr
+                        } else {
+                            &b.from_name
+                        };
+                        fa.to_lowercase().cmp(&fb.to_lowercase())
+                    }
+                    SortColumn::Subject => a.subject.to_lowercase().cmp(&b.subject.to_lowercase()),
+                    SortColumn::Date => a.date.cmp(&b.date),
+                    SortColumn::Size => a.size_bytes.cmp(&b.size_bytes),
+                    SortColumn::HasAttachments => a.has_attachments.cmp(&b.has_attachments),
+                };
+                let directed = match key.direction {
+                    SortDirection::Asc => ord,
+                    SortDirection::Desc => ord.reverse(),
+                };
+                if directed != std::cmp::Ordering::Equal {
+                    return directed;
+                }
+            }
+            b.date.cmp(&a.date).then_with(|| b.id.cmp(&a.id))
+        });
     }
 
     let total = items.len() as i64;
+    items.truncate(limit_clamped);
     Ok(MessageListPage {
         items,
         total,
@@ -423,7 +572,7 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
                     m.is_read, m.is_starred, m.has_attachments
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
-             WHERE m.id = ?1",
+             WHERE m.id = ?1 AND m.is_deleted = 0",
             [message_id],
             |row| {
                 Ok(MessageDetail {
@@ -554,6 +703,22 @@ pub fn set_messages_read(conn: &mut Connection, ids: &[i64], is_read: bool) -> A
     Ok(updated)
 }
 
+pub fn set_thread_read(
+    conn: &Connection,
+    account_id: i64,
+    thread_id: &str,
+    is_read: bool,
+) -> AppResult<usize> {
+    let val = if is_read { 1i64 } else { 0i64 };
+    let updated = conn.execute(
+        "UPDATE messages
+         SET is_read = ?1
+         WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0",
+        params![val, account_id, thread_id],
+    )?;
+    Ok(updated)
+}
+
 pub fn set_messages_starred(
     conn: &mut Connection,
     ids: &[i64],
@@ -648,7 +813,7 @@ pub fn delete_messages(conn: &mut Connection, ids: &[i64]) -> AppResult<usize> {
 pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
     let now = chrono::Utc::now().timestamp();
     let id = if let Some(existing_id) = input.id {
-        conn.execute(
+        let affected = conn.execute(
             "UPDATE drafts
              SET account_id = ?1, reply_to_message_id = ?2, mode = ?3,
                  to_addrs = ?4, cc_addrs = ?5, bcc_addrs = ?6,
@@ -670,6 +835,11 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 existing_id
             ],
         )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!(
+                "Draft {existing_id} not found"
+            )));
+        }
         existing_id
     } else {
         conn.execute(

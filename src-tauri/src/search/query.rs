@@ -246,7 +246,14 @@ pub fn execute_search(
     let conn = db.conn()?;
 
     if !parsed.has_tantivy_clauses() {
-        return hydrate_search_results(&conn, None, &live_filters, &req.sort, req.limit);
+        return hydrate_search_results(
+            &conn,
+            None,
+            &live_filters,
+            &req.sort,
+            req.threaded,
+            req.limit,
+        );
     }
 
     let fields = search.fields;
@@ -331,13 +338,19 @@ pub fn execute_search(
     }
 
     if must_clauses.is_empty() {
-        return hydrate_search_results(&conn, None, &live_filters, &req.sort, req.limit);
+        return hydrate_search_results(
+            &conn,
+            None,
+            &live_filters,
+            &req.sort,
+            req.threaded,
+            req.limit,
+        );
     }
 
     let final_query = BooleanQuery::new(must_clauses);
     let searcher = search.reader.searcher();
-    let candidate_limit = (req.limit.clamp(1, 500) * 4).min(2000);
-    let top_docs = searcher.search(&final_query, &TopDocs::with_limit(candidate_limit))?;
+    let target_limit = req.limit.clamp(1, 2000);
 
     let mut body_snippet_gen = SnippetGenerator::create(&searcher, &final_query, fields.body)?;
     body_snippet_gen.set_max_num_chars(160);
@@ -355,38 +368,70 @@ pub fn execute_search(
         .flat_map(|s| tokenize_text(&search.index, s))
         .collect();
 
-    let mut hits: Vec<(i64, Option<String>)> = Vec::with_capacity(top_docs.len());
-    for (_score, doc_addr) in top_docs {
-        let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
-        if let Some(msg_id) = retrieved
-            .get_first(fields.message_id)
-            .and_then(|v| v.as_u64())
-        {
-            let body_snip = body_snippet_gen.snippet_from_doc(&retrieved).to_html();
-            let snippet_html = if !body_snip.is_empty() {
-                Some(body_snip)
-            } else {
-                let subj_snip = subject_snippet_gen.snippet_from_doc(&retrieved).to_html();
-                if !subj_snip.is_empty() {
-                    Some(subj_snip)
-                } else {
-                    let body_text = retrieved
-                        .get_first(fields.body)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let subj_text = retrieved
-                        .get_first(fields.subject)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    build_fuzzy_snippet(body_text, &highlight_terms)
-                        .or_else(|| build_fuzzy_snippet(subj_text, &highlight_terms))
-                }
-            };
-            hits.push((msg_id as i64, snippet_html));
+    // Escalate candidate budget when live SQLite filters prune Tantivy hits so eligible matches
+    // are not starved by higher-ranked ineligible (e.g. read or deleted) documents.
+    let total_docs = (searcher.num_docs() as usize).max(1);
+    let initial_cap = (target_limit * 4).min(total_docs).max(1);
+    let mut candidate_caps = vec![initial_cap];
+    for cap in [10_000usize, 50_000usize, total_docs] {
+        let clamped = cap.min(total_docs);
+        if clamped > *candidate_caps.last().unwrap() {
+            candidate_caps.push(clamped);
         }
     }
 
-    hydrate_search_results(&conn, Some(&hits), &live_filters, &req.sort, req.limit)
+    let mut last_page = None;
+    for cap in candidate_caps {
+        let top_docs = searcher.search(&final_query, &TopDocs::with_limit(cap))?;
+        let exhausted = top_docs.len() < cap;
+
+        let mut hits: Vec<(i64, Option<String>)> = Vec::with_capacity(top_docs.len());
+        for (_score, doc_addr) in top_docs {
+            let retrieved: TantivyDocument = searcher.doc(doc_addr)?;
+            if let Some(msg_id) = retrieved
+                .get_first(fields.message_id)
+                .and_then(|v| v.as_u64())
+            {
+                let body_snip = body_snippet_gen.snippet_from_doc(&retrieved).to_html();
+                let snippet_html = if !body_snip.is_empty() {
+                    Some(body_snip)
+                } else {
+                    let subj_snip = subject_snippet_gen.snippet_from_doc(&retrieved).to_html();
+                    if !subj_snip.is_empty() {
+                        Some(subj_snip)
+                    } else {
+                        let body_text = retrieved
+                            .get_first(fields.body)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let subj_text = retrieved
+                            .get_first(fields.subject)
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        build_fuzzy_snippet(body_text, &highlight_terms)
+                            .or_else(|| build_fuzzy_snippet(subj_text, &highlight_terms))
+                    }
+                };
+                hits.push((msg_id as i64, snippet_html));
+            }
+        }
+
+        let page = hydrate_search_results(
+            &conn,
+            Some(&hits),
+            &live_filters,
+            &req.sort,
+            req.threaded,
+            target_limit,
+        )?;
+        let enough = page.items.len() >= target_limit;
+        last_page = Some(page);
+        if enough || exhausted {
+            break;
+        }
+    }
+
+    Ok(last_page.unwrap())
 }
 
 fn escape_html(s: &str) -> String {

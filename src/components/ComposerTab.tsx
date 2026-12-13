@@ -22,6 +22,14 @@ interface ComposerTabProps {
   initialCc: string;
   initialSubject: string;
   initialBody: string;
+  onDraftChange?: (patch: {
+    draftId?: number | null;
+    accountId?: number;
+    initialTo?: string;
+    initialCc?: string;
+    initialSubject?: string;
+    initialBody?: string;
+  }) => void;
   onClose: () => void;
 }
 
@@ -35,6 +43,7 @@ export function ComposerTab({
   initialCc,
   initialSubject,
   initialBody,
+  onDraftChange,
   onClose,
 }: ComposerTabProps) {
   const [accountId, setAccountId] = useState(initialAccountId);
@@ -49,8 +58,32 @@ export function ComposerTab({
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">("idle");
   const [sendNotice, setSendNotice] = useState<string | null>(null);
+  const [discardError, setDiscardError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightSaveRef = useRef<Promise<number | null> | null>(null);
+  const discardingRef = useRef(false);
+  const draftIdRef = useRef<number | null>(initialDraftId);
+
+  useEffect(() => {
+    draftIdRef.current = draftId;
+  }, [draftId]);
+
+  const onDraftChangeRef = useRef(onDraftChange);
+  onDraftChangeRef.current = onDraftChange;
+
+  // Keep parent tab state synced so switching away from this tab never loses edits
+  useEffect(() => {
+    onDraftChangeRef.current?.({
+      draftId,
+      accountId,
+      initialTo: toAddrs,
+      initialCc: ccAddrs,
+      initialSubject: subject,
+      initialBody: body,
+    });
+  }, [draftId, accountId, toAddrs, ccAddrs, subject, body]);
 
   // Local SQLite address autocomplete on "To" field
   useEffect(() => {
@@ -70,12 +103,14 @@ export function ComposerTab({
 
   // Debounced auto-save to SQLite drafts table
   useEffect(() => {
+    if (discardingRef.current) return;
     if (!toAddrs && !subject && !body) return;
     setSaveState("saving");
     const timer = setTimeout(() => {
-      api
+      if (discardingRef.current) return;
+      const promise = api
         .saveDraft({
-          id: draftId,
+          id: draftIdRef.current,
           accountId,
           replyToMessageId,
           mode,
@@ -88,15 +123,23 @@ export function ComposerTab({
           attachmentsJson: JSON.stringify(attachments),
         })
         .then((saved) => {
-          setDraftId(saved.id);
-          setSaveState("saved");
+          if (!discardingRef.current) {
+            draftIdRef.current = saved.id;
+            setDraftId(saved.id);
+            setSaveState("saved");
+          }
+          return saved.id;
         })
-        .catch(() => setSaveState("idle"));
+        .catch(() => {
+          if (!discardingRef.current) setSaveState("idle");
+          return draftIdRef.current;
+        });
+      inFlightSaveRef.current = promise;
     }, 600);
+    saveTimerRef.current = timer;
     return () => clearTimeout(timer);
   }, [
     accountId,
-    draftId,
     replyToMessageId,
     mode,
     toAddrs,
@@ -130,8 +173,25 @@ export function ComposerTab({
   };
 
   const handleDiscard = async () => {
-    if (draftId != null) {
-      await api.deleteDraft(draftId).catch(() => {});
+    discardingRef.current = true;
+    setDiscardError(null);
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    let idToDelete = draftIdRef.current;
+    if (inFlightSaveRef.current) {
+      const savedId = await inFlightSaveRef.current;
+      if (savedId != null) idToDelete = savedId;
+    }
+    if (idToDelete != null) {
+      try {
+        await api.deleteDraft(idToDelete);
+      } catch (err) {
+        discardingRef.current = false;
+        setDiscardError(`Failed to delete draft: ${String(err)}`);
+        return;
+      }
     }
     onClose();
   };
@@ -197,6 +257,15 @@ export function ComposerTab({
       {sendNotice && (
         <div className="border-b border-blue-200 bg-blue-50 px-4 py-1.5 text-xs text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/50 dark:text-blue-200">
           {sendNotice}
+        </div>
+      )}
+
+      {discardError && (
+        <div
+          role="alert"
+          className="border-b border-red-200 bg-red-50 px-4 py-1.5 text-xs text-red-800 dark:border-red-900/50 dark:bg-red-950/50 dark:text-red-200"
+        >
+          {discardError}
         </div>
       )}
 

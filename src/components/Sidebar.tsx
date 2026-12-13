@@ -147,7 +147,9 @@ export function Sidebar({
               <nav className="space-y-0.5">
                 {accFolders.map((folder) => {
                   const Icon = folderIcon(folder.role);
-                  const active = isSelected(account.id, folder.id, null);
+                  const active =
+                    activeMailbox.accountId === account.id &&
+                    activeMailbox.folderId === folder.id;
                   return (
                     <button
                       key={folder.id}
@@ -157,7 +159,7 @@ export function Sidebar({
                           label: `${folder.name} — ${account.email}`,
                           accountId: account.id,
                           folderId: folder.id,
-                          folderRole: null,
+                          folderRole: folder.role,
                         })
                       }
                       className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors ${
