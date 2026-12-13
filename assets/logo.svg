@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Acutis Mail Logo">
+  <defs>
+    <!-- Cobalt to Royal Blue squircle background -->
+    <linearGradient id="bgGrad" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+
+    <!-- Warm luminous gold disc gradient -->
+    <radialGradient id="discGrad" cx="45%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="52%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </radialGradient>
+
+    <!-- Thin golden halo ring gradient -->
+    <linearGradient id="haloGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="50%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+
+    <!-- Subtle envelope shading -->
+    <linearGradient id="envInner" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+    <linearGradient id="envSideL" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="envSideR" x1="100%" y1="50%" x2="0%" y2="50%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E2E8F0"/>
+    </linearGradient>
+    <linearGradient id="envBottom" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+
+    <!-- Soft drop shadow for the envelope -->
+    <filter id="envShadow" x="-12%" y="-12%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#0F172A" flood-opacity="0.24"/>
+    </filter>
+
+    <!-- Soft warm glow behind the gold disc -->
+    <filter id="discGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <!-- Clip inside the open envelope cavity so the gold disc & halo tuck behind the bottom flaps -->
+    <clipPath id="envelopeCavity">
+      <path d="M96 206 L239 102 Q256 90 273 102 L416 206 L416 384 Q416 408 392 408 L120 408 Q96 408 96 384 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded-square macOS/desktop squircle -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
+
+  <!-- Subtle top inner highlight -->
+  <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="3"/>
+
+  <!-- Open Envelope Group -->
+  <g filter="url(#envShadow)">
+    <!-- Back / open top flap -->
+    <path d="M96 212 L239 108 Q256 96 273 108 L416 212 L416 376 Q416 400 392 400 L120 400 Q96 400 96 376 Z" fill="url(#envInner)"/>
+
+    <!-- Luminous gold disc + delicate halo ring rising from inside the open envelope -->
+    <g clip-path="url(#envelopeCavity)">
+      <!-- Subtle warm ambient glow -->
+      <circle cx="256" cy="274" r="82" fill="#FDE047" fill-opacity="0.22" filter="url(#discGlow)"/>
+      <!-- Thin concentric golden halo ring -->
+      <circle cx="256" cy="274" r="96" fill="none" stroke="url(#haloGrad)" stroke-width="6.5"/>
+      <!-- Glowing warm gold disc -->
+      <circle cx="256" cy="274" r="72" fill="url(#discGrad)"/>
+    </g>
+
+    <!-- Left envelope wing -->
+    <path d="M96 212 L242 308 L112 396 Q96 390 96 376 Z" fill="url(#envSideL)"/>
+
+    <!-- Right envelope wing -->
+    <path d="M416 212 L270 308 L400 396 Q416 390 416 376 Z" fill="url(#envSideR)"/>
+
+    <!-- Crisp bottom front fold -->
+    <path d="M104 394 L238 294 Q256 280 274 294 L408 394 Q401 400 392 400 L120 400 Q111 400 104 394 Z" fill="url(#envBottom)"/>
+
+    <!-- Delicate hairline crease lines for crisp vector geometry -->
+    <path d="M96 212 L238 304 M416 212 L274 304" stroke="#CBD5E1" stroke-width="2" stroke-opacity="0.65" fill="none"/>
+    <path d="M104 394 L238 294 Q256 280 274 294 L408 394" stroke="#CBD5E1" stroke-width="2" stroke-opacity="0.55" fill="none"/>
+  </g>
+</svg>
