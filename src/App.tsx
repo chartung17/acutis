@@ -413,21 +413,17 @@ export function App() {
     [accounts, activeMailbox.accountId]
   );
 
-  const closeTab = useCallback(
-    (tabId: string) => {
-      if (tabId === "inbox") return;
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId);
-        const next = prev.filter((t) => t.id !== tabId);
-        if (activeTabId === tabId) {
-          const fallback = next[Math.max(0, idx - 1)]?.id ?? "inbox";
-          setActiveTabId(fallback);
-        }
-        return next;
-      });
-    },
-    [activeTabId]
-  );
+  const closeTab = useCallback((tabId: string) => {
+    if (tabId === "inbox") return;
+    setTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx === -1) return prev;
+      const next = prev.filter((t) => t.id !== tabId);
+      const fallback = next[Math.max(0, idx - 1)]?.id ?? "inbox";
+      setActiveTabId((curr) => (curr === tabId ? fallback : curr));
+      return next;
+    });
+  }, []);
 
   const handleToggleRead = useCallback(
     async (
@@ -824,9 +820,7 @@ export function App() {
             }
             onClose={() => {
               closeTab(activeTab.id);
-              if (activeMailbox.folderRole === "drafts") {
-                fetchMessages(0);
-              }
+              setDraftsReloadTick((t) => t + 1);
             }}
           />
         )}

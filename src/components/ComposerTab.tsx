@@ -66,6 +66,7 @@ export function ComposerTab({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inFlightSaveRef = useRef<Promise<number | null> | null>(null);
+  const hasInFlightSaveRef = useRef(false);
   const discardingRef = useRef(false);
   const draftIdRef = useRef<number | null>(initialDraftId);
   const saveSeqRef = useRef(0);
@@ -107,6 +108,7 @@ export function ComposerTab({
 
   const persistCurrentDraft = (overrideId?: number | null) => {
     const seq = ++saveSeqRef.current;
+    hasInFlightSaveRef.current = true;
     const prev = inFlightSaveRef.current ?? Promise.resolve(draftIdRef.current);
     const next = prev.then(async (prevId) => {
       const latestId = prevId ?? draftIdRef.current;
@@ -130,7 +132,7 @@ export function ComposerTab({
           // Always retain the created draft ID even if a newer save is already queued
           draftIdRef.current = saved.id;
           setDraftId(saved.id);
-          if (seq === saveSeqRef.current) {
+          if (seq === saveSeqRef.current && saveTimerRef.current === null) {
             setSaveState("saved");
           }
         }
@@ -141,6 +143,10 @@ export function ComposerTab({
           setSaveState(msg.includes("Not found") ? "not_found" : "error");
         }
         return targetId;
+      } finally {
+        if (seq === saveSeqRef.current) {
+          hasInFlightSaveRef.current = false;
+        }
       }
     });
     inFlightSaveRef.current = next;
@@ -150,9 +156,11 @@ export function ComposerTab({
   // Debounced auto-save to SQLite drafts table (serialized behind any in-flight save)
   useEffect(() => {
     if (discardingRef.current || saveState === "not_found") return;
-    // Only skip creating a brand-new empty draft; clearing fields on an existing saved draft must persist
+    // Only skip creating a brand-new untouched empty draft; clearing fields on an
+    // existing or in-flight draft must persist to the saved row.
     if (
       draftIdRef.current === null &&
+      !hasInFlightSaveRef.current &&
       !toAddrs &&
       !ccAddrs &&
       !bccAddrs &&
@@ -164,11 +172,17 @@ export function ComposerTab({
     }
     setSaveState("saving");
     const timer = setTimeout(() => {
+      saveTimerRef.current = null;
       if (discardingRef.current) return;
       persistCurrentDraft();
     }, 600);
     saveTimerRef.current = timer;
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (saveTimerRef.current === timer) {
+        saveTimerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     accountId,
