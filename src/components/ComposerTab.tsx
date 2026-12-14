@@ -10,7 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { api } from "../lib/api";
-import type { Account, AddressSuggestion } from "../types/mail";
+import type { Account, AddressSuggestion, Draft } from "../types/mail";
 
 interface ComposerTabProps {
   accounts: Account[];
@@ -30,6 +30,7 @@ interface ComposerTabProps {
     initialSubject?: string;
     initialBody?: string;
   }) => void;
+  onDraftSaved?: (draft: Draft) => void;
   onClose: () => void;
 }
 
@@ -44,6 +45,7 @@ export function ComposerTab({
   initialSubject,
   initialBody,
   onDraftChange,
+  onDraftSaved,
   onClose,
 }: ComposerTabProps) {
   const [accountId, setAccountId] = useState(initialAccountId);
@@ -68,8 +70,34 @@ export function ComposerTab({
   const inFlightSaveRef = useRef<Promise<number | null> | null>(null);
   const hasInFlightSaveRef = useRef(false);
   const discardingRef = useRef(false);
+  const skippedSaveDuringDiscardRef = useRef(false);
+  const isFirstRenderRef = useRef(true);
+  const mountedRef = useRef(true);
   const draftIdRef = useRef<number | null>(initialDraftId);
   const saveSeqRef = useRef(0);
+
+  const latestDraftRef = useRef({
+    accountId,
+    replyToMessageId,
+    mode,
+    toAddrs,
+    ccAddrs,
+    bccAddrs,
+    subject,
+    body,
+    attachments,
+  });
+  latestDraftRef.current = {
+    accountId,
+    replyToMessageId,
+    mode,
+    toAddrs,
+    ccAddrs,
+    bccAddrs,
+    subject,
+    body,
+    attachments,
+  };
 
   useEffect(() => {
     draftIdRef.current = draftId;
@@ -77,6 +105,9 @@ export function ComposerTab({
 
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
+
+  const onDraftSavedRef = useRef(onDraftSaved);
+  onDraftSavedRef.current = onDraftSaved;
 
   // Keep parent tab state synced so switching away from this tab never loses edits
   useEffect(() => {
@@ -108,37 +139,44 @@ export function ComposerTab({
 
   const persistCurrentDraft = (overrideId?: number | null) => {
     const seq = ++saveSeqRef.current;
+    const snap = latestDraftRef.current;
     hasInFlightSaveRef.current = true;
     const prev = inFlightSaveRef.current ?? Promise.resolve(draftIdRef.current);
     const next = prev.then(async (prevId) => {
       const latestId = prevId ?? draftIdRef.current;
-      if (discardingRef.current) return latestId;
+      if (discardingRef.current) {
+        skippedSaveDuringDiscardRef.current = true;
+        return latestId;
+      }
       const targetId = overrideId !== undefined ? overrideId : latestId;
       try {
         const saved = await api.saveDraft({
           id: targetId,
-          accountId,
-          replyToMessageId,
-          mode,
-          toAddrs,
-          ccAddrs,
-          bccAddrs,
-          subject,
-          bodyHtml: body.replace(/\n/g, "<br/>"),
-          bodyText: body,
-          attachmentsJson: JSON.stringify(attachments),
+          accountId: snap.accountId,
+          replyToMessageId: snap.replyToMessageId,
+          mode: snap.mode,
+          toAddrs: snap.toAddrs,
+          ccAddrs: snap.ccAddrs,
+          bccAddrs: snap.bccAddrs,
+          subject: snap.subject,
+          bodyHtml: snap.body.replace(/\n/g, "<br/>"),
+          bodyText: snap.body,
+          attachmentsJson: JSON.stringify(snap.attachments),
         });
         if (!discardingRef.current) {
           // Always retain the created draft ID even if a newer save is already queued
           draftIdRef.current = saved.id;
-          setDraftId(saved.id);
-          if (seq === saveSeqRef.current && saveTimerRef.current === null) {
-            setSaveState("saved");
+          onDraftSavedRef.current?.(saved);
+          if (mountedRef.current) {
+            setDraftId(saved.id);
+            if (seq === saveSeqRef.current && saveTimerRef.current === null) {
+              setSaveState("saved");
+            }
           }
         }
         return saved.id;
       } catch (err) {
-        if (!discardingRef.current && seq === saveSeqRef.current) {
+        if (mountedRef.current && !discardingRef.current && seq === saveSeqRef.current) {
           const msg = String(err);
           setSaveState(msg.includes("Not found") ? "not_found" : "error");
         }
@@ -153,8 +191,27 @@ export function ComposerTab({
     return next;
   };
 
+  // Flush any pending debounced edit to SQLite when the compose tab is closed/unmounted
+  const persistRef = useRef(persistCurrentDraft);
+  persistRef.current = persistCurrentDraft;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (!discardingRef.current && saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        persistRef.current();
+      }
+    };
+  }, []);
+
   // Debounced auto-save to SQLite drafts table (serialized behind any in-flight save)
   useEffect(() => {
+    if (isFirstRenderRef.current) {
+      isFirstRenderRef.current = false;
+      return;
+    }
     if (discardingRef.current || saveState === "not_found") return;
     // Only skip creating a brand-new untouched empty draft; clearing fields on an
     // existing or in-flight draft must persist to the saved row.
@@ -228,6 +285,7 @@ export function ComposerTab({
 
   const handleDiscard = async () => {
     discardingRef.current = true;
+    skippedSaveDuringDiscardRef.current = false;
     setDiscardError(null);
     const hadPendingTimer = saveTimerRef.current !== null;
     if (saveTimerRef.current) {
@@ -248,7 +306,8 @@ export function ComposerTab({
         draftIdRef.current = idToDelete;
         setDraftId(idToDelete);
         setDiscardError(`Failed to delete draft: ${String(err)}`);
-        if (hadPendingTimer) {
+        if (hadPendingTimer || skippedSaveDuringDiscardRef.current) {
+          skippedSaveDuringDiscardRef.current = false;
           setRetrySaveTick((t) => t + 1);
         }
         return;

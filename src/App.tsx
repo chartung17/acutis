@@ -274,29 +274,61 @@ export function App() {
     (item: MessageListItem) => {
       // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
       if (isDraftView) {
-        const draft = draftsById[item.id];
-        if (!draft) return;
-        const tabId = `compose-draft-${draft.id}`;
-        setTabs((prev) => {
-          if (prev.some((t) => t.id === tabId)) return prev;
-          return [
-            ...prev,
-            {
-              id: tabId,
-              kind: "compose",
-              title: draft.subject || "Draft",
-              draftId: draft.id,
-              accountId: draft.accountId,
-              mode: draft.mode,
-              replyToMessageId: draft.replyToMessageId,
-              initialTo: draft.toAddrs,
-              initialCc: draft.ccAddrs,
-              initialSubject: draft.subject,
-              initialBody: draft.bodyText,
-            },
-          ];
-        });
-        setActiveTabId(tabId);
+        const tabId = `compose-draft-${item.id}`;
+        // Fetch the authoritative persisted draft from SQLite instead of trusting the list cache
+        api
+          .listDrafts(item.accountId)
+          .then((freshDrafts) => {
+            const freshMap: Record<number, import("./types/mail").Draft> = {};
+            for (const d of freshDrafts) freshMap[d.id] = d;
+            setDraftsById((prev) => ({ ...prev, ...freshMap }));
+            const draft = freshMap[item.id] ?? draftsById[item.id];
+            if (!draft) return;
+            setTabs((prev) => {
+              if (prev.some((t) => t.id === tabId)) return prev;
+              return [
+                ...prev,
+                {
+                  id: tabId,
+                  kind: "compose",
+                  title: draft.subject || "Draft",
+                  draftId: draft.id,
+                  accountId: draft.accountId,
+                  mode: draft.mode,
+                  replyToMessageId: draft.replyToMessageId,
+                  initialTo: draft.toAddrs,
+                  initialCc: draft.ccAddrs,
+                  initialSubject: draft.subject,
+                  initialBody: draft.bodyText,
+                },
+              ];
+            });
+            setActiveTabId(tabId);
+          })
+          .catch(() => {
+            const draft = draftsById[item.id];
+            if (!draft) return;
+            setTabs((prev) => {
+              if (prev.some((t) => t.id === tabId)) return prev;
+              return [
+                ...prev,
+                {
+                  id: tabId,
+                  kind: "compose",
+                  title: draft.subject || "Draft",
+                  draftId: draft.id,
+                  accountId: draft.accountId,
+                  mode: draft.mode,
+                  replyToMessageId: draft.replyToMessageId,
+                  initialTo: draft.toAddrs,
+                  initialCc: draft.ccAddrs,
+                  initialSubject: draft.subject,
+                  initialBody: draft.bodyText,
+                },
+              ];
+            });
+            setActiveTabId(tabId);
+          });
         return;
       }
 
@@ -418,9 +450,13 @@ export function App() {
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
       if (idx === -1) return prev;
+      const closing = prev[idx];
       const next = prev.filter((t) => t.id !== tabId);
       const fallback = next[Math.max(0, idx - 1)]?.id ?? "inbox";
       setActiveTabId((curr) => (curr === tabId ? fallback : curr));
+      if (closing.kind === "compose") {
+        setDraftsReloadTick((t) => t + 1);
+      }
       return next;
     });
   }, []);
@@ -818,6 +854,10 @@ export function App() {
                 )
               )
             }
+            onDraftSaved={(saved) => {
+              setDraftsById((prev) => ({ ...prev, [saved.id]: saved }));
+              setDraftsReloadTick((t) => t + 1);
+            }}
             onClose={() => {
               closeTab(activeTab.id);
               setDraftsReloadTick((t) => t + 1);

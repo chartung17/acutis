@@ -134,13 +134,23 @@ export function buildSanitizedEmailSrcDoc(
       claimedHost && actualHost && claimedHost !== actualHost
     );
 
+    // Strip navigable href/target so clicking inside the sandboxed iframe can never
+    // navigate the frame directly or bypass the phishing confirmation / native URL validator.
+    anchor.removeAttribute("href");
+    anchor.removeAttribute("target");
+    anchor.removeAttribute("rel");
+    anchor.setAttribute("data-safe-href", rawHref);
     anchor.setAttribute(
       "title",
       isSpoofed
-        ? `WARNING: Destination mismatch — actually links to ${rawHref}`
-        : `Destination: ${rawHref}`
+        ? `WARNING: Destination mismatch — actually links to ${rawHref} (use the Links bar below to open)`
+        : `Destination: ${rawHref} (use the Links bar below to open in system browser)`
     );
-    anchor.setAttribute("rel", "noopener noreferrer");
+    const existingStyle = anchor.getAttribute("style") ?? "";
+    anchor.setAttribute(
+      "style",
+      `${existingStyle}${existingStyle && !existingStyle.trim().endsWith(";") ? ";" : ""}cursor:help;text-decoration:underline;`
+    );
 
     if (isSpoofed) {
       const badge = doc.createElement("span");

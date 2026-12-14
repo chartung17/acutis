@@ -41,7 +41,8 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(srcDoc).not.toContain("onclick");
     expect(srcDoc).not.toContain("javascript:");
     expect(srcDoc).toContain("Hello");
-    expect(srcDoc).toContain('rel="noopener noreferrer"');
+    expect(srcDoc).not.toMatch(/\shref=/);
+    expect(srcDoc).toContain('data-safe-href="https://acutis.dev"');
     expect(srcDoc).toContain("font-src 'none'");
     expect(srcDoc).toContain("object-src 'none'");
     expect(links).toHaveLength(1);
