@@ -1,0 +1,198 @@
+# Reports a "CodeRabbit reviewed" commit status on every open pull request so GitHub branch protection and PR checks
+# reflect unresolved CodeRabbit review threads and outside-diff findings (not just whether CodeRabbit's check run
+# finished).
+#
+# Pull request events only trigger the `ask` job (using `pull_request`, never `pull_request_target`), which dispatches
+# this workflow on the default branch. Fork PRs without actions:write are picked up by the 10-minute schedule.
+name: Review status
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, labeled, unlabeled]
+  check_run:
+    types: [completed]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ask:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask for the statuses to be checked
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          for try in 1 2 3; do
+            gh workflow run review-status.yml --repo "$REPO" --ref "$DEFAULT_BRANCH" && exit 0
+            sleep $((try * 10))
+          done
+          echo "::warning::GitHub didn't start Review status; its schedule checks the statuses within ten minutes."
+          exit 1
+
+  status:
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.event_name != 'check_run' || github.event.check_run.app.slug == 'coderabbitai')
+    concurrency:
+      group: review-status
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Set the statuses
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          report() { # context sha state description url
+            local description="${4:0:140}" current
+            current=$(gh api --paginate --slurp "repos/$REPO/commits/$2/status?per_page=100" |
+              jq -r --arg context "$1" '[.[].statuses[] | select(.context == $context)][0] // {}
+                | "\(.state) \(.description) \(.target_url)"')
+            if [ "$current" = "$3 $description $5" ]; then echo "$1 on $2: still $3 ($description)"; return; fi
+            gh api --method POST "repos/$REPO/statuses/$2" \
+              -f state="$3" -f context="$1" -f description="$description" -f target_url="$5" >/dev/null
+            echo "$1 on $2: $3 ($description)"
+          }
+
+          open_threads() { # pull request number, author
+            gh api graphql --paginate -f owner="${REPO%%/*}" -f name="${REPO#*/}" -F number="$1" -f query='
+              query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+                repository(owner: $owner, name: $name) {
+                  pullRequest(number: $number) {
+                    reviewThreads(first: 100, after: $endCursor) {
+                      pageInfo { hasNextPage endCursor }
+                      nodes { isResolved comments(first: 1) { nodes { url author { login } } } }
+                    }
+                  }
+                }
+              }' --jq '.data.repository.pullRequest.reviewThreads.nodes[]
+                | select(.isResolved | not) | .comments.nodes[0]
+                | select(.author.login == "'"$2"'" or .author.login == "'"$2"'[bot]") | .url'
+          }
+
+          threads_result() { # reviewer's name, pull request number, author, passing description, address
+            local threads count
+            if ! threads=$(open_threads "$2" "$3"); then
+              printf '%s\n' failure "Failed to verify $1 review threads; will retry" "$5"
+              return
+            fi
+            count=$(grep -c . <<<"$threads" || true)
+            if [ "$count" -eq 0 ]; then
+              printf '%s\n' success "$4" "$5"
+            elif [ "$count" -eq 1 ]; then
+              printf '%s\n' failure "1 of $1's comments is open: fix it or reply, then resolve it" \
+                "$(head -n 1 <<<"$threads")"
+            else
+              printf '%s\n' failure "$count of $1's comments are open: fix each or reply, then resolve it" \
+                "$(head -n 1 <<<"$threads")"
+            fi
+          }
+
+          coderabbit() { # pull request (JSON)
+            local pr="$1" number head url
+            number=$(jq -r .number <<<"$pr")
+            head=$(jq -r .head.sha <<<"$pr")
+            url=$(jq -r .html_url <<<"$pr")
+            if jq -e '.labels | any(.name == "no-coderabbit")' <<<"$pr" >/dev/null; then
+              printf '%s\n' success "Not reviewed by CodeRabbit: labelled no-coderabbit" "$url"; return
+            fi
+            if jq -e .draft <<<"$pr" >/dev/null; then
+              printf '%s\n' success "A draft: CodeRabbit reviews it once it's ready" "$url"; return
+            fi
+            if [ "$(jq -r .user.login <<<"$pr")" = "dependabot[bot]" ]; then
+              printf '%s\n' success "Dependabot's: not reviewed by CodeRabbit" "$url"; return
+            fi
+            local run status conclusion title link
+            if ! run=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=CodeRabbit&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "coderabbitai")] | sort_by(.started_at) | last // empty'); then
+              printf '%s\n' failure "Failed to verify CodeRabbit check run; will retry" "$url"; return
+            fi
+            if [ -z "$run" ]; then
+              printf '%s\n' pending "Waiting for CodeRabbit" "$url"; return
+            fi
+            status=$(jq -r .status <<<"$run")
+            conclusion=$(jq -r '.conclusion // ""' <<<"$run")
+            title=$(jq -r '.output.title // ""' <<<"$run")
+            link=$(jq -r .html_url <<<"$run")
+            if [ "$status" != completed ]; then
+              printf '%s\n' pending "CodeRabbit is reviewing this commit" "$link"
+            elif [ "$conclusion" = success ]; then
+              local outside count review
+              if ! outside=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/reviews?per_page=100" |
+                jq -r --arg head "$head" '[.[][]
+                  | select(.user.login == "coderabbitai[bot]" and .commit_id == $head and ((.body // "") | length > 0))]
+                  | last
+                  | if . == null then empty else "\((.body | capture("Outside diff range[^(\\n]*\\((?<n>[0-9]+)\\)")? | .n) // "0") \(.html_url)" end'); then
+                printf '%s\n' failure "Failed to verify CodeRabbit review findings; will retry" "$link"
+                return
+              fi
+              read -r count review <<<"${outside:-0 $link}"
+              if [ "$count" -gt 0 ]; then
+                local findings=findings
+                [ "$count" -eq 1 ] && findings=finding
+                printf '%s\n' failure \
+                  "CodeRabbit raised $count $findings outside the diff in this commit: see its review" "$review"
+                return
+              fi
+              threads_result CodeRabbit "$number" coderabbitai \
+                "CodeRabbit reviewed this commit, and its comments are resolved" "$link"
+            elif [ "$conclusion" = skipped ]; then
+              printf '%s\n' failure "Not reviewed: ${title:-skipped}. Label it no-coderabbit if it can't be" "$link"
+            else
+              printf '%s\n' failure "Not reviewed: ${title:-$conclusion}. Comment @coderabbitai review" "$link"
+            fi
+          }
+
+          refresh() { # context, evaluate fn, sha, pr numbers...
+            local context="$1" evaluate="$2" sha="$3" number pr found=0 rank best=0 state description url first
+            local evaluated
+            local -a result
+            shift 3
+            for number in "$@"; do
+              pr=${listed[$number]}
+              found=$((found + 1))
+              evaluated=$("$evaluate" "$pr")
+              mapfile -t result <<<"$evaluated"
+              case "${result[0]}" in failure) rank=3 ;; pending) rank=2 ;; *) rank=1 ;; esac
+              if [ "$rank" -gt "$best" ]; then
+                best=$rank state="${result[0]}" description="${result[1]}" url="${result[2]}" first="$number"
+              fi
+            done
+            if [ "$found" -eq 0 ]; then return; fi
+            if [ "$found" -gt 1 ]; then description="#$first: $description"; fi
+            report "$context" "$sha" "$state" "$description" "$url"
+          }
+
+          list=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[] | tojson')
+          declare -A listed
+          while IFS= read -r pr; do
+            if [ -n "$pr" ]; then listed[$(jq -r .number <<<"$pr")]=$pr; fi
+          done <<<"$list"
+          heads=$(for pr in "${listed[@]}"; do jq -r '"\(.head.sha) \(.number)"' <<<"$pr"; done)
+          for sha in $(cut -d ' ' -f 1 <<<"$heads" | sort -u); do
+            numbers=$(awk -v sha="$sha" '$1 == sha { print $2 }' <<<"$heads")
+            # shellcheck disable=SC2086
+            refresh "CodeRabbit reviewed" coderabbit "$sha" $numbers
+          done

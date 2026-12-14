@@ -1,0 +1,79 @@
+pub mod queries;
+pub mod seed;
+
+use std::path::Path;
+use std::time::Duration;
+
+use r2d2::Pool;
+use r2d2_sqlite::SqliteConnectionManager;
+use rusqlite::Connection;
+
+use crate::error::AppResult;
+use crate::security;
+
+pub type DbPool = Pool<SqliteConnectionManager>;
+
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+
+#[derive(Clone)]
+pub struct Database {
+    pool: DbPool,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> AppResult<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                security::create_private_dir(parent)?;
+            }
+        }
+
+        let manager = SqliteConnectionManager::file(path).with_init(|conn| {
+            configure_connection(conn)?;
+            Ok(())
+        });
+
+        let pool = Pool::builder()
+            .max_size(12)
+            .connection_timeout(Duration::from_secs(10))
+            .build(manager)?;
+
+        {
+            let conn = pool.get()?;
+            conn.execute_batch(SCHEMA_SQL)?;
+        }
+
+        // Restrict SQLite DB + WAL/SHM files to owner-only (0600 on Unix)
+        security::restrict_file_permissions(path)?;
+        let wal_path = path.with_file_name(format!(
+            "{}-wal",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("acutis.db")
+        ));
+        let shm_path = path.with_file_name(format!(
+            "{}-shm",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("acutis.db")
+        ));
+        security::restrict_file_permissions(&wal_path)?;
+        security::restrict_file_permissions(&shm_path)?;
+
+        Ok(Self { pool })
+    }
+
+    pub fn conn(&self) -> AppResult<r2d2::PooledConnection<SqliteConnectionManager>> {
+        Ok(self.pool.get()?)
+    }
+}
+
+fn configure_connection(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA cache_size = -64000;
+        ",
+    )?;
+    Ok(())
+}
