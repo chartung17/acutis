@@ -541,7 +541,8 @@ export function App() {
     async (id: number, fromList = false) => {
       if (isDraftView && fromList) return;
       const gen = viewGenRef.current;
-      await api.archiveMessages([id]);
+      const updated = await api.archiveMessages([id]);
+      if (updated === 0) return;
       refreshMetadata();
       closeTab(`msg-${id}`);
       if (gen !== viewGenRef.current) return;
@@ -581,7 +582,8 @@ export function App() {
           : fromList &&
             debouncedQuery.length === 0 &&
             activeMailbox.folderRole === "trash";
-      await api.deleteMessages([id], fromTrash);
+      const updated = await api.deleteMessages([id], fromTrash);
+      if (updated === 0) return;
       refreshMetadata();
       closeTab(`msg-${id}`);
       if (gen !== viewGenRef.current) return;
@@ -672,7 +674,7 @@ export function App() {
         handleArchive(items[idx].id, true);
       } else if (e.key === "#" && idx >= 0) {
         e.preventDefault();
-        handleDelete(items[idx].id, true);
+        handleDelete(items[idx].id, true, items[idx].folderId);
       }
     };
 

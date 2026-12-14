@@ -151,12 +151,12 @@ export function ComposerTab({
     const prev = inFlightSaveRef.current ?? Promise.resolve(draftIdRef.current);
     const next = prev.then(async (prevId) => {
       const latestId = prevId ?? draftIdRef.current;
-      if (discardingRef.current) {
-        skippedSaveDuringDiscardRef.current = true;
-        return latestId;
-      }
       const targetId = overrideId !== undefined ? overrideId : latestId;
       try {
+        if (discardingRef.current) {
+          skippedSaveDuringDiscardRef.current = true;
+          return latestId;
+        }
         const saved = await api.saveDraft({
           id: targetId,
           accountId: snap.accountId,
@@ -215,8 +215,10 @@ export function ComposerTab({
       if (discardingRef.current) return true;
       const drainPendingSaves = async () => {
         while (
-          saveTimerRef.current !== null ||
-          (hasInFlightSaveRef.current && inFlightSaveRef.current)
+          !discardPromiseRef.current &&
+          !discardingRef.current &&
+          (saveTimerRef.current !== null ||
+            (hasInFlightSaveRef.current && inFlightSaveRef.current))
         ) {
           if (saveTimerRef.current !== null) {
             clearTimeout(saveTimerRef.current);
@@ -228,10 +230,18 @@ export function ComposerTab({
         }
       };
       await drainPendingSaves();
+      if (discardPromiseRef.current) {
+        return await discardPromiseRef.current;
+      }
+      if (discardingRef.current) return true;
       if (saveStateRef.current === "error") {
         // Retry a previously failed save before closing; keep tab open if it still fails
         await persistRef.current();
         await drainPendingSaves();
+        if (discardPromiseRef.current) {
+          return await discardPromiseRef.current;
+        }
+        if (discardingRef.current) return true;
       }
       return (
         saveTimerRef.current === null &&
