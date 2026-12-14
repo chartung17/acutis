@@ -41,7 +41,7 @@ interface MessageReaderProps {
   onToggleRead: (msg: MessageDetail) => void;
   onToggleStar: (msg: MessageDetail) => void;
   onArchive: (msgId: number) => void;
-  onDelete: (msgId: number) => void;
+  onDelete: (msgId: number, folderId: number) => void;
 }
 
 function EmailBodyFrame({
@@ -353,7 +353,7 @@ export function MessageReader({
           </button>
           <button
             type="button"
-            onClick={() => onDelete(primaryMsg.id)}
+            onClick={() => onDelete(primaryMsg.id, primaryMsg.folderId)}
             title="Delete (#)"
             className="rounded p-1.5 text-slate-600 hover:bg-red-100 hover:text-red-600 dark:text-slate-300 dark:hover:bg-red-950/60 dark:hover:text-red-400"
           >

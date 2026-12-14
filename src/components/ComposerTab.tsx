@@ -108,9 +108,10 @@ export function ComposerTab({
   const persistCurrentDraft = (overrideId?: number | null) => {
     const seq = ++saveSeqRef.current;
     const prev = inFlightSaveRef.current ?? Promise.resolve(draftIdRef.current);
-    const next = prev.then(async () => {
-      if (discardingRef.current) return draftIdRef.current;
-      const targetId = overrideId !== undefined ? overrideId : draftIdRef.current;
+    const next = prev.then(async (prevId) => {
+      const latestId = prevId ?? draftIdRef.current;
+      if (discardingRef.current) return latestId;
+      const targetId = overrideId !== undefined ? overrideId : latestId;
       try {
         const saved = await api.saveDraft({
           id: targetId,
@@ -125,10 +126,13 @@ export function ComposerTab({
           bodyText: body,
           attachmentsJson: JSON.stringify(attachments),
         });
-        if (!discardingRef.current && seq === saveSeqRef.current) {
+        if (!discardingRef.current) {
+          // Always retain the created draft ID even if a newer save is already queued
           draftIdRef.current = saved.id;
           setDraftId(saved.id);
-          setSaveState("saved");
+          if (seq === saveSeqRef.current) {
+            setSaveState("saved");
+          }
         }
         return saved.id;
       } catch (err) {
@@ -136,7 +140,7 @@ export function ComposerTab({
           const msg = String(err);
           setSaveState(msg.includes("Not found") ? "not_found" : "error");
         }
-        return draftIdRef.current;
+        return latestId;
       }
     });
     inFlightSaveRef.current = next;

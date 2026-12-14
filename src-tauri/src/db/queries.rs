@@ -520,30 +520,48 @@ pub fn hydrate_search_results(
             }
         }
 
-        // Hydrate complete thread metadata (count, unread, starred, attachments, latest date)
-        let mut agg_stmt = tx.prepare_cached(
-            "SELECT COUNT(*), MIN(is_read), MAX(is_starred), MAX(has_attachments), MAX(date)
-             FROM messages
-             WHERE account_id = ?1 AND thread_id = ?2 AND is_deleted = 0",
-        )?;
+        // Hydrate thread metadata using the same live filter scope (`base_where`) as the
+        // filter-only search path so both paths follow one consistent metadata policy.
+        let agg_sql = format!(
+            "SELECT COUNT(*), MIN(m.is_read), MAX(m.is_starred), MAX(m.has_attachments), MAX(m.date)
+             FROM messages m
+             WHERE {} AND m.account_id = ?{} AND m.thread_id = ?{}",
+            base_where.join(" AND "),
+            base_binds.len() + 1,
+            base_binds.len() + 2
+        );
+        let mut agg_stmt = tx.prepare(&agg_sql)?;
         for rep in &mut deduped {
+            let mut agg_params: Vec<&dyn ToSql> = base_binds.iter().map(|b| b.as_ref()).collect();
+            agg_params.push(&rep.account_id);
+            agg_params.push(&rep.thread_id);
             if let Ok((cnt, min_read, max_star, max_att, max_date)) = agg_stmt.query_row(
-                params![rep.account_id, &rep.thread_id],
+                agg_params.as_slice(),
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
                     ))
                 },
             ) {
-                rep.thread_count = cnt;
-                rep.is_read = min_read != 0;
-                rep.is_starred = max_star != 0;
-                rep.has_attachments = max_att != 0;
-                rep.date = max_date;
+                if cnt > 0 {
+                    rep.thread_count = cnt;
+                    if let Some(v) = min_read {
+                        rep.is_read = v != 0;
+                    }
+                    if let Some(v) = max_star {
+                        rep.is_starred = v != 0;
+                    }
+                    if let Some(v) = max_att {
+                        rep.has_attachments = v != 0;
+                    }
+                    if let Some(v) = max_date {
+                        rep.date = v;
+                    }
+                }
             }
         }
         items = deduped;

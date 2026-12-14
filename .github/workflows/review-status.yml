@@ -135,10 +135,11 @@ jobs:
               printf '%s\n' pending "CodeRabbit is reviewing this commit" "$link"
             elif [ "$conclusion" = success ]; then
               local outside count review
-              outside=$(gh api --paginate "repos/$REPO/pulls/$number/reviews?per_page=100" --jq '[.[]
-                | select(.user.login == "coderabbitai[bot]" and .commit_id == "'"$head"'" and ((.body // "") | length > 0))]
-                | last
-                | if . == null then empty else "\((.body | capture("Outside diff range[^(\\n]*\\((?<n>[0-9]+)\\)")? | .n) // "0") \(.html_url)" end')
+              outside=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/reviews?per_page=100" |
+                jq -r --arg head "$head" '[.[][]
+                  | select(.user.login == "coderabbitai[bot]" and .commit_id == $head and ((.body // "") | length > 0))]
+                  | last
+                  | if . == null then empty else "\((.body | capture("Outside diff range[^(\\n]*\\((?<n>[0-9]+)\\)")? | .n) // "0") \(.html_url)" end')
               read -r count review <<<"${outside:-0 $link}"
               if [ "$count" -gt 0 ]; then
                 local findings=findings

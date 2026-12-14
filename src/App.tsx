@@ -309,11 +309,12 @@ export function App() {
             )
           : api.setMessagesRead([item.id], true);
         markReadPromise.then(() => {
+          // Always refresh global folder unread counts even if the user switched mailboxes
+          refreshMetadata();
           if (gen !== viewGenRef.current) return;
           setItems((prev) =>
             prev.map((m) => (m.id === item.id ? { ...m, isRead: true } : m))
           );
-          refreshMetadata();
           if (items.length < total) {
             fetchMessages(0, Math.max(PAGE_SIZE, items.length), gen);
           }
@@ -426,11 +427,12 @@ export function App() {
       } else {
         await api.setMessagesRead([id], next);
       }
+      // Always refresh global folder unread counts even if the user switched mailboxes
+      refreshMetadata();
       if (gen !== viewGenRef.current) return;
       setItems((prev) =>
         prev.map((m) => (m.id === id ? { ...m, isRead: next } : m))
       );
-      refreshMetadata();
       if (items.length < total) {
         await fetchMessages(0, Math.max(PAGE_SIZE, items.length), gen);
       }
@@ -468,39 +470,47 @@ export function App() {
   const handleArchive = useCallback(
     async (id: number, fromList = false) => {
       if (isDraftView && fromList) return;
+      const gen = viewGenRef.current;
       await api.archiveMessages([id]);
+      refreshMetadata();
+      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
+      if (gen !== viewGenRef.current) return;
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
       if (selectedId === id) setSelectedId(null);
-      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
-      refreshMetadata();
     },
     [isDraftView, selectedId, activeTabId, closeTab, refreshMetadata]
   );
 
   const handleDelete = useCallback(
-    async (id: number, fromList = false) => {
+    async (id: number, fromList = false, messageFolderId?: number) => {
+      const gen = viewGenRef.current;
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
+        closeTab(`compose-draft-${id}`);
+        if (gen !== viewGenRef.current) return;
         setItems((prev) => prev.filter((m) => m.id !== id));
         setTotal((t) => Math.max(0, t - 1));
         if (selectedId === id) setSelectedId(null);
-        closeTab(`compose-draft-${id}`);
         return;
       }
       const fromTrash =
-        fromList &&
-        debouncedQuery.length === 0 &&
-        activeMailbox.folderRole === "trash";
+        messageFolderId !== undefined
+          ? folders.some((f) => f.id === messageFolderId && f.role === "trash")
+          : fromList &&
+            debouncedQuery.length === 0 &&
+            activeMailbox.folderRole === "trash";
       await api.deleteMessages([id], fromTrash);
+      refreshMetadata();
+      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
+      if (gen !== viewGenRef.current) return;
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
       if (selectedId === id) setSelectedId(null);
-      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
-      refreshMetadata();
     },
     [
       isDraftView,
+      folders,
       debouncedQuery,
       activeMailbox.folderRole,
       selectedId,
@@ -709,7 +719,9 @@ export function App() {
                         handleToggleStar(msg.id, msg.isStarred)
                       }
                       onArchive={handleArchive}
-                      onDelete={handleDelete}
+                      onDelete={(id, folderId) =>
+                        handleDelete(id, false, folderId)
+                      }
                     />
                   ) : (
                     <div className="flex flex-1 items-center justify-center bg-slate-50/40 text-xs text-slate-400 dark:bg-slate-950/40 dark:text-slate-500">
@@ -745,7 +757,7 @@ export function App() {
             onToggleRead={(msg) => handleToggleRead(msg.id, msg.isRead)}
             onToggleStar={(msg) => handleToggleStar(msg.id, msg.isStarred)}
             onArchive={handleArchive}
-            onDelete={handleDelete}
+            onDelete={(id, folderId) => handleDelete(id, false, folderId)}
           />
         )}
 
