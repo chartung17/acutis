@@ -5,9 +5,9 @@ pub mod schema;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use tantivy::directory::error::{DeleteError, OpenReadError, OpenWriteError};
+use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::{
-    Directory, FileHandle, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
+    Directory, DirectoryLock, FileHandle, Lock, MmapDirectory, WatchCallback, WatchHandle, WritePtr,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy};
 use tokio::sync::Notify;
@@ -69,6 +69,12 @@ impl Directory for PrivateMmapDirectory {
 
     fn sync_directory(&self) -> std::io::Result<()> {
         self.inner.sync_directory()
+    }
+
+    fn acquire_lock(&self, lock: &Lock) -> Result<DirectoryLock, LockError> {
+        let guard = self.inner.acquire_lock(lock)?;
+        self.restrict(&lock.filepath);
+        Ok(guard)
     }
 
     fn watch(&self, watch_callback: WatchCallback) -> tantivy::Result<WatchHandle> {

@@ -488,7 +488,23 @@ export function App() {
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
         closeTab(`compose-draft-${id}`);
-        if (gen !== viewGenRef.current) return;
+        setDraftsById((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        if (gen !== viewGenRef.current) {
+          // If the user is still viewing Drafts under a newer generation (e.g. sort change),
+          // reconcile the list so the deleted draft cannot linger.
+          if (
+            activeMailbox.folderRole === "drafts" &&
+            debouncedQuery.length === 0
+          ) {
+            fetchMessages(0);
+          }
+          return;
+        }
         setItems((prev) => prev.filter((m) => m.id !== id));
         setTotal((t) => Math.max(0, t - 1));
         if (selectedId === id) setSelectedId(null);
@@ -517,6 +533,7 @@ export function App() {
       activeTabId,
       closeTab,
       refreshMetadata,
+      fetchMessages,
     ]
   );
 

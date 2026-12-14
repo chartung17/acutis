@@ -140,7 +140,7 @@ export function ComposerTab({
           const msg = String(err);
           setSaveState(msg.includes("Not found") ? "not_found" : "error");
         }
-        return latestId;
+        return targetId;
       }
     });
     inFlightSaveRef.current = next;
