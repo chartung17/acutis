@@ -94,7 +94,10 @@ jobs:
 
           threads_result() { # reviewer's name, pull request number, author, passing description, address
             local threads count
-            threads=$(open_threads "$2" "$3")
+            if ! threads=$(open_threads "$2" "$3"); then
+              printf '%s\n' failure "Failed to verify $1 review threads; will retry" "$5"
+              return
+            fi
             count=$(grep -c . <<<"$threads" || true)
             if [ "$count" -eq 0 ]; then
               printf '%s\n' success "$4" "$5"
@@ -122,8 +125,10 @@ jobs:
               printf '%s\n' success "Dependabot's: not reviewed by CodeRabbit" "$url"; return
             fi
             local run status conclusion title link
-            run=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=CodeRabbit&filter=latest" \
-              --jq '[.check_runs[] | select(.app.slug == "coderabbitai")] | sort_by(.started_at) | last // empty')
+            if ! run=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=CodeRabbit&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "coderabbitai")] | sort_by(.started_at) | last // empty'); then
+              printf '%s\n' failure "Failed to verify CodeRabbit check run; will retry" "$url"; return
+            fi
             if [ -z "$run" ]; then
               printf '%s\n' pending "Waiting for CodeRabbit" "$url"; return
             fi
@@ -135,11 +140,14 @@ jobs:
               printf '%s\n' pending "CodeRabbit is reviewing this commit" "$link"
             elif [ "$conclusion" = success ]; then
               local outside count review
-              outside=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/reviews?per_page=100" |
+              if ! outside=$(gh api --paginate --slurp "repos/$REPO/pulls/$number/reviews?per_page=100" |
                 jq -r --arg head "$head" '[.[][]
                   | select(.user.login == "coderabbitai[bot]" and .commit_id == $head and ((.body // "") | length > 0))]
                   | last
-                  | if . == null then empty else "\((.body | capture("Outside diff range[^(\\n]*\\((?<n>[0-9]+)\\)")? | .n) // "0") \(.html_url)" end')
+                  | if . == null then empty else "\((.body | capture("Outside diff range[^(\\n]*\\((?<n>[0-9]+)\\)")? | .n) // "0") \(.html_url)" end'); then
+                printf '%s\n' failure "Failed to verify CodeRabbit review findings; will retry" "$link"
+                return
+              fi
               read -r count review <<<"${outside:-0 $link}"
               if [ "$count" -gt 0 ]; then
                 local findings=findings

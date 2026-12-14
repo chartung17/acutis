@@ -3,6 +3,7 @@ import type { IndexStatus } from "../types/mail";
 
 interface StatusBarProps {
   totalShown: number;
+  totalIsEstimate?: boolean;
   queryMs: number;
   isSearchActive: boolean;
   indexStatus: IndexStatus | null;
@@ -11,6 +12,7 @@ interface StatusBarProps {
 
 export function StatusBar({
   totalShown,
+  totalIsEstimate = false,
   queryMs,
   isSearchActive,
   indexStatus,
@@ -23,8 +25,16 @@ export function StatusBar({
       <div className="flex items-center gap-3">
         <span>
           {isSearchActive ? "Search hits" : "Messages"}:{" "}
-          <strong className="font-medium text-slate-700 dark:text-slate-200">
+          <strong
+            className="font-medium text-slate-700 dark:text-slate-200"
+            title={
+              totalIsEstimate
+                ? "Lower-bound count from bounded candidate hydration; narrow the query for exact total"
+                : undefined
+            }
+          >
             {totalShown.toLocaleString()}
+            {totalIsEstimate ? "+" : ""}
           </strong>
         </span>
         <span className="text-slate-400 dark:text-slate-600">·</span>

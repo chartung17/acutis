@@ -35,6 +35,7 @@ export function App() {
 
   const [items, setItems] = useState<MessageListItem[]>([]);
   const [total, setTotal] = useState(0);
+  const [totalIsEstimate, setTotalIsEstimate] = useState(false);
   const [queryMs, setQueryMs] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -119,6 +120,7 @@ export function App() {
     Record<number, import("./types/mail").Draft>
   >({});
   const [isDraftView, setIsDraftView] = useState(false);
+  const [draftsReloadTick, setDraftsReloadTick] = useState(0);
   const viewGenRef = useRef(0);
 
   const fetchMessages = useCallback(
@@ -142,6 +144,7 @@ export function App() {
           setIsDraftView(false);
           setItems(res.items);
           setTotal(res.total);
+          setTotalIsEstimate(res.totalIsEstimate);
           setQueryMs(res.queryMs);
         } else if (activeMailbox.folderRole === "drafts") {
           const started = performance.now();
@@ -176,6 +179,7 @@ export function App() {
           setIsDraftView(true);
           setItems(mapped);
           setTotal(mapped.length);
+          setTotalIsEstimate(false);
           setQueryMs(Math.round(performance.now() - started));
         } else {
           const res = await api.listMessages({
@@ -195,6 +199,7 @@ export function App() {
             setItems(res.items);
           }
           setTotal(res.total);
+          setTotalIsEstimate(res.totalIsEstimate);
           setQueryMs(res.queryMs);
         }
       } catch (err) {
@@ -214,6 +219,23 @@ export function App() {
     const gen = ++viewGenRef.current;
     fetchMessages(0, undefined, gen);
   }, [fetchMessages]);
+
+  const draftsReloadRef = useRef({
+    isDraftsList: false,
+    fetchMessages,
+  });
+  draftsReloadRef.current = {
+    isDraftsList:
+      activeMailbox.folderRole === "drafts" && debouncedQuery.length === 0,
+    fetchMessages,
+  };
+
+  useEffect(() => {
+    if (draftsReloadTick === 0) return;
+    if (draftsReloadRef.current.isDraftsList) {
+      draftsReloadRef.current.fetchMessages(0);
+    }
+  }, [draftsReloadTick]);
 
   const handleLoadMore = useCallback(() => {
     if (debouncedQuery.length > 0 || isDraftView) return;
@@ -495,14 +517,9 @@ export function App() {
           return next;
         });
         if (gen !== viewGenRef.current) {
-          // If the user is still viewing Drafts under a newer generation (e.g. sort change),
-          // reconcile the list so the deleted draft cannot linger.
-          if (
-            activeMailbox.folderRole === "drafts" &&
-            debouncedQuery.length === 0
-          ) {
-            fetchMessages(0);
-          }
+          // Reconcile via state tick so the effect checks *current* mailbox/query state
+          // rather than this async handler's potentially stale closure.
+          setDraftsReloadTick((t) => t + 1);
           return;
         }
         setItems((prev) => prev.filter((m) => m.id !== id));
@@ -533,7 +550,6 @@ export function App() {
       activeTabId,
       closeTab,
       refreshMetadata,
-      fetchMessages,
     ]
   );
 
@@ -818,6 +834,7 @@ export function App() {
 
       <StatusBar
         totalShown={total}
+        totalIsEstimate={totalIsEstimate}
         queryMs={queryMs}
         isSearchActive={debouncedQuery.length > 0}
         indexStatus={indexStatus}

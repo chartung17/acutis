@@ -103,6 +103,7 @@ pub struct MessageListItem {
 pub struct MessageListPage {
     pub items: Vec<MessageListItem>,
     pub total: i64,
+    pub total_is_estimate: bool,
     pub query_ms: u64,
 }
 

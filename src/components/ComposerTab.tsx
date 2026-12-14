@@ -150,7 +150,18 @@ export function ComposerTab({
   // Debounced auto-save to SQLite drafts table (serialized behind any in-flight save)
   useEffect(() => {
     if (discardingRef.current || saveState === "not_found") return;
-    if (!toAddrs && !subject && !body) return;
+    // Only skip creating a brand-new empty draft; clearing fields on an existing saved draft must persist
+    if (
+      draftIdRef.current === null &&
+      !toAddrs &&
+      !ccAddrs &&
+      !bccAddrs &&
+      !subject &&
+      !body &&
+      attachments.length === 0
+    ) {
+      return;
+    }
     setSaveState("saving");
     const timer = setTimeout(() => {
       if (discardingRef.current) return;

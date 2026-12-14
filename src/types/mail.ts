@@ -79,6 +79,7 @@ export interface MessageListItem {
 export interface MessageListPage {
   items: MessageListItem[];
   total: number;
+  totalIsEstimate: boolean;
   queryMs: number;
 }
 

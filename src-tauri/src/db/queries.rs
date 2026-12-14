@@ -281,6 +281,7 @@ pub fn list_messages(conn: &Connection, query: &MessageListQuery) -> AppResult<M
     Ok(MessageListPage {
         items,
         total,
+        total_is_estimate: false,
         query_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -428,6 +429,7 @@ pub fn hydrate_search_results(
         return Ok(MessageListPage {
             items,
             total,
+            total_is_estimate: false,
             query_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -437,6 +439,7 @@ pub fn hydrate_search_results(
         return Ok(MessageListPage {
             items: Vec::new(),
             total: 0,
+            total_is_estimate: false,
             query_ms: started.elapsed().as_millis() as u64,
         });
     }
@@ -617,6 +620,7 @@ pub fn hydrate_search_results(
     Ok(MessageListPage {
         items,
         total,
+        total_is_estimate: false,
         query_ms: started.elapsed().as_millis() as u64,
     })
 }

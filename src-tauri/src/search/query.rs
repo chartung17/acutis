@@ -416,7 +416,7 @@ pub fn execute_search(
             }
         }
 
-        let page = hydrate_search_results(
+        let mut page = hydrate_search_results(
             &conn,
             Some(&hits),
             &live_filters,
@@ -425,6 +425,9 @@ pub fn execute_search(
             target_limit,
         )?;
         let enough = page.items.len() >= target_limit;
+        if !exhausted {
+            page.total_is_estimate = true;
+        }
         last_page = Some(page);
         if enough || exhausted {
             break;
