@@ -123,6 +123,7 @@ export function buildSanitizedEmailSrcDoc(
     }
 
     const parsed = new URL(rawHref);
+    const canonicalHref = parsed.href;
     const actualHost =
       parsed.protocol === "mailto:"
         ? parsed.pathname
@@ -139,12 +140,12 @@ export function buildSanitizedEmailSrcDoc(
     anchor.removeAttribute("href");
     anchor.removeAttribute("target");
     anchor.removeAttribute("rel");
-    anchor.setAttribute("data-safe-href", rawHref);
+    anchor.setAttribute("data-safe-href", canonicalHref);
     anchor.setAttribute(
       "title",
       isSpoofed
-        ? `WARNING: Destination mismatch — actually links to ${rawHref} (use the Links bar below to open)`
-        : `Destination: ${rawHref} (use the Links bar below to open in system browser)`
+        ? `WARNING: Destination mismatch — actually links to ${canonicalHref} (use the Links bar below to open)`
+        : `Destination: ${canonicalHref} (use the Links bar below to open in system browser)`
     );
     const existingStyle = anchor.getAttribute("style") ?? "";
     anchor.setAttribute(
@@ -162,16 +163,16 @@ export function buildSanitizedEmailSrcDoc(
       anchor.insertAdjacentElement("afterend", badge);
     }
 
-    const existing = linksByHref.get(rawHref);
+    const existing = linksByHref.get(canonicalHref);
     if (!existing) {
       const entry: ExtractedLink = {
-        href: rawHref,
-        text: visibleText || rawHref,
+        href: canonicalHref,
+        text: visibleText || canonicalHref,
         host: actualHost,
         isSpoofed,
         claimedHost,
       };
-      linksByHref.set(rawHref, entry);
+      linksByHref.set(canonicalHref, entry);
       links.push(entry);
     } else if (isSpoofed && !existing.isSpoofed) {
       // Never let a benign earlier anchor mask a spoofed later anchor to the same URL

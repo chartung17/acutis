@@ -31,6 +31,7 @@ interface ComposerTabProps {
     initialBody?: string;
   }) => void;
   onDraftSaved?: (draft: Draft) => void;
+  registerCloseGuard?: (guard: (() => Promise<boolean>) | null) => void;
   onClose: () => void;
 }
 
@@ -46,6 +47,7 @@ export function ComposerTab({
   initialBody,
   onDraftChange,
   onDraftSaved,
+  registerCloseGuard,
   onClose,
 }: ComposerTabProps) {
   const [accountId, setAccountId] = useState(initialAccountId);
@@ -61,6 +63,8 @@ export function ComposerTab({
   const [saveState, setSaveState] = useState<
     "idle" | "saving" | "saved" | "not_found" | "error"
   >("idle");
+  const saveStateRef = useRef(saveState);
+  saveStateRef.current = saveState;
   const [sendNotice, setSendNotice] = useState<string | null>(null);
   const [discardError, setDiscardError] = useState<string | null>(null);
   const [retrySaveTick, setRetrySaveTick] = useState(0);
@@ -108,6 +112,9 @@ export function ComposerTab({
 
   const onDraftSavedRef = useRef(onDraftSaved);
   onDraftSavedRef.current = onDraftSaved;
+
+  const registerCloseGuardRef = useRef(registerCloseGuard);
+  registerCloseGuardRef.current = registerCloseGuard;
 
   // Keep parent tab state synced so switching away from this tab never loses edits
   useEffect(() => {
@@ -170,6 +177,7 @@ export function ComposerTab({
           if (mountedRef.current) {
             setDraftId(saved.id);
             if (seq === saveSeqRef.current && saveTimerRef.current === null) {
+              saveStateRef.current = "saved";
               setSaveState("saved");
             }
           }
@@ -178,7 +186,9 @@ export function ComposerTab({
       } catch (err) {
         if (mountedRef.current && !discardingRef.current && seq === saveSeqRef.current) {
           const msg = String(err);
-          setSaveState(msg.includes("Not found") ? "not_found" : "error");
+          const nextState = msg.includes("Not found") ? "not_found" : "error";
+          saveStateRef.current = nextState;
+          setSaveState(nextState);
         }
         return targetId;
       } finally {
@@ -196,8 +206,27 @@ export function ComposerTab({
   persistRef.current = persistCurrentDraft;
   useEffect(() => {
     mountedRef.current = true;
+    const beforeClose = async (): Promise<boolean> => {
+      if (discardingRef.current) return true;
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        await persistRef.current();
+      } else if (hasInFlightSaveRef.current && inFlightSaveRef.current) {
+        await inFlightSaveRef.current;
+      } else if (saveStateRef.current === "error") {
+        // Retry a previously failed save before closing; keep tab open if it still fails
+        await persistRef.current();
+      }
+      return (
+        saveStateRef.current !== "error" &&
+        saveStateRef.current !== "not_found"
+      );
+    };
+    registerCloseGuardRef.current?.(beforeClose);
     return () => {
       mountedRef.current = false;
+      registerCloseGuardRef.current?.(null);
       if (!discardingRef.current && saveTimerRef.current !== null) {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -210,7 +239,9 @@ export function ComposerTab({
   useEffect(() => {
     if (isFirstRenderRef.current) {
       isFirstRenderRef.current = false;
-      return;
+      // Skip unnecessary re-save when opening an already-persisted draft;
+      // allow prefilled Reply/Forward compositions (initialDraftId === null) to autosave.
+      if (initialDraftId !== null) return;
     }
     if (discardingRef.current || saveState === "not_found") return;
     // Only skip creating a brand-new untouched empty draft; clearing fields on an

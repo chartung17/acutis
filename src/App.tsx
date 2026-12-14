@@ -445,8 +445,24 @@ export function App() {
     [accounts, activeMailbox.accountId]
   );
 
-  const closeTab = useCallback((tabId: string) => {
+  const composeCloseGuardsRef = useRef<Map<string, () => Promise<boolean>>>(
+    new Map()
+  );
+
+  const closeTab = useCallback(async (tabId: string, skipGuard = false) => {
     if (tabId === "inbox") return;
+    if (!skipGuard) {
+      const guard = composeCloseGuardsRef.current.get(tabId);
+      if (guard) {
+        const canClose = await guard();
+        if (!canClose) {
+          // Keep the tab open and focus it so the user sees the save error
+          // and can retry saving or explicitly Discard.
+          setActiveTabId(tabId);
+          return;
+        }
+      }
+    }
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === tabId);
       if (idx === -1) return prev;
@@ -541,7 +557,7 @@ export function App() {
       const gen = viewGenRef.current;
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
-        closeTab(`compose-draft-${id}`);
+        closeTab(`compose-draft-${id}`, true);
         setDraftsById((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
@@ -826,44 +842,71 @@ export function App() {
           />
         )}
 
-        {activeTab.kind === "compose" && (
-          <ComposerTab
-            key={activeTab.id}
-            accounts={accounts}
-            initialAccountId={activeTab.accountId}
-            initialDraftId={activeTab.draftId}
-            mode={activeTab.mode}
-            replyToMessageId={activeTab.replyToMessageId}
-            initialTo={activeTab.initialTo}
-            initialCc={activeTab.initialCc}
-            initialSubject={activeTab.initialSubject}
-            initialBody={activeTab.initialBody}
-            onDraftChange={(patch) =>
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.id === activeTab.id && t.kind === "compose"
-                    ? {
-                        ...t,
-                        ...patch,
-                        title:
-                          patch.initialSubject !== undefined
-                            ? patch.initialSubject || "New Message"
-                            : t.title,
-                      }
-                    : t
-                )
-              )
-            }
-            onDraftSaved={(saved) => {
-              setDraftsById((prev) => ({ ...prev, [saved.id]: saved }));
-              setDraftsReloadTick((t) => t + 1);
-            }}
-            onClose={() => {
-              closeTab(activeTab.id);
-              setDraftsReloadTick((t) => t + 1);
-            }}
-          />
-        )}
+        {tabs
+          .filter(
+            (t): t is Extract<OpenTab, { kind: "compose" }> =>
+              t.kind === "compose"
+          )
+          .map((tab) => (
+            <div
+              key={tab.id}
+              className={
+                activeTab.id === tab.id
+                  ? "flex min-w-0 flex-1 overflow-hidden"
+                  : "hidden"
+              }
+            >
+              <ComposerTab
+                accounts={accounts}
+                initialAccountId={tab.accountId}
+                initialDraftId={tab.draftId}
+                mode={tab.mode}
+                replyToMessageId={tab.replyToMessageId}
+                initialTo={tab.initialTo}
+                initialCc={tab.initialCc}
+                initialSubject={tab.initialSubject}
+                initialBody={tab.initialBody}
+                onDraftChange={(patch) =>
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.id === tab.id && t.kind === "compose"
+                        ? {
+                            ...t,
+                            ...patch,
+                            title:
+                              patch.initialSubject !== undefined
+                                ? patch.initialSubject || "New Message"
+                                : t.title,
+                          }
+                        : t
+                    )
+                  )
+                }
+                onDraftSaved={(saved) => {
+                  setDraftsById((prev) => ({ ...prev, [saved.id]: saved }));
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.id === tab.id && t.kind === "compose"
+                        ? { ...t, draftId: saved.id }
+                        : t
+                    )
+                  );
+                  setDraftsReloadTick((t) => t + 1);
+                }}
+                registerCloseGuard={(guard) => {
+                  if (guard) {
+                    composeCloseGuardsRef.current.set(tab.id, guard);
+                  } else {
+                    composeCloseGuardsRef.current.delete(tab.id);
+                  }
+                }}
+                onClose={() => {
+                  closeTab(tab.id, true);
+                  setDraftsReloadTick((t) => t + 1);
+                }}
+              />
+            </div>
+          ))}
       </div>
 
       <StatusBar

@@ -29,6 +29,7 @@ describe("buildSanitizedEmailSrcDoc", () => {
         <object data="https://evil.example/exploit.swf"></object>
         <p onclick="steal()">Hello</p>
         <a href="https://acutis.dev">Acutis</a>
+        <a href="https:example.com/accept">Accept</a>
         <a href="javascript:alert(1)">Bad Link</a>
       </div>
     `;
@@ -42,12 +43,14 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(srcDoc).not.toContain("javascript:");
     expect(srcDoc).toContain("Hello");
     expect(srcDoc).not.toMatch(/\shref=/);
-    expect(srcDoc).toContain('data-safe-href="https://acutis.dev"');
+    expect(srcDoc).toContain('data-safe-href="https://acutis.dev/"');
     expect(srcDoc).toContain("font-src 'none'");
     expect(srcDoc).toContain("object-src 'none'");
-    expect(links).toHaveLength(1);
-    expect(links[0].href).toBe("https://acutis.dev");
+    expect(links).toHaveLength(2);
+    expect(links[0].href).toBe("https://acutis.dev/");
     expect(links[0].isSpoofed).toBe(false);
+    expect(links[1].href).toBe("https://example.com/accept");
+    expect(links[1].text).toBe("Accept");
   });
 
   it("blocks remote images, protocol-relative URLs, and CSS background URLs by default", () => {

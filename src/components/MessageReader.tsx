@@ -166,28 +166,41 @@ function EmailBodyFrame({
             )}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {sanitized.links.map((link) => (
-              <button
-                key={link.href}
-                type="button"
-                title={`Open in system browser: ${link.href}`}
-                onMouseEnter={() => setHoveredHref(link.href)}
-                onMouseLeave={() => setHoveredHref(null)}
-                onClick={() => handleOpenLink(link)}
-                className={`inline-flex max-w-xs items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                  link.isSpoofed
-                    ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
-                    : "border-slate-200 bg-white text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-slate-800"
-                }`}
-              >
-                {link.isSpoofed ? (
-                  <AlertTriangle className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" />
-                ) : (
-                  <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
-                )}
-                <span className="truncate">{link.host || link.href}</span>
-              </button>
-            ))}
+            {sanitized.links.map((link) => {
+              const showLabel =
+                Boolean(link.text) &&
+                link.text !== link.host &&
+                link.text !== link.href;
+              return (
+                <button
+                  key={link.href}
+                  type="button"
+                  title={`Open in system browser: ${link.href}`}
+                  onMouseEnter={() => setHoveredHref(link.href)}
+                  onMouseLeave={() => setHoveredHref(null)}
+                  onClick={() => handleOpenLink(link)}
+                  className={`inline-flex max-w-xs items-center gap-1 rounded border px-2 py-0.5 text-[11px] transition-colors ${
+                    link.isSpoofed
+                      ? "border-red-300 bg-red-50 text-red-800 hover:bg-red-100 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+                      : "border-slate-200 bg-white text-blue-700 hover:bg-blue-50 dark:border-slate-700 dark:bg-slate-900 dark:text-blue-300 dark:hover:bg-slate-800"
+                  }`}
+                >
+                  {link.isSpoofed ? (
+                    <AlertTriangle className="h-3 w-3 shrink-0 text-red-600 dark:text-red-400" />
+                  ) : (
+                    <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
+                  )}
+                  {showLabel ? (
+                    <>
+                      <span className="truncate font-medium">{link.text}</span>
+                      <span className="shrink-0 opacity-65">({link.host})</span>
+                    </>
+                  ) : (
+                    <span className="truncate">{link.host || link.href}</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
 
           {pendingSpoofedLink && (
