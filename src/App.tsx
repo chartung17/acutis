@@ -543,13 +543,13 @@ export function App() {
       const gen = viewGenRef.current;
       await api.archiveMessages([id]);
       refreshMetadata();
-      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
+      closeTab(`msg-${id}`);
       if (gen !== viewGenRef.current) return;
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
       if (selectedId === id) setSelectedId(null);
     },
-    [isDraftView, selectedId, activeTabId, closeTab, refreshMetadata]
+    [isDraftView, selectedId, closeTab, refreshMetadata]
   );
 
   const handleDelete = useCallback(
@@ -583,7 +583,7 @@ export function App() {
             activeMailbox.folderRole === "trash";
       await api.deleteMessages([id], fromTrash);
       refreshMetadata();
-      if (activeTabId === `msg-${id}`) closeTab(`msg-${id}`);
+      closeTab(`msg-${id}`);
       if (gen !== viewGenRef.current) return;
       setItems((prev) => prev.filter((m) => m.id !== id));
       setTotal((t) => Math.max(0, t - 1));
@@ -595,7 +595,6 @@ export function App() {
       debouncedQuery,
       activeMailbox.folderRole,
       selectedId,
-      activeTabId,
       closeTab,
       refreshMetadata,
     ]

@@ -201,24 +201,41 @@ export function ComposerTab({
     return next;
   };
 
+  const discardPromiseRef = useRef<Promise<boolean> | null>(null);
+
   // Flush any pending debounced edit to SQLite when the compose tab is closed/unmounted
   const persistRef = useRef(persistCurrentDraft);
   persistRef.current = persistCurrentDraft;
   useEffect(() => {
     mountedRef.current = true;
     const beforeClose = async (): Promise<boolean> => {
+      if (discardPromiseRef.current) {
+        return await discardPromiseRef.current;
+      }
       if (discardingRef.current) return true;
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-        await persistRef.current();
-      } else if (hasInFlightSaveRef.current && inFlightSaveRef.current) {
-        await inFlightSaveRef.current;
-      } else if (saveStateRef.current === "error") {
+      const drainPendingSaves = async () => {
+        while (
+          saveTimerRef.current !== null ||
+          (hasInFlightSaveRef.current && inFlightSaveRef.current)
+        ) {
+          if (saveTimerRef.current !== null) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+            await persistRef.current();
+          } else if (hasInFlightSaveRef.current && inFlightSaveRef.current) {
+            await inFlightSaveRef.current;
+          }
+        }
+      };
+      await drainPendingSaves();
+      if (saveStateRef.current === "error") {
         // Retry a previously failed save before closing; keep tab open if it still fails
         await persistRef.current();
+        await drainPendingSaves();
       }
       return (
+        saveTimerRef.current === null &&
+        !hasInFlightSaveRef.current &&
         saveStateRef.current !== "error" &&
         saveStateRef.current !== "not_found"
       );
@@ -314,37 +331,45 @@ export function ComposerTab({
     }, 0);
   };
 
-  const handleDiscard = async () => {
-    discardingRef.current = true;
-    skippedSaveDuringDiscardRef.current = false;
-    setDiscardError(null);
-    const hadPendingTimer = saveTimerRef.current !== null;
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    let idToDelete = draftIdRef.current;
-    if (inFlightSaveRef.current) {
-      const savedId = await inFlightSaveRef.current;
-      if (savedId != null) idToDelete = savedId;
-    }
-    if (idToDelete != null) {
-      try {
-        await api.deleteDraft(idToDelete);
-      } catch (err) {
-        discardingRef.current = false;
-        // Retain the saved ID so subsequent edits update the existing draft rather than duplicating
-        draftIdRef.current = idToDelete;
-        setDraftId(idToDelete);
-        setDiscardError(`Failed to delete draft: ${String(err)}`);
-        if (hadPendingTimer || skippedSaveDuringDiscardRef.current) {
-          skippedSaveDuringDiscardRef.current = false;
-          setRetrySaveTick((t) => t + 1);
-        }
-        return;
+  const handleDiscard = () => {
+    if (discardPromiseRef.current) return discardPromiseRef.current;
+    const run = (async (): Promise<boolean> => {
+      discardingRef.current = true;
+      skippedSaveDuringDiscardRef.current = false;
+      setDiscardError(null);
+      const hadPendingTimer = saveTimerRef.current !== null;
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
       }
-    }
-    onClose();
+      let idToDelete = draftIdRef.current;
+      if (inFlightSaveRef.current) {
+        const savedId = await inFlightSaveRef.current;
+        if (savedId != null) idToDelete = savedId;
+      }
+      if (idToDelete != null) {
+        try {
+          await api.deleteDraft(idToDelete);
+        } catch (err) {
+          discardingRef.current = false;
+          // Retain the saved ID so subsequent edits update the existing draft rather than duplicating
+          draftIdRef.current = idToDelete;
+          setDraftId(idToDelete);
+          setDiscardError(`Failed to delete draft: ${String(err)}`);
+          if (hadPendingTimer || skippedSaveDuringDiscardRef.current) {
+            skippedSaveDuringDiscardRef.current = false;
+            setRetrySaveTick((t) => t + 1);
+          }
+          return false;
+        }
+      }
+      onClose();
+      return true;
+    })().finally(() => {
+      discardPromiseRef.current = null;
+    });
+    discardPromiseRef.current = run;
+    return run;
   };
 
   return (
