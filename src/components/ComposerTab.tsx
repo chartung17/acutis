@@ -307,17 +307,7 @@ export function ComposerTab({
 
   useEffect(() => {
     mountedRef.current = true;
-    const beforeClose = async (): Promise<boolean> => {
-      // Reopening the draft must show every file that will be sent.
-      filesFailedRef.current = false;
-      let queued;
-      do {
-        queued = filesQueueRef.current;
-        await queued;
-        // More files can be added while this saves.
-        await drainPendingSaves();
-      } while (queued !== filesQueueRef.current);
-      if (filesFailedRef.current) return false;
+    const saveBeforeClose = async (): Promise<boolean> => {
       if (sendingRef.current) return false;
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
@@ -343,6 +333,19 @@ export function ComposerTab({
         saveStateRef.current !== "error" &&
         saveStateRef.current !== "not_found"
       );
+    };
+    const beforeClose = async (): Promise<boolean> => {
+      // Reopening the draft must show every file that will be sent.
+      filesFailedRef.current = false;
+      let queued;
+      let saved;
+      do {
+        queued = filesQueueRef.current;
+        await queued;
+        saved = await saveBeforeClose();
+        // Files can be added while this saves.
+      } while (queued !== filesQueueRef.current);
+      return saved && !filesFailedRef.current;
     };
     registerCloseGuardRef.current?.(beforeClose);
     return () => {
