@@ -59,14 +59,6 @@ function EmailBodyFrame({
   const [hoveredHref, setHoveredHref] = useState<string | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
 
-  // Reset image permission & warnings when switching messages
-  useEffect(() => {
-    setAllowImages(false);
-    setPendingSpoofedLink(null);
-    setHoveredHref(null);
-    setLinkError(null);
-  }, [msg.id]);
-
   const sanitized = useMemo(() => {
     if (!msg.bodyHtml) return null;
     return buildSanitizedEmailSrcDoc(msg.bodyHtml, allowImages, effectiveTheme);
