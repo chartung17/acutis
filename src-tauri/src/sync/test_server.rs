@@ -114,13 +114,56 @@ impl Dovecot {
         )
         .unwrap();
         let base_str = base.display();
+        // Dovecot 2.4 renamed many settings and requires stating the config version first.
+        let is_2_3 = output("dovecot", &["--version"]).starts_with("2.3");
+        let (version, settings) = if is_2_3 {
+            (
+                "",
+                format!(
+                    r#"
+protocols = imap
+ssl_cert = <{base_str}/tls.pem
+ssl_key = <{base_str}/tls.key
+mail_location = mdbox:~/mdbox
+passdb {{
+  driver = passwd-file
+  args = {base_str}/users
+}}
+userdb {{
+  driver = passwd-file
+  args = {base_str}/users
+}}
+"#
+                ),
+            )
+        } else {
+            (
+                "dovecot_config_version = 2.4.0\ndovecot_storage_version = 2.4.0\n",
+                format!(
+                    r#"
+protocols {{
+  imap = yes
+}}
+ssl_server_cert_file = {base_str}/tls.pem
+ssl_server_key_file = {base_str}/tls.key
+mail_driver = mdbox
+mail_path = ~/mdbox
+passdb passwd-file {{
+  passwd_file_path = {base_str}/users
+}}
+userdb passwd-file {{
+  passwd_file_path = {base_str}/users
+}}
+"#
+                ),
+            )
+        };
         std::fs::write(
             base.join("dovecot.conf"),
             format!(
-                r#"
+                r#"{version}
 base_dir = {base_str}/run
 log_path = {base_str}/dovecot.log
-protocols = imap
 listen = 127.0.0.1
 default_internal_user = {internal_user}
 default_internal_group = {internal_group}
@@ -128,10 +171,8 @@ default_login_user = {login_user}
 first_valid_uid = 1
 first_valid_gid = 1
 ssl = required
-ssl_cert = <{base_str}/tls.pem
-ssl_key = <{base_str}/tls.key
-mail_location = mdbox:~/mdbox
 mailbox_idle_check_interval = 1s
+{settings}
 service imap-login {{
   chroot =
   inet_listener imap {{
@@ -147,14 +188,6 @@ service anvil {{
 }}
 service stats {{
   chroot =
-}}
-passdb {{
-  driver = passwd-file
-  args = {base_str}/users
-}}
-userdb {{
-  driver = passwd-file
-  args = {base_str}/users
 }}
 namespace inbox {{
   inbox = yes
