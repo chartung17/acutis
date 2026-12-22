@@ -340,6 +340,8 @@ impl SyncManager {
 
         let inner = self.inner.clone();
         let refresh_token = signed_in.refresh_token;
+        // As in `replace_password`.
+        let _turn = self.inner.foreground.lock().await;
         let id = blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.secrets.set(&oauth_key(&email), &refresh_token)?;
@@ -395,6 +397,8 @@ impl SyncManager {
     ) -> AppResult<()> {
         let id = account.id;
         let inner = self.inner.clone();
+        // A sign-in still using the old password must not report its rejection after this.
+        let _turn = self.inner.foreground.lock().await;
         blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.check_unchanged(&account)?;
