@@ -5,6 +5,7 @@ import type {
   AccountSyncStatus,
   AddressSuggestion,
   Draft,
+  DraftAttachment,
   DraftInput,
   Folder,
   IndexStatus,
@@ -78,6 +79,30 @@ export const api = {
 
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
+
+  sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
+
+  /** Attaches a file and resolves to all of the draft's attachments. */
+  addDraftAttachment: async (draftId: number, file: File) =>
+    invoke<DraftAttachment[]>(
+      "add_draft_attachment",
+      new Uint8Array(await file.arrayBuffer()),
+      {
+        headers: {
+          "draft-id": String(draftId),
+          "file-name": encodeURIComponent(file.name),
+          "file-type": encodeURIComponent(
+            file.type || "application/octet-stream"
+          ),
+        },
+      }
+    ),
+
+  removeDraftAttachment: (attachmentId: number) =>
+    invoke<void>("remove_draft_attachment", { attachmentId }),
+
+  attachFromMessage: (draftId: number, messageId: number) =>
+    invoke<DraftAttachment[]>("attach_from_message", { draftId, messageId }),
 
   suggestServerSettings: (email: string) =>
     invoke<ServerSettings | null>("suggest_server_settings", { email }),

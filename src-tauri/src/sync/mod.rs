@@ -6,32 +6,35 @@
 //! - Stalled connections fail quickly, and every failure except a rejected sign-in is retried.
 //! - New rows are stored with `needs_index = 1`, handing them to the Tantivy indexer.
 
+pub mod compose;
 pub mod engine;
 pub mod folders;
 pub mod imap;
 pub mod mime;
 pub mod net;
 pub mod providers;
+pub mod push;
+pub mod smtp;
 #[cfg(all(test, unix))]
 mod test_server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use async_imap::extensions::idle::IdleResponse;
-use rustls::ClientConfig;
 use serde::Serialize;
 use tokio::sync::Notify;
 
 use crate::credentials::{password_key, SecretStore};
 use crate::db::accounts::{self, AccountConfig};
-use crate::db::{sync_store, Database};
+use crate::db::{draft_files, pending, queries, sync_store, Database};
 use crate::error::{blocking, AppError, AppResult};
 use crate::search::SearchEngine;
 use engine::Progress;
 use imap::{ImapAuth, ImapConnection};
-use net::{Security, ServerConfig};
+use net::{Security, ServerConfig, TlsSettings};
 
 /// Small first slice so every folder shows recent mail quickly, then larger ones.
 const FIRST_BUDGET: usize = 200;
@@ -77,8 +80,30 @@ pub enum SyncEvent {
 
 pub type EventSink = Arc<dyn Fn(SyncEvent) + Send + Sync>;
 
+/// Interrupts an account's wait.
+#[derive(Default)]
+struct Wake {
+    notify: Notify,
+    /// Set when the user asked for a sync, rather than only making a change to be pushed.
+    full: AtomicBool,
+}
+
+impl Wake {
+    fn request_sync(&self) {
+        self.full.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Waits for the user to ask for a sync. Local changes alone don't end this wait.
+    async fn sync_requested(&self) {
+        while !self.full.swap(false, Ordering::SeqCst) {
+            self.notify.notified().await;
+        }
+    }
+}
+
 struct Runner {
-    wake: Arc<Notify>,
+    wake: Arc<Wake>,
     task: tauri::async_runtime::JoinHandle<()>,
 }
 
@@ -86,8 +111,10 @@ struct Inner {
     db: Database,
     search: SearchEngine,
     secrets: Arc<dyn SecretStore>,
-    tls: Arc<ClientConfig>,
+    tls: TlsSettings,
     events: EventSink,
+    /// Drafts being sent right now, so none can be sent twice.
+    sending: Mutex<HashSet<i64>>,
     runners: Mutex<HashMap<i64, Runner>>,
     statuses: Mutex<HashMap<i64, AccountSyncStatus>>,
 }
@@ -102,7 +129,7 @@ impl SyncManager {
         db: Database,
         search: SearchEngine,
         secrets: Arc<dyn SecretStore>,
-        tls: Arc<ClientConfig>,
+        tls: TlsSettings,
         events: EventSink,
     ) -> Self {
         Self {
@@ -112,6 +139,7 @@ impl SyncManager {
                 secrets,
                 tls,
                 events,
+                sending: Mutex::new(HashSet::new()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
             }),
@@ -129,7 +157,7 @@ impl SyncManager {
 
     /// Starts, or restarts, one account.
     pub fn start(&self, account_id: i64) {
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(Wake::default());
         let inner = self.inner.clone();
         let task_wake = wake.clone();
         let mut runners = self.inner.runners.lock().unwrap();
@@ -153,9 +181,22 @@ impl SyncManager {
     pub fn sync_now(&self, account_id: Option<i64>) {
         for (id, runner) in self.inner.runners.lock().unwrap().iter() {
             if account_id.is_none_or(|wanted| wanted == *id) {
-                runner.wake.notify_one();
+                runner.wake.request_sync();
             }
         }
+    }
+
+    /// Sends local changes to their servers soon.
+    pub async fn push_changes(&self) -> AppResult<()> {
+        let db = self.inner.db.clone();
+        let ids = blocking(move || pending::accounts_with_changes(&*db.conn()?)).await?;
+        let runners = self.inner.runners.lock().unwrap();
+        for id in ids {
+            if let Some(runner) = runners.get(&id) {
+                runner.wake.notify.notify_one();
+            }
+        }
+        Ok(())
     }
 
     pub fn statuses(&self) -> Vec<AccountSyncStatus> {
@@ -171,17 +212,17 @@ impl SyncManager {
         all
     }
 
-    /// Verifies settings and a password by signing in, without saving anything.
+    /// Verifies settings and a password by signing in to both servers, without saving anything.
     pub async fn test_sign_in(&self, account: &AccountConfig, password: &str) -> AppResult<()> {
         let auth = ImapAuth::Password {
             username: account.username.clone(),
             password: password.to_string(),
         };
-        ImapConnection::connect(&imap_server(account)?, &self.inner.tls, &auth)
+        ImapConnection::connect(&imap_server(account)?, &self.inner.tls.config, &auth)
             .await?
             .logout()
             .await;
-        Ok(())
+        smtp::test(&self.inner.smtp(account, password)?).await
     }
 
     pub async fn set_password(&self, email: &str, password: String) -> AppResult<()> {
@@ -201,6 +242,57 @@ impl SyncManager {
             inner.secrets.delete(&password_key(&email))
         })
         .await
+    }
+
+    /// Sends a draft. On success the draft is gone and a copy is on its way to the Sent folder;
+    /// on failure the draft is untouched.
+    pub async fn send_draft(&self, draft_id: i64) -> AppResult<()> {
+        if !self.inner.sending.lock().unwrap().insert(draft_id) {
+            return Err(AppError::InvalidInput(
+                "this message is already being sent".to_string(),
+            ));
+        }
+        let result = self.send_draft_once(draft_id).await;
+        self.inner.sending.lock().unwrap().remove(&draft_id);
+        result
+    }
+
+    async fn send_draft_once(&self, draft_id: i64) -> AppResult<()> {
+        let db = self.inner.db.clone();
+        let (account, outgoing) = blocking(move || {
+            let conn = db.conn()?;
+            let draft = queries::get_draft(&conn, draft_id)?;
+            let account = accounts::get_live_account(&conn, draft.account_id)?
+                .ok_or_else(|| AppError::InvalidInput("sample accounts can't send mail".into()))?;
+            let reply = match draft.reply_to_message_id {
+                Some(id) if draft.mode != "forward" => queries::reply_context(&conn, id)?,
+                _ => None,
+            };
+            let files = draft_files::load(&conn, draft_id)?;
+            let outgoing = compose::build(
+                &account.display_name,
+                &account.email,
+                &draft,
+                files,
+                reply.as_ref(),
+            )?;
+            Ok((account, outgoing))
+        })
+        .await?;
+
+        let password = self.inner.password(&account).await?;
+        let transport = self.inner.smtp(&account, &password)?;
+        // Gmail files sent mail itself.
+        let copy = (account.smtp_host != "smtp.gmail.com").then(|| outgoing.sent_copy());
+        smtp::send(&transport, outgoing.message).await?;
+
+        let db = self.inner.db.clone();
+        blocking(move || {
+            let copy = copy.as_deref().map(|raw| (outgoing.message_id.as_str(), raw));
+            pending::record_sent(&mut *db.conn()?, account.id, draft_id, copy)
+        })
+        .await?;
+        self.push_changes().await
     }
 
     /// Downloads a complete message from the server over a separate short-lived connection.
@@ -256,17 +348,30 @@ pub fn imap_server(account: &AccountConfig) -> AppResult<ServerConfig> {
 }
 
 impl Inner {
-    async fn connect(&self, account: &AccountConfig) -> AppResult<ImapConnection> {
+    async fn password(&self, account: &AccountConfig) -> AppResult<String> {
         let secrets = self.secrets.clone();
         let key = password_key(&account.email);
-        let password = blocking(move || secrets.get(&key)).await?.ok_or_else(|| {
+        blocking(move || secrets.get(&key)).await?.ok_or_else(|| {
             AppError::Auth("no password is saved for this account. Enter it again".to_string())
-        })?;
+        })
+    }
+
+    fn smtp(&self, account: &AccountConfig, password: &str) -> AppResult<smtp::Transport> {
+        let server = ServerConfig {
+            host: account.smtp_host.clone(),
+            port: account.smtp_port,
+            security: Security::parse(&account.smtp_security)?,
+        };
+        smtp::transport(&server, &self.tls.extra_roots, &account.username, password)
+    }
+
+    async fn connect(&self, account: &AccountConfig) -> AppResult<ImapConnection> {
+        let password = self.password(account).await?;
         let auth = ImapAuth::Password {
             username: account.username.clone(),
             password,
         };
-        ImapConnection::connect(&imap_server(account)?, &self.tls, &auth).await
+        ImapConnection::connect(&imap_server(account)?, &self.tls.config, &auth).await
     }
 
     fn set_status(&self, account_id: i64, update: impl FnOnce(&mut AccountSyncStatus)) {
@@ -318,7 +423,7 @@ fn backoff(failures: u32) -> Duration {
     base.mul_f64(0.75 + rand::random::<f64>() * 0.5)
 }
 
-async fn run_account(inner: Arc<Inner>, account_id: i64, wake: Arc<Notify>) {
+async fn run_account(inner: Arc<Inner>, account_id: i64, wake: Arc<Wake>) {
     let mut failures = 0u32;
     loop {
         let err = match run_session(&inner, account_id, &wake, &mut failures).await {
@@ -334,12 +439,12 @@ async fn run_account(inner: Arc<Inner>, account_id: i64, wake: Arc<Notify>) {
             // Repeating a rejected sign-in can lock the account, so wait for the user.
             AppError::Auth(_) | AppError::Keychain(_) => {
                 inner.set_state(account_id, SyncState::AuthError, Some(err.to_string()));
-                wake.notified().await;
+                wake.sync_requested().await;
             }
             err => {
                 tracing::warn!(account_id, failures, error = %err, "sync interrupted");
                 inner.set_state(account_id, SyncState::Offline, Some(err.to_string()));
-                let _ = tokio::time::timeout(backoff(failures), wake.notified()).await;
+                let _ = tokio::time::timeout(backoff(failures), wake.sync_requested()).await;
             }
         }
     }
@@ -355,7 +460,7 @@ enum SessionEnd {
 async fn run_session(
     inner: &Inner,
     account_id: i64,
-    wake: &Notify,
+    wake: &Wake,
     failures: &mut u32,
 ) -> AppResult<SessionEnd> {
     let db = inner.db.clone();
@@ -371,6 +476,7 @@ async fn run_session(
     let mut skipped_wait = false;
 
     loop {
+        wake.full.store(false, Ordering::SeqCst);
         inner.set_state(account_id, SyncState::Syncing, None);
         if folders_listed.is_none_or(|t| t.elapsed() >= FOLDER_LIST_PERIOD) {
             engine::sync_folder_list(&mut conn, &inner.db, account_id).await?;
@@ -388,10 +494,30 @@ async fn run_session(
         });
         (inner.events)(SyncEvent::MailChanged { account_id });
 
-        match wait_for_changes(&mut conn, &inner.db, account_id, wake, skipped_wait).await? {
-            Wait::Woke => return Ok(SessionEnd::Woke),
-            Wait::AlreadyChanged => skipped_wait = true,
-            Wait::Changed => skipped_wait = false,
+        loop {
+            match wait_for_changes(&mut conn, &inner.db, account_id, wake, skipped_wait).await? {
+                Wait::Woke => return Ok(SessionEnd::Woke),
+                Wait::AlreadyChanged => {
+                    skipped_wait = true;
+                    break;
+                }
+                Wait::Changed => {
+                    skipped_wait = false;
+                    break;
+                }
+                Wait::Requested if wake.full.load(Ordering::SeqCst) => {
+                    skipped_wait = false;
+                    break;
+                }
+                // The user changed something: push it and only refresh the folders involved.
+                Wait::Requested => {
+                    let touched = push::push_changes(&mut conn, &inner.db, account_id, false).await?;
+                    engine::sync_only(
+                        &mut conn, &inner.db, account_id, &touched, BUDGET, &progress,
+                    )
+                    .await?;
+                }
+            }
         }
     }
 }
@@ -399,6 +525,8 @@ async fn run_session(
 #[derive(Debug, PartialEq, Eq)]
 enum Wait {
     Changed,
+    /// Something in the app asked for attention.
+    Requested,
     /// The inbox changed between the sync and this wait.
     AlreadyChanged,
     Woke,
@@ -409,7 +537,7 @@ async fn wait_for_changes(
     conn: &mut ImapConnection,
     db: &Database,
     account_id: i64,
-    wake: &Notify,
+    wake: &Wake,
     skipped_last_wait: bool,
 ) -> AppResult<Wait> {
     let db = db.clone();
@@ -433,7 +561,7 @@ async fn wait_for_changes(
     if !conn.caps.idle {
         return Ok(tokio::select! {
             _ = tokio::time::sleep(POLL_PERIOD) => Wait::Changed,
-            _ = wake.notified() => Wait::Changed,
+            _ = wake.notify.notified() => Wait::Requested,
             _ = clock_jump() => Wait::Woke,
         });
     }
@@ -453,7 +581,7 @@ async fn wait_for_changes(
             },
             // Keepalives reset the timeout above, so bound the total wait too.
             _ = tokio::time::sleep(IDLE_PERIOD) => Wait::Changed,
-            _ = wake.notified() => Wait::Changed,
+            _ = wake.notify.notified() => Wait::Requested,
             _ = clock_jump() => Wait::Woke,
         }
     };

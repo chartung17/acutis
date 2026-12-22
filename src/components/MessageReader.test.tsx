@@ -27,6 +27,7 @@ const sampleMessage: MessageDetail = {
   isStarred: false,
   hasAttachments: true,
   isPartial: false,
+  replyTo: "",
   attachments: [
     {
       id: 1,

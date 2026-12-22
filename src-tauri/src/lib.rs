@@ -80,7 +80,7 @@ fn start_sync(
         db.clone(),
         search.clone(),
         Arc::new(KeychainStore),
-        sync::net::tls_config(&[])?,
+        sync::net::TlsSettings::new(Vec::new())?,
         events,
     );
     manager.start_all()?;
@@ -136,6 +136,10 @@ pub fn run() {
             commands::drafts::save_draft,
             commands::drafts::list_drafts,
             commands::drafts::delete_draft,
+            commands::drafts::send_draft,
+            commands::drafts::add_draft_attachment,
+            commands::drafts::remove_draft_attachment,
+            commands::drafts::attach_from_message,
             commands::drafts::autocomplete_addresses,
             commands::security::open_external_url,
             commands::sync::suggest_server_settings,
@@ -509,7 +513,6 @@ mod tests {
                 subject: "Draft v1".to_string(),
                 body_html: "<p>Hello</p>".to_string(),
                 body_text: "Hello".to_string(),
-                attachments_json: "[]".to_string(),
             },
         )
         .unwrap();
@@ -527,7 +530,6 @@ mod tests {
                 subject: "Draft v2".to_string(),
                 body_html: "<p>Updated</p>".to_string(),
                 body_text: "Updated".to_string(),
-                attachments_json: "[]".to_string(),
             },
         )
         .unwrap();

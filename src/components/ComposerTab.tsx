@@ -8,9 +8,15 @@ import {
   Paperclip,
   Send,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../lib/api";
-import type { Account, AddressSuggestion, Draft } from "../types/mail";
+import type {
+  Account,
+  AddressSuggestion,
+  Draft,
+  DraftAttachment,
+} from "../types/mail";
 
 interface ComposerTabProps {
   accounts: Account[];
@@ -20,6 +26,9 @@ interface ComposerTabProps {
   replyToMessageId: number | null;
   initialTo: string;
   initialCc: string;
+  initialBcc: string;
+  initialAttachments: DraftAttachment[];
+  forwardFilesFrom: number | null;
   initialSubject: string;
   initialBody: string;
   onDraftChange?: (patch: {
@@ -27,12 +36,19 @@ interface ComposerTabProps {
     accountId?: number;
     initialTo?: string;
     initialCc?: string;
+    initialBcc?: string;
     initialSubject?: string;
     initialBody?: string;
   }) => void;
   onDraftSaved?: (draft: Draft) => void;
   registerCloseGuard?: (guard: (() => Promise<boolean>) | null) => void;
   onClose: () => void;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 export function ComposerTab({
@@ -43,6 +59,9 @@ export function ComposerTab({
   replyToMessageId,
   initialTo,
   initialCc,
+  initialBcc,
+  initialAttachments,
+  forwardFilesFrom,
   initialSubject,
   initialBody,
   onDraftChange,
@@ -54,18 +73,24 @@ export function ComposerTab({
   const [draftId, setDraftId] = useState<number | null>(initialDraftId);
   const [toAddrs, setToAddrs] = useState(initialTo);
   const [ccAddrs, setCcAddrs] = useState(initialCc);
-  const [bccAddrs, setBccAddrs] = useState("");
-  const [showCcBcc, setShowCcBcc] = useState(Boolean(initialCc));
+  const [bccAddrs, setBccAddrs] = useState(initialBcc);
+  const [showCcBcc, setShowCcBcc] = useState(
+    Boolean(initialCc || initialBcc)
+  );
   const [subject, setSubject] = useState(initialSubject);
   const [body, setBody] = useState(initialBody);
-  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachments, setAttachments] =
+    useState<DraftAttachment[]>(initialAttachments);
+  const [attaching, setAttaching] = useState(0);
+  const [isSending, setIsSending] = useState(false);
+  const sendingRef = useRef(false);
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
   const [saveState, setSaveState] = useState<
     "idle" | "saving" | "saved" | "not_found" | "error"
   >("idle");
   const saveStateRef = useRef(saveState);
   saveStateRef.current = saveState;
-  const [sendNotice, setSendNotice] = useState<string | null>(null);
+  const [composeError, setComposeError] = useState<string | null>(null);
   const [discardError, setDiscardError] = useState<string | null>(null);
   const [retrySaveTick, setRetrySaveTick] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -89,7 +114,6 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
-    attachments,
   });
   latestDraftRef.current = {
     accountId,
@@ -100,7 +124,6 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
-    attachments,
   };
 
   useEffect(() => {
@@ -123,10 +146,11 @@ export function ComposerTab({
       accountId,
       initialTo: toAddrs,
       initialCc: ccAddrs,
+      initialBcc: bccAddrs,
       initialSubject: subject,
       initialBody: body,
     });
-  }, [draftId, accountId, toAddrs, ccAddrs, subject, body]);
+  }, [draftId, accountId, toAddrs, ccAddrs, bccAddrs, subject, body]);
 
   // Local SQLite address autocomplete on "To" field
   useEffect(() => {
@@ -168,7 +192,6 @@ export function ComposerTab({
           subject: snap.subject,
           bodyHtml: snap.body.replace(/\n/g, "<br/>"),
           bodyText: snap.body,
-          attachmentsJson: JSON.stringify(snap.attachments),
         });
         if (!discardingRef.current) {
           // Always retain the created draft ID even if a newer save is already queued
@@ -206,29 +229,44 @@ export function ComposerTab({
   // Flush any pending debounced edit to SQLite when the compose tab is closed/unmounted
   const persistRef = useRef(persistCurrentDraft);
   persistRef.current = persistCurrentDraft;
+
+  const drainPendingSaves = async () => {
+    while (
+      !discardPromiseRef.current &&
+      !discardingRef.current &&
+      (saveTimerRef.current !== null ||
+        (hasInFlightSaveRef.current && inFlightSaveRef.current))
+    ) {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+        await persistRef.current();
+      } else if (hasInFlightSaveRef.current && inFlightSaveRef.current) {
+        await inFlightSaveRef.current;
+      }
+    }
+  };
+
+  /** Saves the latest edits and returns the draft's id, or `null` if saving failed. */
+  const ensureSavedDraft = async (): Promise<number | null> => {
+    await drainPendingSaves();
+    if (draftIdRef.current === null || saveStateRef.current === "error") {
+      await persistRef.current();
+    }
+    return saveStateRef.current === "error" ||
+      saveStateRef.current === "not_found"
+      ? null
+      : draftIdRef.current;
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     const beforeClose = async (): Promise<boolean> => {
+      if (sendingRef.current) return false;
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
       }
       if (discardingRef.current) return true;
-      const drainPendingSaves = async () => {
-        while (
-          !discardPromiseRef.current &&
-          !discardingRef.current &&
-          (saveTimerRef.current !== null ||
-            (hasInFlightSaveRef.current && inFlightSaveRef.current))
-        ) {
-          if (saveTimerRef.current !== null) {
-            clearTimeout(saveTimerRef.current);
-            saveTimerRef.current = null;
-            await persistRef.current();
-          } else if (hasInFlightSaveRef.current && inFlightSaveRef.current) {
-            await inFlightSaveRef.current;
-          }
-        }
-      };
       await drainPendingSaves();
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
@@ -280,8 +318,7 @@ export function ComposerTab({
       !ccAddrs &&
       !bccAddrs &&
       !subject &&
-      !body &&
-      attachments.length === 0
+      !body
     ) {
       return;
     }
@@ -308,11 +345,81 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
-    attachments,
     retrySaveTick,
   ]);
 
+  /** Runs an attachment upload for the saved draft. Send waits until all are done. */
+  const attach = async (
+    failure: string,
+    upload: (draftId: number) => Promise<DraftAttachment[]>
+  ) => {
+    setAttaching((n) => n + 1);
+    try {
+      const id = await ensureSavedDraft();
+      if (id === null) throw new Error("the draft could not be saved");
+      setAttachments(await upload(id));
+    } catch (err) {
+      setComposeError(`${failure}: ${String(err)}`);
+    } finally {
+      setAttaching((n) => n - 1);
+    }
+  };
+
+  const handleFilesChosen = async (files: File[]) => {
+    setComposeError(null);
+    for (const file of files) {
+      await attach(`Couldn't attach ${file.name}`, (id) =>
+        api.addDraftAttachment(id, file)
+      );
+    }
+  };
+
+  const handleRemoveAttachment = async (id: number) => {
+    try {
+      await api.removeDraftAttachment(id);
+      setAttachments((prev) => prev.filter((a) => a.id !== id));
+    } catch (err) {
+      setComposeError(`Couldn't remove the file: ${String(err)}`);
+    }
+  };
+
+  // A forwarded message carries its files along.
+  const forwardStartedRef = useRef(false);
+  useEffect(() => {
+    if (forwardFilesFrom === null || forwardStartedRef.current) return;
+    forwardStartedRef.current = true;
+    void attach("Couldn't attach the original files", (id) =>
+      api.attachFromMessage(id, forwardFilesFrom)
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleSend = async () => {
+    if (sendingRef.current || attaching > 0) return;
+    sendingRef.current = true;
+    setIsSending(true);
+    setComposeError(null);
+    try {
+      const id = await ensureSavedDraft();
+      if (id === null) throw new Error("the draft could not be saved");
+      await api.sendDraft(id);
+      // The draft is gone, so nothing may save it again.
+      discardingRef.current = true;
+      onClose();
+    } catch (err) {
+      setComposeError(`Not sent: ${String(err)}`);
+    } finally {
+      sendingRef.current = false;
+      setIsSending(false);
+    }
+  };
+
   const handleSaveAsNewDraft = () => {
+    if (attachments.length > 0) {
+      // They were deleted together with the draft.
+      setAttachments([]);
+      setComposeError("Attached files were deleted with the draft. Add them again.");
+    }
     draftIdRef.current = null;
     setDraftId(null);
     setSaveState("saving");
@@ -383,21 +490,22 @@ export function ComposerTab({
   };
 
   return (
-    <div className="flex min-w-0 flex-1 flex-col bg-white dark:bg-slate-900">
+    // Disabled while sending, so edits can't be made that wouldn't be sent.
+    <fieldset
+      disabled={isSending}
+      className="m-0 flex min-w-0 flex-1 flex-col border-0 bg-white p-0 dark:bg-slate-900"
+    >
       {/* Composer Header */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50/80 px-3 dark:border-slate-800 dark:bg-slate-950/60">
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() =>
-              setSendNotice(
-                "SMTP sending will be wired in Phase 2 — your draft is safely saved in SQLite."
-              )
-            }
-            className="flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700"
+            onClick={handleSend}
+            disabled={isSending || attaching > 0}
+            className="flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />
-            <span>Send</span>
+            <span>{isSending ? "Sending..." : "Send"}</span>
           </button>
 
           <button
@@ -411,11 +519,14 @@ export function ComposerTab({
           <input
             ref={fileInputRef}
             type="file"
+            aria-label="Attach files"
             multiple
             className="hidden"
             onChange={(e) => {
-              const files = Array.from(e.target.files ?? []).map((f) => f.name);
-              if (files.length) setAttachments((prev) => [...prev, ...files]);
+              const files = Array.from(e.target.files ?? []);
+              // Lets the same file be chosen again after it is removed.
+              e.target.value = "";
+              void handleFilesChosen(files);
             }}
           />
 
@@ -467,9 +578,12 @@ export function ComposerTab({
         </div>
       )}
 
-      {sendNotice && (
-        <div className="border-b border-blue-200 bg-blue-50 px-4 py-1.5 text-xs text-blue-800 dark:border-blue-900/50 dark:bg-blue-950/50 dark:text-blue-200">
-          {sendNotice}
+      {composeError && (
+        <div
+          role="alert"
+          className="border-b border-red-200 bg-red-50 px-4 py-1.5 text-xs text-red-800 dark:border-red-900/50 dark:bg-red-950/50 dark:text-red-200"
+        >
+          {composeError}
         </div>
       )}
 
@@ -608,17 +722,28 @@ export function ComposerTab({
           <Link2 className="h-3.5 w-3.5" />
         </button>
 
-        {attachments.length > 0 && (
+        {(attachments.length > 0 || attaching > 0) && (
           <div className="ml-3 flex flex-wrap gap-1">
-            {attachments.map((name, idx) => (
+            {attachments.map((file) => (
               <span
-                key={`${name}-${idx}`}
+                key={file.id}
                 className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300"
               >
                 <Paperclip className="h-3 w-3" />
-                {name}
+                {file.filename} ({formatSize(file.sizeBytes)})
+                <button
+                  type="button"
+                  aria-label={`Remove ${file.filename}`}
+                  onClick={() => void handleRemoveAttachment(file.id)}
+                  className="rounded hover:bg-slate-200 dark:hover:bg-slate-700"
+                >
+                  <X className="h-3 w-3" />
+                </button>
               </span>
             ))}
+            {attaching > 0 && (
+              <span className="text-[11px] text-slate-400">Attaching...</span>
+            )}
           </div>
         )}
       </div>
@@ -631,6 +756,6 @@ export function ComposerTab({
         placeholder="Write your message..."
         className="flex-1 resize-none bg-transparent p-4 text-[13.5px] leading-relaxed text-slate-900 outline-none dark:text-slate-100"
       />
-    </div>
+    </fieldset>
   );
 }

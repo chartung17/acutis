@@ -16,6 +16,8 @@ A fast, local-first, MIT-licensed, cross-platform desktop email client built wit
 - **Two-step search:** Tantivy executes typo-tolerant fuzzy and operator queries and returns matching `message_id`s + highlighted snippets; SQLite hydrates live rows and applies mutable filters (`is:unread`, `has:attachment`, folders).
 
 - **Live IMAP sync:** One background task per account keeps local folders matching the server, inbox and newest mail first. It uses `CONDSTORE` to skip unchanged folders, `IDLE` for new mail (polling where unsupported), and reconnects by itself after network changes or sleep.
+- **Two-way changes:** Read, star, archive and delete apply locally at once and are queued for the server, surviving restarts and time offline. If the server keeps refusing a change, it is undone locally.
+- **Sending:** Drafts, including attachments, are sent over SMTP and copied to the server's Sent folder. The composer's `**bold**`, `_italic_`, lists and links become HTML; plain messages stay plain text.
 - **Security:** Connections are always TLS or mandatory STARTTLS with verified certificates. Passwords are kept only in the operating system's keychain.
 
 ## Development
@@ -40,7 +42,7 @@ npm run build
 
 - **Phase 1 (Complete):** Project scaffold, SQLite WAL schema & disciplined indexes, immutable Tantivy index & crash-safe `needs_index` worker, Gmail-style fuzzy query parser, deterministic multi-account seed generator (scalable to 150k+ emails), virtualized 1-line inbox, multi-column sorting, threaded/unthreaded toggle, tabs + toggleable preview pane, sandboxed `DOMPurify` reader with remote image blocking & per-tab light/dark override, composer with local address autocomplete & auto-saved drafts, and Gmail-style keyboard shortcuts (`j`/`k`, `Enter`, `e`, `#`, `/`, `c`).
 - **Phase 2 (In progress):**
-  - Done: account setup, keychain storage, live IMAP sync with `IDLE` and automatic reconnect, on-demand attachments.
-  - Next: sending read/star/archive/delete changes to the server, SMTP sending, Gmail OAuth2 sign-in, and Gmail `All Mail`/label deduplication.
+  - Done: account setup, keychain storage, live IMAP sync with `IDLE` and automatic reconnect, on-demand attachments, sending read/star/archive/delete changes to the server, SMTP sending.
+  - Next: Gmail OAuth2 sign-in, and Gmail `All Mail`/label deduplication.
 
 Drafts are stored only on this computer; server draft folders are not synced.

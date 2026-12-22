@@ -1,8 +1,11 @@
+use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 
+use crate::db::draft_files::{self, DraftFile};
 use crate::db::queries;
-use crate::error::{AppError, AppResult};
-use crate::models::{AddressSuggestion, Draft, DraftInput};
+use crate::error::{blocking, AppError, AppResult};
+use crate::models::{AddressSuggestion, Draft, DraftAttachment, DraftInput};
+use crate::sync::mime;
 use crate::AppState;
 
 #[tauri::command]
@@ -56,4 +59,100 @@ pub async fn autocomplete_addresses(
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))?
+}
+
+/// Sends a saved draft. The draft is kept if sending fails.
+#[tauri::command]
+pub async fn send_draft(state: State<'_, AppState>, draft_id: i64) -> AppResult<()> {
+    state.sync()?.send_draft(draft_id).await
+}
+
+/// Attaches one file. The body is the file's bytes; its details are in the headers, because raw
+/// bodies avoid encoding megabytes as JSON.
+#[tauri::command]
+pub async fn add_draft_attachment(
+    state: State<'_, AppState>,
+    request: Request<'_>,
+) -> AppResult<Vec<DraftAttachment>> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(percent_decode)
+            .ok_or_else(|| AppError::InvalidInput(format!("missing {name}")))
+    };
+    let draft_id: i64 = header("draft-id")?
+        .parse()
+        .map_err(|_| AppError::InvalidInput("invalid draft-id".to_string()))?;
+    let file = DraftFile {
+        filename: header("file-name")?,
+        content_type: header("file-type")?,
+        data: match request.body() {
+            InvokeBody::Raw(bytes) => bytes.clone(),
+            // Tauri falls back to an array of numbers where the webview can't send raw bytes.
+            InvokeBody::Json(value) => serde_json::from_value(value.clone())
+                .map_err(|_| AppError::InvalidInput("expected file contents".to_string()))?,
+        },
+    };
+    let db = state.db.clone();
+    blocking(move || draft_files::add(&mut *db.conn()?, draft_id, &[file])).await
+}
+
+#[tauri::command]
+pub async fn remove_draft_attachment(
+    state: State<'_, AppState>,
+    attachment_id: i64,
+) -> AppResult<()> {
+    let db = state.db.clone();
+    blocking(move || draft_files::remove(&*db.conn()?, attachment_id)).await
+}
+
+/// Attaches the files of a message being forwarded.
+#[tauri::command]
+pub async fn attach_from_message(
+    state: State<'_, AppState>,
+    draft_id: i64,
+    message_id: i64,
+) -> AppResult<Vec<DraftAttachment>> {
+    let raw = state.sync()?.fetch_raw(message_id).await?;
+    let db = state.db.clone();
+    blocking(move || {
+        let files: Vec<DraftFile> = mime::attached_files(&raw)
+            .into_iter()
+            .map(|(info, data)| DraftFile {
+                filename: info.filename,
+                content_type: info.content_type,
+                data,
+            })
+            .collect();
+        draft_files::add(&mut *db.conn()?, draft_id, &files)
+    })
+    .await
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| raw.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(bytes[i]));
+        i += if escaped.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_decode;
+
+    #[test]
+    fn decodes_file_names_from_headers() {
+        assert_eq!(percent_decode("r%C3%A9sum%C3%A9%20100%25.pdf"), "résumé 100%.pdf");
+        assert_eq!(percent_decode("50% off%"), "50% off%");
+    }
 }

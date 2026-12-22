@@ -1,0 +1,123 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../lib/api";
+import type { Account, DraftInput } from "../types/mail";
+import { ComposerTab } from "./ComposerTab";
+
+const account = {
+  id: 1,
+  email: "me@example.org",
+  displayName: "Me",
+  isDemo: false,
+} as Account;
+
+const onClose = vi.fn();
+let saved: DraftInput[] = [];
+
+function renderComposer(
+  props: Partial<React.ComponentProps<typeof ComposerTab>> = {}
+) {
+  render(
+    <ComposerTab
+      accounts={[account]}
+      initialAccountId={1}
+      initialDraftId={null}
+      mode="new"
+      replyToMessageId={null}
+      initialTo="sam@example.com"
+      initialCc=""
+      initialBcc=""
+      initialAttachments={[]}
+      forwardFilesFrom={null}
+      initialSubject="Hello"
+      initialBody=""
+      onClose={onClose}
+      {...props}
+    />
+  );
+}
+
+const send = () => fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+describe("ComposerTab", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    onClose.mockReset();
+    saved = [];
+    vi.spyOn(api, "autocompleteAddresses").mockResolvedValue([]);
+    vi.spyOn(api, "saveDraft").mockImplementation(async (input) => {
+      saved.push(input);
+      return { ...input, id: 7, attachments: [], updatedAt: 0 };
+    });
+  });
+
+  it("saves the latest text before sending, then closes without saving again", async () => {
+    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue();
+    renderComposer({ initialBcc: "hidden@example.com" });
+    fireEvent.change(screen.getByPlaceholderText("Write your message..."), {
+      target: { value: "Last words" },
+    });
+    send();
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(sendDraft).toHaveBeenCalledExactlyOnceWith(7);
+    expect(saved.at(-1)).toMatchObject({
+      bodyText: "Last words",
+      bccAddrs: "hidden@example.com",
+    });
+    const saves = saved.length;
+    await act(() => new Promise((r) => setTimeout(r, 700)));
+    expect(saved).toHaveLength(saves);
+  });
+
+  it("stays open with the reason when sending fails", async () => {
+    vi.spyOn(api, "sendDraft").mockRejectedValue("no such user");
+    renderComposer();
+    send();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Not sent: no such user"
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("does not send when the draft can't be saved", async () => {
+    vi.spyOn(api, "saveDraft").mockRejectedValue("disk full");
+    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue();
+    renderComposer();
+    send();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
+    expect(sendDraft).not.toHaveBeenCalled();
+  });
+
+  it("uploads and removes files, and reports ones that are refused", async () => {
+    const add = vi
+      .spyOn(api, "addDraftAttachment")
+      .mockResolvedValueOnce([{ id: 3, filename: "a.txt", sizeBytes: 2048 }])
+      .mockRejectedValueOnce("too large");
+    const remove = vi.spyOn(api, "removeDraftAttachment").mockResolvedValue();
+    renderComposer();
+    const [a, b] = [new File(["a"], "a.txt"), new File(["b"], "b.bin")];
+    fireEvent.change(screen.getByLabelText("Attach files"), {
+      target: { files: [a, b] },
+    });
+    expect(await screen.findByText("a.txt (2 KB)")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn't attach b.bin: too large"
+    );
+    expect(add).toHaveBeenNthCalledWith(1, 7, a);
+    fireEvent.click(screen.getByRole("button", { name: "Remove a.txt" }));
+    await waitFor(() =>
+      expect(screen.queryByText("a.txt (2 KB)")).not.toBeInTheDocument()
+    );
+    expect(remove).toHaveBeenCalledWith(3);
+  });
+
+  it("carries the original's files along when forwarding", async () => {
+    const attach = vi
+      .spyOn(api, "attachFromMessage")
+      .mockResolvedValue([{ id: 4, filename: "plan.pdf", sizeBytes: 10 }]);
+    renderComposer({ mode: "forward", forwardFilesFrom: 55 });
+    expect(await screen.findByText("plan.pdf (10 B)")).toBeInTheDocument();
+    expect(attach).toHaveBeenCalledExactlyOnceWith(7, 55);
+  });
+});

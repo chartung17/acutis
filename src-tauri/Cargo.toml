@@ -30,6 +30,7 @@ async-imap = { version = "0.12", default-features = false, features = ["runtime-
 base64 = "0.22"
 futures-util = "0.3"
 keyring = "4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
 # Ships prebuilt assembly so Windows builds don't need NASM installed.

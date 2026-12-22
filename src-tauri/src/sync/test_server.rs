@@ -14,10 +14,12 @@ use tempfile::TempDir;
 
 use super::engine::{self, Progress};
 use super::imap::{ImapAuth, ImapConnection};
-use super::net::{tls_config, Security, ServerConfig};
+use super::net::{tls_config, Security, ServerConfig, TlsSettings};
 use super::*;
 use crate::credentials::MemoryStore;
 use crate::db::sync_store::tests::account;
+use crate::db::draft_files::DraftFile;
+use crate::models::DraftInput;
 use crate::search::indexer::{drain_all_pending, purge_deleted};
 
 const USER: &str = "tester@example.com";
@@ -28,7 +30,7 @@ pub struct Dovecot {
     process: Child,
     pub tls_port: u16,
     pub starttls_port: u16,
-    pub tls: Arc<ClientConfig>,
+    pub tls: TlsSettings,
 }
 
 impl Drop for Dovecot {
@@ -114,13 +116,56 @@ impl Dovecot {
         )
         .unwrap();
         let base_str = base.display();
+        // Dovecot 2.4 renamed many settings and requires stating the config version first.
+        let is_2_3 = output("dovecot", &["--version"]).starts_with("2.3");
+        let (version, settings) = if is_2_3 {
+            (
+                "",
+                format!(
+                    r#"
+protocols = imap
+ssl_cert = <{base_str}/tls.pem
+ssl_key = <{base_str}/tls.key
+mail_location = mdbox:~/mdbox
+passdb {{
+  driver = passwd-file
+  args = {base_str}/users
+}}
+userdb {{
+  driver = passwd-file
+  args = {base_str}/users
+}}
+"#
+                ),
+            )
+        } else {
+            (
+                "dovecot_config_version = 2.4.0\ndovecot_storage_version = 2.4.0\n",
+                format!(
+                    r#"
+protocols {{
+  imap = yes
+}}
+ssl_server_cert_file = {base_str}/tls.pem
+ssl_server_key_file = {base_str}/tls.key
+mail_driver = mdbox
+mail_path = ~/mdbox
+passdb passwd-file {{
+  passwd_file_path = {base_str}/users
+}}
+userdb passwd-file {{
+  passwd_file_path = {base_str}/users
+}}
+"#
+                ),
+            )
+        };
         std::fs::write(
             base.join("dovecot.conf"),
             format!(
-                r#"
+                r#"{version}
 base_dir = {base_str}/run
 log_path = {base_str}/dovecot.log
-protocols = imap
 listen = 127.0.0.1
 default_internal_user = {internal_user}
 default_internal_group = {internal_group}
@@ -128,10 +173,8 @@ default_login_user = {login_user}
 first_valid_uid = 1
 first_valid_gid = 1
 ssl = required
-ssl_cert = <{base_str}/tls.pem
-ssl_key = <{base_str}/tls.key
-mail_location = mdbox:~/mdbox
 mailbox_idle_check_interval = 1s
+{settings}
 service imap-login {{
   chroot =
   inet_listener imap {{
@@ -147,14 +190,6 @@ service anvil {{
 }}
 service stats {{
   chroot =
-}}
-passdb {{
-  driver = passwd-file
-  args = {base_str}/users
-}}
-userdb {{
-  driver = passwd-file
-  args = {base_str}/users
 }}
 namespace inbox {{
   inbox = yes
@@ -185,7 +220,7 @@ namespace inbox {{
 
         let ca = CertificateDer::from_pem_file(base.join("ca.pem")).unwrap();
         let server = Self {
-            tls: tls_config(&[ca]).unwrap(),
+            tls: TlsSettings::new(vec![ca]).unwrap(),
             dir,
             process,
             tls_port,
@@ -249,7 +284,7 @@ namespace inbox {{
     }
 
     pub async fn connect(&self) -> ImapConnection {
-        ImapConnection::connect(&self.server(Security::Tls), &self.tls, &auth(PASSWORD))
+        ImapConnection::connect(&self.server(Security::Tls), &self.tls.config, &auth(PASSWORD))
             .await
             .unwrap_or_else(|e| panic!("{e}\n{}", self.logs()))
     }
@@ -332,14 +367,14 @@ async fn connects_only_with_verified_encryption_and_the_right_password() {
     let Some(server) = Dovecot::start("") else { return };
 
     for security in [Security::Tls, Security::StartTls] {
-        ImapConnection::connect(&server.server(security), &server.tls, &auth(PASSWORD))
+        ImapConnection::connect(&server.server(security), &server.tls.config, &auth(PASSWORD))
             .await
             .unwrap_or_else(|e| panic!("{security:?}: {e}\n{}", server.logs()))
             .logout()
             .await;
     }
 
-    let wrong = ImapConnection::connect(&server.server(Security::Tls), &server.tls, &auth("nope"))
+    let wrong = ImapConnection::connect(&server.server(Security::Tls), &server.tls.config, &auth("nope"))
         .await
         .err()
         .unwrap();
@@ -360,7 +395,7 @@ async fn connects_only_with_verified_encryption_and_the_right_password() {
     // A valid certificate for a different host is refused as well.
     let mut other_host = server.server(Security::Tls);
     other_host.host = "127.0.0.1".to_string();
-    let err = ImapConnection::connect(&other_host, &server.tls, &auth(PASSWORD))
+    let err = ImapConnection::connect(&other_host, &server.tls.config, &auth(PASSWORD))
         .await
         .err()
         .unwrap();
@@ -557,4 +592,393 @@ async fn large_messages_are_completed_on_demand() {
 
     let raw = h.manager.fetch_raw(id).await.unwrap();
     assert_eq!(mime::attachment_bytes(&raw, 1).unwrap(), b"hello");
+}
+
+impl Dovecot {
+    /// Subjects and flags of a folder as the server sees them.
+    fn on_server(&self, folder: &str) -> String {
+        let out = self.admin(
+            &["-f", "tab", "fetch"],
+            &["hdr.subject flags", "mailbox", folder],
+        );
+        let mut lines: Vec<String> = out
+            .lines()
+            .skip(1)
+            .map(|l| l.replace('\t', " ").replace("\\Recent", "").trim().to_string())
+            .collect();
+        lines.sort();
+        lines.join(",")
+    }
+}
+
+impl Env {
+    fn id(&self, subject: &str) -> i64 {
+        self.text(&format!(
+            "SELECT CAST(id AS TEXT) FROM messages WHERE subject = '{subject}'"
+        ))
+        .parse()
+        .unwrap()
+    }
+
+    fn mutate(&self, f: impl FnOnce(&mut rusqlite::Connection) -> AppResult<usize>) {
+        assert!(f(&mut self.db.conn().unwrap()).unwrap() > 0);
+    }
+
+    fn pending(&self) -> String {
+        self.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_changes")
+    }
+}
+
+#[tokio::test]
+async fn local_changes_reach_the_server() {
+    // Once with MOVE and once without, as on older servers.
+    let no_move = "imap_capability = IMAP4rev1 SASL-IR LITERAL+ UIDPLUS CONDSTORE IDLE LIST-EXTENDED SPECIAL-USE";
+    for config in ["", no_move] {
+        let Some(server) = Dovecot::start(config) else { return };
+        let env = env(&server);
+        for n in 1..=6 {
+            server.deliver("INBOX", &mail(&format!("m{n}"), &format!("s{n}"), "", "x"));
+        }
+        let mut conn = server.connect().await;
+        assert_eq!(conn.caps.uid_move, config.is_empty());
+        sync(&mut conn, &env).await;
+        let ids: Vec<i64> = (1..=6).map(|n| env.id(&format!("s{n}"))).collect();
+
+        env.mutate(|c| queries::set_messages_read(c, &[ids[0], ids[1]], true));
+        env.mutate(|c| queries::set_messages_starred(c, &[ids[1]], true));
+        env.mutate(|c| queries::archive_messages(c, &[ids[1], ids[2]]));
+        env.mutate(|c| queries::delete_messages(c, &[ids[3], ids[4]], false));
+        env.mutate(|c| queries::delete_messages(c, &[ids[4]], true));
+        // Another client's change to a different flag must survive.
+        server.admin(&["flags", "add"], &["\\Flagged", "mailbox", "INBOX", "subject", "s1"]);
+        sync(&mut conn, &env).await;
+
+        assert_eq!(server.on_server("INBOX"), "s1 \\Flagged \\Seen,s6");
+        assert_eq!(server.on_server("Archive"), "s2 \\Flagged \\Seen,s3");
+        assert_eq!(server.on_server("Trash"), "s4");
+        assert_eq!(env.pending(), "0");
+        // Messages keep their identity across moves, and the deleted one is gone.
+        for (n, folder) in [(1, "Inbox"), (2, "Archive"), (3, "Archive"), (4, "Trash")] {
+            assert_eq!(env.id(&format!("s{n}")), ids[n - 1]);
+            assert!(env.subjects(folder).contains(&format!("s{n}")), "s{n}");
+        }
+        assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM messages"), "5");
+
+        // Moved messages can be changed again, and nothing bounces back.
+        env.mutate(|c| queries::set_messages_read(c, &[ids[1]], false));
+        env.mutate(|c| queries::delete_messages(c, &[ids[2]], false));
+        sync(&mut conn, &env).await;
+        sync(&mut conn, &env).await;
+        assert_eq!(server.on_server("Archive"), "s2 \\Flagged");
+        assert_eq!(server.on_server("Trash"), "s3,s4");
+        assert_eq!(env.subjects("Archive"), "s2");
+        assert_eq!(env.id("s3"), ids[2]);
+    }
+}
+
+#[tokio::test]
+async fn moves_work_when_the_server_does_not_report_new_uids() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    server.deliver("INBOX", &mail("a", "with id", "", "x"));
+    server.deliver("INBOX", "From: a@example.com\r\nSubject: no id\r\n\r\nx\r\n");
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let id = env.id("with id");
+    env.mutate(|c| queries::archive_messages(c, &[id, env.id("no id")]));
+
+    // What remains after a move whose confirmation never arrived.
+    server.admin(&["mailbox", "create"], &["Archive"]);
+    server.admin(&["move"], &["Archive", "mailbox", "INBOX", "ALL"]);
+    env.db
+        .conn()
+        .unwrap()
+        .execute_batch(
+            "UPDATE messages SET remote_folder_id = folder_id, imap_uid = NULL;
+             DELETE FROM pending_changes;",
+        )
+        .unwrap();
+    sync(&mut conn, &env).await;
+    assert_eq!(env.id("with id"), id);
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM messages WHERE imap_uid IS NOT NULL"), "2");
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM messages"), "2");
+}
+
+#[tokio::test]
+async fn refused_changes_are_undone_after_a_few_tries() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    server.deliver("INBOX", &mail("a", "stuck", "", "x"));
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let id = env.id("stuck");
+    // Dovecot refuses to create or use a folder with an empty name segment.
+    env.mutate(|c| {
+        Ok(c.execute(
+            "UPDATE folders SET imap_path = 'no//such', exists_remote = 0 WHERE role = 'trash'",
+            [],
+        )?)
+    });
+    env.mutate(|c| queries::delete_messages(c, &[id], false));
+
+    // One attempt per sync round. (No folder listing, which would undo the edit above.)
+    for round in 1..crate::db::pending::MAX_ATTEMPTS {
+        engine::sync_round(&mut conn, &env.db, env.account_id, 10, &Quiet)
+            .await
+            .unwrap();
+        assert_eq!(env.text("SELECT CAST(attempts AS TEXT) FROM pending_changes"), round.to_string());
+        assert_eq!(env.subjects("Trash"), "stuck");
+    }
+    engine::sync_round(&mut conn, &env.db, env.account_id, 10, &Quiet)
+        .await
+        .unwrap();
+    assert_eq!(env.pending(), "0");
+    assert_eq!(env.subjects("Inbox"), "stuck");
+    assert_eq!(server.on_server("INBOX"), "stuck");
+}
+
+/// A minimal SMTP server that records what it receives.
+struct FakeSmtp {
+    port: u16,
+    received: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeSmtp {
+    async fn start(dovecot: &Dovecot, implicit_tls: bool) -> Self {
+        use rustls::pki_types::PrivateKeyDer;
+        let dir = dovecot.dir.path();
+        let cert = CertificateDer::from_pem_file(dir.join("tls.pem")).unwrap();
+        let key = PrivateKeyDer::from_pem_file(dir.join("tls.key")).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = received.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, log) = (acceptor.clone(), log.clone());
+                tokio::spawn(async move {
+                    if implicit_tls {
+                        if let Ok(tls) = acceptor.accept(tcp).await {
+                            Self::talk(tls, true, true, &log).await;
+                        }
+                    } else if let Some(tcp) = Self::talk(tcp, true, false, &log).await {
+                        if let Ok(tls) = acceptor.accept(tcp).await {
+                            Self::talk(tls, false, true, &log).await;
+                        }
+                    }
+                });
+            }
+        });
+        Self { port, received }
+    }
+
+    /// Returns the stream when the client asks for STARTTLS.
+    async fn talk<S>(stream: S, greet: bool, secure: bool, log: &Mutex<Vec<String>>) -> Option<S>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use base64::Engine;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = BufReader::new(stream);
+        if greet {
+            stream.write_all(b"220 test\r\n").await.ok()?;
+        }
+        let mut in_data = false;
+        let mut message = String::new();
+        loop {
+            stream.flush().await.ok()?;
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.ok()? == 0 {
+                return None;
+            }
+            if in_data {
+                if line == ".\r\n" {
+                    in_data = false;
+                    log.lock().unwrap().push(std::mem::take(&mut message));
+                    stream.write_all(b"250 ok\r\n").await.ok()?;
+                } else {
+                    message.push_str(&line);
+                }
+                continue;
+            }
+            let command = line.trim_end();
+            let reply = if command.starts_with("EHLO") {
+                if secure {
+                    "250-test\r\n250 AUTH PLAIN".to_string()
+                } else {
+                    "250-test\r\n250 STARTTLS".to_string()
+                }
+            } else if command == "STARTTLS" {
+                stream.write_all(b"220 go\r\n").await.ok()?;
+                stream.flush().await.ok()?;
+                return Some(stream.into_inner());
+            } else if let Some(credentials) = command.strip_prefix("AUTH PLAIN ") {
+                assert!(secure, "credentials sent without encryption");
+                let expected = base64::engine::general_purpose::STANDARD
+                    .encode(format!("\0{USER}\0{PASSWORD}"));
+                if credentials == expected { "235 ok" } else { "535 no" }.to_string()
+            } else if command.starts_with("RCPT") && command.contains("refused@") {
+                "550 no such user".to_string()
+            } else if command == "DATA" {
+                in_data = true;
+                "354 go".to_string()
+            } else if command == "QUIT" {
+                let _ = stream.write_all(b"221 bye\r\n").await;
+                let _ = stream.flush().await;
+                return None;
+            } else {
+                message.push_str(command);
+                message.push('\n');
+                if command.starts_with("MAIL") {
+                    message = format!("{command}\n");
+                }
+                "250 ok".to_string()
+            };
+            stream
+                .write_all(format!("{reply}\r\n").as_bytes())
+                .await
+                .ok()?;
+        }
+    }
+}
+
+impl Env {
+    fn use_smtp(&self, port: u16, security: &str) {
+        self.db
+            .conn()
+            .unwrap()
+            .execute(
+                "UPDATE accounts SET smtp_host = 'localhost', smtp_port = ?1, smtp_security = ?2,
+                        display_name = 'Tess'",
+                rusqlite::params![port, security],
+            )
+            .unwrap();
+    }
+
+    fn draft(&self, to: &str, subject: &str, reply_to: Option<i64>) -> i64 {
+        queries::save_draft(
+            &self.db.conn().unwrap(),
+            &DraftInput {
+                id: None,
+                account_id: self.account_id,
+                reply_to_message_id: reply_to,
+                mode: if reply_to.is_some() { "reply" } else { "new" }.to_string(),
+                to_addrs: to.to_string(),
+                cc_addrs: String::new(),
+                bcc_addrs: "secret@example.com".to_string(),
+                subject: subject.to_string(),
+                body_html: String::new(),
+                body_text: ".leading dot\nbye".to_string(),
+            },
+        )
+        .unwrap()
+        .id
+    }
+}
+
+#[tokio::test]
+async fn sends_mail_and_files_a_copy_in_sent() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    server.deliver("INBOX", &mail("q", "question", "", "x"));
+    let h = manager(&server, &env);
+    h.manager
+        .set_password(USER, PASSWORD.to_string())
+        .await
+        .unwrap();
+    h.manager.start(env.account_id);
+    let limit = Duration::from_secs(15);
+    eventually("first sync", limit, || env.subjects("Inbox") == "question").await;
+
+    for (security, implicit) in [("tls", true), ("starttls", false)] {
+        let smtp = FakeSmtp::start(&server, implicit).await;
+        env.use_smtp(smtp.port, security);
+        let subject = format!("answer over {security}");
+        let draft = env.draft("Sam <sam@example.com>", &subject, Some(env.id("question")));
+        draft_files::add(
+            &mut env.db.conn().unwrap(),
+            draft,
+            &[DraftFile {
+                filename: "notes.txt".to_string(),
+                content_type: "text/plain".to_string(),
+                data: b"file".to_vec(),
+            }],
+        )
+        .unwrap();
+
+        h.manager.send_draft(draft).await.unwrap();
+        let sent = smtp.received.lock().unwrap().concat();
+        for expected in [
+            "MAIL FROM:<tester@example.com>",
+            "RCPT TO:<sam@example.com>",
+            "RCPT TO:<secret@example.com>",
+            "In-Reply-To: <q@example.com>",
+            "..leading dot",
+            "notes.txt",
+        ] {
+            assert!(sent.contains(expected), "missing {expected} in:\n{sent}");
+        }
+        assert!(!sent.contains("Bcc"));
+        assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "0");
+        assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM draft_attachments"), "0");
+
+        // The copy arrives through the normal sync, read and in the same conversation.
+        eventually("the sent copy", limit, || {
+            env.subjects("Sent Items").contains(&subject)
+        })
+        .await;
+        assert_eq!(
+            env.text(&format!(
+                "SELECT is_read || ':' || has_attachments || ':' || (thread_id =
+                    (SELECT thread_id FROM messages WHERE subject = 'question'))
+                 FROM messages WHERE subject = '{subject}'"
+            )),
+            "1:1:1"
+        );
+    }
+    assert_eq!(server.on_server("Sent Items").split(',').count(), 2);
+}
+
+#[tokio::test]
+async fn failed_sends_keep_the_draft() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    let set_password = |p: &str| h.manager.set_password(USER, p.to_string());
+    set_password(PASSWORD).await.unwrap();
+    let smtp = FakeSmtp::start(&server, true).await;
+    env.use_smtp(smtp.port, "tls");
+
+    let error = |id: i64| {
+        let manager = h.manager.clone();
+        async move { manager.send_draft(id).await.unwrap_err() }
+    };
+    let refused = env.draft("ok@example.com, refused@example.com", "a", None);
+    let err = error(refused).await;
+    assert!(matches!(&err, AppError::Protocol(m) if m.contains("no such user")), "{err}");
+    let err = error(env.draft("nonsense", "b", None)).await;
+    assert!(matches!(err, AppError::InvalidInput(_)), "{err}");
+
+    let draft = env.draft("ok@example.com", "c", None);
+    set_password("wrong").await.unwrap();
+    let err = error(draft).await;
+    assert!(matches!(err, AppError::Auth(_)), "{err}");
+    set_password(PASSWORD).await.unwrap();
+
+    // Nothing is sent to a server that does not answer with TLS.
+    env.use_smtp(server.starttls_port, "tls");
+    assert!(matches!(error(draft).await, AppError::Network(_)));
+
+    assert!(smtp.received.lock().unwrap().is_empty());
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "3");
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_appends"), "0");
 }

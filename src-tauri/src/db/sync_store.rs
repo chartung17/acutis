@@ -62,6 +62,12 @@ pub fn reconcile_folders(
     let wanted: HashSet<&str> = plans.iter().map(|p| p.path.as_str()).collect();
     for (path, id) in &existing {
         if !wanted.contains(path.as_str()) {
+            // Messages on their way into this folder still exist where they came from.
+            tx.execute(
+                "UPDATE messages SET folder_id = remote_folder_id
+                 WHERE folder_id = ?1 AND remote_folder_id <> ?1",
+                [id],
+            )?;
             tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
         }
     }
@@ -107,7 +113,11 @@ pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<Syn
 /// The server renumbered the folder, so every stored UID is meaningless: start over.
 pub fn reset_folder(conn: &mut Connection, folder_id: i64, uid_validity: Option<u32>) -> AppResult<()> {
     let tx = immediate(conn)?;
-    tx.execute("DELETE FROM messages WHERE remote_folder_id = ?1", [folder_id])?;
+    // Messages just moved here have no UID yet and are matched by Message-ID instead.
+    tx.execute(
+        "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NOT NULL",
+        [folder_id],
+    )?;
     tx.execute(
         "UPDATE folders SET uid_validity = ?2, highest_modseq = NULL, last_uid = 0,
                 remote_exists_count = NULL
@@ -158,7 +168,9 @@ pub fn apply_flags(
             let mut stmt = tx.prepare_cached(
                 "UPDATE messages SET is_read = ?3, is_starred = ?4
                  WHERE remote_folder_id = ?1 AND imap_uid = ?2
-                   AND (is_read <> ?3 OR is_starred <> ?4)",
+                   AND (is_read <> ?3 OR is_starred <> ?4)
+                   -- Local changes win; pushing them makes the server report these again.
+                   AND NOT EXISTS (SELECT 1 FROM pending_changes p WHERE p.message_id = messages.id)",
             )?;
             for (uid, flags) in chunk {
                 changed += stmt.execute(params![folder_id, uid, flags.seen, flags.flagged])?;
@@ -171,13 +183,20 @@ pub fn apply_flags(
 
 /// Records that the folder fully matches the server as of this state.
 pub fn save_folder_state(
-    conn: &Connection,
+    conn: &mut Connection,
     folder_id: i64,
     highest_modseq: Option<u64>,
     last_uid: u32,
     remote_exists: u32,
 ) -> AppResult<()> {
-    conn.execute(
+    let tx = immediate(conn)?;
+    // Moved here without learning the new UID, and not found by Message-ID either: the server's
+    // copy, if any, has been downloaded as a new message.
+    tx.execute(
+        "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NULL",
+        [folder_id],
+    )?;
+    tx.execute(
         "UPDATE folders SET highest_modseq = ?2, last_uid = ?3, remote_exists_count = ?4,
                 synced_at = ?5
          WHERE id = ?1",
@@ -189,6 +208,7 @@ pub fn save_folder_state(
             chrono::Utc::now().timestamp()
         ],
     )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -209,17 +229,31 @@ pub fn insert_messages(
         if known {
             continue;
         }
-        let id = next_message_id(&tx)?;
         let p = &m.parsed;
+        // A message moved here from another folder keeps its identity.
+        let moved = tx
+            .prepare_cached(
+                "UPDATE messages SET imap_uid = ?3
+                 WHERE id = (SELECT id FROM messages
+                             WHERE remote_folder_id = ?1 AND imap_uid IS NULL
+                               AND message_id_header = ?2
+                             LIMIT 1)",
+            )?
+            .execute(params![folder_id, p.message_id, m.uid])?;
+        if moved > 0 {
+            inserted += 1;
+            continue;
+        }
+        let id = next_message_id(&tx)?;
         let thread_id = resolve_thread(&tx, account_id, id, p)?;
         tx.prepare_cached(
             "INSERT INTO messages (
                 id, account_id, folder_id, remote_folder_id, imap_uid, message_id_header,
                 in_reply_to, references_header, thread_id, from_name, from_addr, to_addrs,
                 cc_addrs, subject, snippet, body_text, body_html, date, size_bytes, is_read,
-                is_starred, has_attachments, is_partial, needs_index, created_at
+                is_starred, has_attachments, is_partial, needs_index, created_at, reply_to
              ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                       ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23)",
+                       ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?24)",
         )?
         .execute(params![
             id,
@@ -244,7 +278,8 @@ pub fn insert_messages(
             m.flags.flagged,
             p.has_attachments(),
             m.is_partial,
-            now
+            now,
+            p.reply_to
         ])?;
         insert_attachments(&tx, id, p)?;
         inserted += 1;

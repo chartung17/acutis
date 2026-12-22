@@ -143,6 +143,8 @@ pub struct MessageDetail {
     pub has_attachments: bool,
     /// Only the beginning of this large message has been downloaded so far.
     pub is_partial: bool,
+    /// Where replies should go, if different from the sender.
+    pub reply_to: String,
     pub attachments: Vec<AttachmentInfo>,
 }
 
@@ -159,7 +161,14 @@ pub struct DraftInput {
     pub subject: String,
     pub body_html: String,
     pub body_text: String,
-    pub attachments_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftAttachment {
+    pub id: i64,
+    pub filename: String,
+    pub size_bytes: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,7 +184,7 @@ pub struct Draft {
     pub subject: String,
     pub body_html: String,
     pub body_text: String,
-    pub attachments_json: String,
+    pub attachments: Vec<DraftAttachment>,
     pub updated_at: i64,
 }
 

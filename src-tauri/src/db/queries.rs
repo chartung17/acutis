@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use rusqlite::{params, Connection, ToSql};
+use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
+use crate::db::draft_files;
+use crate::db::pending::{enqueue, Change};
 use crate::error::{AppError, AppResult};
+use crate::sync::compose::ReplyContext;
 use crate::models::{
     Account, AddressSuggestion, AttachmentInfo, Draft, DraftInput, Folder, IndexStatus,
     MessageDetail, MessageListItem, MessageListPage, MessageListQuery, SortColumn, SortDirection,
@@ -632,7 +635,7 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
             "SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
                     m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject,
                     m.body_text, m.body_html, m.date, m.size_bytes,
-                    m.is_read, m.is_starred, m.has_attachments, m.is_partial
+                    m.is_read, m.is_starred, m.has_attachments, m.is_partial, m.reply_to
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
              WHERE m.id = ?1 AND m.is_deleted = 0",
@@ -658,6 +661,7 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
                     is_starred: row.get::<_, i64>(16)? != 0,
                     has_attachments: row.get::<_, i64>(17)? != 0,
                     is_partial: row.get::<_, i64>(18)? != 0,
+                    reply_to: row.get(19)?,
                     attachments: Vec::new(),
                 })
             },
@@ -682,7 +686,7 @@ pub fn get_thread_messages(
         "SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
                 m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject,
                 m.body_text, m.body_html, m.date, m.size_bytes,
-                m.is_read, m.is_starred, m.has_attachments, m.is_partial
+                m.is_read, m.is_starred, m.has_attachments, m.is_partial, m.reply_to
          FROM messages m
          JOIN accounts a ON a.id = m.account_id
          WHERE m.account_id = ?1 AND m.thread_id = ?2 AND m.is_deleted = 0
@@ -711,6 +715,7 @@ pub fn get_thread_messages(
                 is_starred: row.get::<_, i64>(16)? != 0,
                 has_attachments: row.get::<_, i64>(17)? != 0,
                 is_partial: row.get::<_, i64>(18)? != 0,
+                    reply_to: row.get(19)?,
                 attachments: Vec::new(),
             })
         })?
@@ -762,6 +767,7 @@ pub fn set_messages_read(conn: &mut Connection, ids: &[i64], is_read: bool) -> A
         let mut stmt = tx.prepare_cached("UPDATE messages SET is_read = ?1 WHERE id = ?2")?;
         for id in ids {
             updated += stmt.execute(params![val, id])?;
+            enqueue(&tx, *id, Change::Read)?;
         }
     }
     tx.commit()?;
@@ -769,53 +775,40 @@ pub fn set_messages_read(conn: &mut Connection, ids: &[i64], is_read: bool) -> A
 }
 
 pub fn set_thread_read(
-    conn: &Connection,
+    conn: &mut Connection,
     account_id: i64,
     thread_id: &str,
     is_read: bool,
     folder_id: Option<i64>,
     folder_role: Option<&str>,
 ) -> AppResult<usize> {
-    let val = if is_read { 1i64 } else { 0i64 };
-    let updated = if let Some(fid) = folder_id {
-        conn.execute(
-            "UPDATE messages
-             SET is_read = ?1
-             WHERE account_id = ?2 AND thread_id = ?3 AND folder_id = ?4 AND is_deleted = 0",
-            params![val, account_id, thread_id, fid],
+    let tx = conn.transaction()?;
+    // A folder id wins over a role; with neither, the whole thread is updated.
+    let ids: Vec<i64> = tx
+        .prepare_cached(
+            "UPDATE messages SET is_read = ?1
+             WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
+               AND CASE
+                 WHEN ?4 IS NOT NULL THEN folder_id = ?4
+                 WHEN ?5 IS NULL THEN 1
+                 WHEN ?5 = 'starred' THEN is_starred = 1
+                 WHEN ?5 = 'all' THEN folder_id IN
+                   (SELECT id FROM folders WHERE role NOT IN ('trash', 'spam'))
+                 ELSE folder_id IN
+                   (SELECT id FROM folders WHERE account_id = ?2 AND role = ?5)
+               END
+             RETURNING id",
         )?
-    } else if let Some(role) = folder_role {
-        match role {
-            "starred" => conn.execute(
-                "UPDATE messages
-                 SET is_read = ?1
-                 WHERE account_id = ?2 AND thread_id = ?3 AND is_starred = 1 AND is_deleted = 0",
-                params![val, account_id, thread_id],
-            )?,
-            "all" => conn.execute(
-                "UPDATE messages
-                 SET is_read = ?1
-                 WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
-                   AND folder_id IN (SELECT id FROM folders WHERE role NOT IN ('trash', 'spam'))",
-                params![val, account_id, thread_id],
-            )?,
-            other => conn.execute(
-                "UPDATE messages
-                 SET is_read = ?1
-                 WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
-                   AND folder_id IN (SELECT id FROM folders WHERE account_id = ?2 AND role = ?4)",
-                params![val, account_id, thread_id, other],
-            )?,
-        }
-    } else {
-        conn.execute(
-            "UPDATE messages
-             SET is_read = ?1
-             WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0",
-            params![val, account_id, thread_id],
+        .query_map(
+            params![is_read, account_id, thread_id, folder_id, folder_role],
+            |r| r.get(0),
         )?
-    };
-    Ok(updated)
+        .collect::<Result<_, _>>()?;
+    for id in &ids {
+        enqueue(&tx, *id, Change::Read)?;
+    }
+    tx.commit()?;
+    Ok(ids.len())
 }
 
 pub fn set_messages_starred(
@@ -833,6 +826,7 @@ pub fn set_messages_starred(
         let mut stmt = tx.prepare_cached("UPDATE messages SET is_starred = ?1 WHERE id = ?2")?;
         for id in ids {
             updated += stmt.execute(params![val, id])?;
+            enqueue(&tx, *id, Change::Star)?;
         }
     }
     tx.commit()?;
@@ -860,7 +854,11 @@ pub fn archive_messages(conn: &mut Connection, ids: &[i64]) -> AppResult<usize> 
                )",
         )?;
         for id in ids {
-            updated += stmt.execute([id])?;
+            let changed = stmt.execute([id])?;
+            if changed > 0 {
+                enqueue(&tx, *id, Change::Location)?;
+            }
+            updated += changed;
         }
     }
     tx.commit()?;
@@ -885,7 +883,11 @@ pub fn delete_messages(conn: &mut Connection, ids: &[i64], from_trash: bool) -> 
                    AND folder_id IN (SELECT id FROM folders WHERE role = 'trash')",
             )?;
             for id in ids {
-                updated += soft_delete.execute([id])?;
+                let changed = soft_delete.execute([id])?;
+                if changed > 0 {
+                    enqueue(&tx, *id, Change::Location)?;
+                }
+                updated += changed;
             }
         } else {
             let mut move_to_trash = tx.prepare_cached(
@@ -904,7 +906,11 @@ pub fn delete_messages(conn: &mut Connection, ids: &[i64], from_trash: bool) -> 
                    )",
             )?;
             for id in ids {
-                updated += move_to_trash.execute([id])?;
+                let changed = move_to_trash.execute([id])?;
+                if changed > 0 {
+                    enqueue(&tx, *id, Change::Location)?;
+                }
+                updated += changed;
             }
         }
     }
@@ -919,9 +925,8 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
             "UPDATE drafts
              SET account_id = ?1, reply_to_message_id = ?2, mode = ?3,
                  to_addrs = ?4, cc_addrs = ?5, bcc_addrs = ?6,
-                 subject = ?7, body_html = ?8, body_text = ?9,
-                 attachments_json = ?10, updated_at = ?11
-             WHERE id = ?12",
+                 subject = ?7, body_html = ?8, body_text = ?9, updated_at = ?10
+             WHERE id = ?11",
             params![
                 input.account_id,
                 input.reply_to_message_id,
@@ -932,7 +937,6 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 input.subject,
                 input.body_html,
                 input.body_text,
-                input.attachments_json,
                 now,
                 existing_id
             ],
@@ -947,8 +951,8 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         conn.execute(
             "INSERT INTO drafts (
                 account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, attachments_json, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                subject, body_html, body_text, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 input.account_id,
                 input.reply_to_message_id,
@@ -959,7 +963,6 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 input.subject,
                 input.body_html,
                 input.body_text,
-                input.attachments_json,
                 now
             ],
         )?;
@@ -977,7 +980,7 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         subject: input.subject.clone(),
         body_html: input.body_html.clone(),
         body_text: input.body_text.clone(),
-        attachments_json: input.attachments_json.clone(),
+        attachments: draft_files::list(conn, id)?,
         updated_at: now,
     })
 }
@@ -985,11 +988,11 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
 pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<Draft>> {
     let sql = if account_id.is_some() {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, attachments_json, updated_at
+                subject, body_html, body_text, updated_at
          FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC"
     } else {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, attachments_json, updated_at
+                subject, body_html, body_text, updated_at
          FROM drafts ORDER BY updated_at DESC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -1005,18 +1008,48 @@ pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<
             subject: row.get(7)?,
             body_html: row.get(8)?,
             body_text: row.get(9)?,
-            attachments_json: row.get(10)?,
-            updated_at: row.get(11)?,
+            attachments: Vec::new(),
+            updated_at: row.get(10)?,
         })
     };
-    let rows = if let Some(aid) = account_id {
+    let mut rows = if let Some(aid) = account_id {
         stmt.query_map([aid], map_row)?
             .collect::<Result<Vec<_>, _>>()?
     } else {
         stmt.query_map([], map_row)?
             .collect::<Result<Vec<_>, _>>()?
     };
+    for draft in &mut rows {
+        draft.attachments = draft_files::list(conn, draft.id)?;
+    }
     Ok(rows)
+}
+
+pub fn get_draft(conn: &Connection, draft_id: i64) -> AppResult<Draft> {
+    let account_id: Option<i64> = conn
+        .query_row("SELECT account_id FROM drafts WHERE id = ?1", [draft_id], |r| r.get(0))
+        .optional()?;
+    list_drafts(conn, account_id.or(Some(-1)))?
+        .into_iter()
+        .find(|d| d.id == draft_id)
+        .ok_or_else(|| AppError::NotFound(format!("Draft {draft_id} not found")))
+}
+
+/// What a reply to this message must refer to. `None` if the message has no Message-ID or is gone.
+pub fn reply_context(conn: &Connection, message_id: i64) -> AppResult<Option<ReplyContext>> {
+    Ok(conn
+        .query_row(
+            "SELECT message_id_header, COALESCE(references_header, in_reply_to, '')
+             FROM messages WHERE id = ?1 AND message_id_header IS NOT NULL",
+            [message_id],
+            |r| {
+                Ok(ReplyContext {
+                    message_id: r.get(0)?,
+                    references: r.get(1)?,
+                })
+            },
+        )
+        .optional()?)
 }
 
 pub fn delete_draft(conn: &Connection, draft_id: i64) -> AppResult<()> {

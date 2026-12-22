@@ -43,6 +43,38 @@ const MIGRATIONS: &[&str] = &[
         INSERT OR IGNORE INTO index_deletions(message_id) VALUES (OLD.id);
     END;
     ",
+    // 2: sending mail and pushing local changes to the server
+    "
+    ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE pending_changes (
+        message_id   INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        read_changed INTEGER NOT NULL DEFAULT 0,
+        star_changed INTEGER NOT NULL DEFAULT 0,
+        revision     INTEGER NOT NULL DEFAULT 0,
+        attempts     INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Copies of sent messages still to be stored in the server's Sent folder.
+    CREATE TABLE pending_appends (
+        id                INTEGER PRIMARY KEY,
+        account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        raw               BLOB NOT NULL,
+        attempts          INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE draft_attachments (
+        id           INTEGER PRIMARY KEY,
+        draft_id     INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+        filename     TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes   INTEGER NOT NULL,
+        data         BLOB NOT NULL
+    );
+    CREATE INDEX idx_draft_attachments_draft ON draft_attachments(draft_id);
+    ",
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {

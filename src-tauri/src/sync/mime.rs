@@ -26,6 +26,8 @@ pub struct ParsedMessage {
     pub from_addr: String,
     pub to_addrs: String,
     pub cc_addrs: String,
+    /// Where replies should go, if different from the sender.
+    pub reply_to: String,
     pub subject: String,
     pub snippet: String,
     pub body_text: String,
@@ -82,6 +84,7 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         from_addr,
         to_addrs: format_addresses(msg.to()),
         cc_addrs: format_addresses(msg.cc()),
+        reply_to: format_addresses(msg.reply_to()),
         subject: clean(msg.subject().unwrap_or("")),
         snippet: snippet(&body_text),
         body_text,
@@ -89,6 +92,19 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         date: effective_date(msg.date().map(|d| d.to_timestamp()), internal_date, now),
         attachments: attachments(&msg),
     }
+}
+
+/// Returns every file attached to a message, with its contents. Inline images are left out.
+pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return Vec::new();
+    };
+    attachments(&msg)
+        .into_iter()
+        .zip(msg.attachments())
+        .filter(|(info, _)| !info.is_inline)
+        .map(|(info, part)| (info, part.contents().to_vec()))
+        .collect()
 }
 
 /// Returns the decoded bytes of the attachment at `part_index`.

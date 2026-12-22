@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use async_imap::imap_proto::{
-    AttributeValue, MailboxDatum, NameAttribute, Response, ResponseCode, Status,
+    rfc4315::UidSetMember, AttributeValue, MailboxDatum, NameAttribute, RequestId, Response,
+    ResponseCode, Status,
 };
 use async_imap::types::Mailbox;
 use async_imap::{Authenticator, Client};
 use rustls::ClientConfig;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -27,6 +29,28 @@ pub struct Capabilities {
     pub condstore: bool,
     pub idle: bool,
     pub list_special_use: bool,
+    pub uid_move: bool,
+    pub uid_expunge: bool,
+}
+
+/// Where moved messages ended up, as far as the server says.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Moved {
+    pub uid_validity: Option<u32>,
+    /// Old UID to new UID.
+    pub uids: Vec<(u32, u32)>,
+}
+
+/// Expands a UID set, refusing absurdly large ranges.
+fn expand(set: &[UidSetMember]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for member in set {
+        match member {
+            UidSetMember::Uid(uid) => out.push(*uid),
+            UidSetMember::UidRange(range) => out.extend(range.clone().take(100_000)),
+        }
+    }
+    out
 }
 
 pub struct ImapConnection {
@@ -207,6 +231,8 @@ impl ImapConnection {
             condstore: caps.has_str("CONDSTORE") || caps.has_str("QRESYNC"),
             idle: caps.has_str("IDLE"),
             list_special_use: caps.has_str("SPECIAL-USE") && caps.has_str("LIST-EXTENDED"),
+            uid_move: caps.has_str("MOVE"),
+            uid_expunge: caps.has_str("UIDPLUS"),
         };
         Ok(Self {
             session: Some(session),
@@ -236,14 +262,22 @@ impl ImapConnection {
         }
     }
 
-    /// Runs a command and passes every untagged response to `on_response`.
+    /// Runs a command and passes every response, including a final OK, to `on_response`.
     async fn command(
         &mut self,
         command: &str,
-        mut on_response: impl FnMut(&Response<'_>),
+        on_response: impl FnMut(&Response<'_>),
     ) -> AppResult<()> {
         let session = self.session()?;
         let id = session.run_command(command).await?;
+        Self::finish_command(session, &id, on_response).await
+    }
+
+    async fn finish_command(
+        session: &mut Session,
+        id: &RequestId,
+        mut on_response: impl FnMut(&Response<'_>),
+    ) -> AppResult<()> {
         loop {
             let response = session
                 .read_response()
@@ -255,8 +289,9 @@ impl ImapConnection {
                     tag,
                     status,
                     outcome,
-                } if *tag == id => {
+                } if tag == id => {
                     if matches!(status, Status::Ok) {
+                        on_response(response.parsed());
                         return Ok(());
                     }
                     let text = outcome.information.as_deref().unwrap_or("command refused");
@@ -346,6 +381,95 @@ impl ImapConnection {
         })
         .await?;
         Ok(out)
+    }
+
+    /// Changes flags in the selected folder, e.g. `+FLAGS.SILENT (\\Seen)`.
+    pub async fn uid_store(&mut self, set: &str, action: &str) -> AppResult<()> {
+        self.command(&format!("UID STORE {set} {action}"), |_| {})
+            .await
+    }
+
+    /// Permanently deletes messages from the selected folder.
+    pub async fn uid_delete(&mut self, set: &str) -> AppResult<()> {
+        self.uid_store(set, "+FLAGS.SILENT (\\Deleted)").await?;
+        // A plain EXPUNGE would also remove messages other mail clients have marked, so without
+        // UIDPLUS they are left marked, which hides them here and in most clients.
+        if self.caps.uid_expunge {
+            self.command(&format!("UID EXPUNGE {set}"), |_| {}).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves messages from the selected folder.
+    pub async fn uid_move(&mut self, set: &str, target: &str) -> AppResult<Moved> {
+        let verb = if self.caps.uid_move { "MOVE" } else { "COPY" };
+        let mut moved = Moved::default();
+        self.command(&format!("UID {verb} {set} {}", quote(target)?), |r| {
+            let (Response::Data { outcome, .. } | Response::Done { outcome, .. }) = r else {
+                return;
+            };
+            if let Some(ResponseCode::CopyUid(validity, from, to)) = &outcome.code {
+                moved.uid_validity = Some(*validity);
+                moved.uids.extend(expand(from).into_iter().zip(expand(to)));
+            }
+        })
+        .await?;
+        if !self.caps.uid_move {
+            self.uid_delete(set).await?;
+        }
+        Ok(moved)
+    }
+
+    pub async fn create_folder(&mut self, path: &str) -> AppResult<()> {
+        let path = quote(path)?;
+        self.command(&format!("CREATE {path}"), |_| {}).await?;
+        // Makes the folder show up in clients that only list subscribed ones.
+        match self.command(&format!("SUBSCRIBE {path}"), |_| {}).await {
+            Err(AppError::Protocol(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Whether the selected folder has a message with this Message-ID.
+    pub async fn contains_message(&mut self, message_id: &str) -> AppResult<bool> {
+        let command = format!("UID SEARCH HEADER Message-ID {}", quote(message_id)?);
+        let mut found = false;
+        self.command(&command, |r| {
+            if let Response::MailboxData(MailboxDatum::Search(uids)) = r {
+                found |= !uids.is_empty();
+            }
+        })
+        .await?;
+        Ok(found)
+    }
+
+    /// Stores a message in a folder.
+    pub async fn append(&mut self, path: &str, flags: &str, message: &[u8]) -> AppResult<()> {
+        let command = format!("APPEND {} {flags} {{{}}}", quote(path)?, message.len());
+        let session = self.session()?;
+        let id = session.run_command(&command).await?;
+        // The server either asks for the message or refuses the command.
+        loop {
+            let response = session
+                .read_response()
+                .await
+                .map_err(|e| AppError::Network(e.to_string()))?
+                .ok_or_else(|| AppError::Network("the server closed the connection".to_string()))?;
+            match response.parsed() {
+                Response::Continue { .. } => break,
+                Response::Done { tag, outcome, .. } if *tag == id => {
+                    let text = outcome.information.as_deref().unwrap_or("command refused");
+                    return Err(AppError::Protocol(text.to_string()));
+                }
+                _ => {}
+            }
+        }
+        let network = |e: std::io::Error| AppError::Network(e.to_string());
+        let stream = session.get_mut();
+        stream.write_all(message).await.map_err(network)?;
+        stream.write_all(b"\r\n").await.map_err(network)?;
+        stream.flush().await.map_err(network)?;
+        Self::finish_command(session, &id, |_| {}).await
     }
 
     /// Selects a folder without affecting its state, for one-off reads.
