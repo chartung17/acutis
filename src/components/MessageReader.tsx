@@ -259,8 +259,6 @@ export function MessageReader({
   const [messages, setMessages] = useState<MessageDetail[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [warningAttachment, setWarningAttachment] =
-    useState<AttachmentInfo | null>(null);
 
   const [completingIds, setCompletingIds] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<{
@@ -269,11 +267,10 @@ export function MessageReader({
   } | null>(null);
 
   const saveAttachment = async (att: AttachmentInfo) => {
-    setWarningAttachment(null);
-    setNotice({ text: `Downloading ${att.filename}...`, isError: false });
+    setNotice({ text: `Saving ${att.filename}...`, isError: false });
     try {
       const path = await api.saveAttachment(att);
-      setNotice({ text: `Saved to ${path}`, isError: false });
+      setNotice(path === null ? null : { text: `Saved to ${path}`, isError: false });
     } catch (err) {
       setNotice({
         text: `Couldn't save ${att.filename}: ${String(err)}`,
@@ -308,7 +305,6 @@ export function MessageReader({
     shownKeyRef.current = refreshKeyRef.current;
     setLoading(true);
     setError(null);
-    setWarningAttachment(null);
     setNotice(null);
     setCompletingIds(new Set());
 
@@ -328,8 +324,6 @@ export function MessageReader({
             setMessages((prev) =>
               prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
             );
-            // Its attachments were replaced, so a warning may name one that is gone.
-            setWarningAttachment((w) => (w?.messageId === full.id ? null : w));
           })
           .catch((err) => {
             if (cancelled) return;
@@ -570,37 +564,6 @@ export function MessageReader({
           )}
         </div>
 
-        {warningAttachment && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
-          >
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-              <span>
-                <strong>High-risk attachment:</strong>{" "}
-                <span className="font-mono">{warningAttachment.filename}</span>{" "}
-                may contain executable code or active scripts. Only open files
-                from senders you trust.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => void saveAttachment(warningAttachment)}
-              className="rounded bg-red-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-red-700"
-            >
-              Save anyway
-            </button>
-            <button
-              type="button"
-              onClick={() => setWarningAttachment(null)}
-              className="rounded border border-red-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 dark:border-red-700 dark:bg-slate-900 dark:text-red-200"
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-
         {notice && (
           <div
             role={notice.isError ? "alert" : "status"}
@@ -652,16 +615,10 @@ export function MessageReader({
                   <button
                     key={att.id}
                     type="button"
-                    onClick={() => {
-                      if (att.isHighRisk) {
-                        setWarningAttachment(att);
-                      } else {
-                        void saveAttachment(att);
-                      }
-                    }}
+                    onClick={() => void saveAttachment(att)}
                     title={
                       att.isHighRisk
-                        ? "High-risk file type — click to inspect warning"
+                        ? "High-risk file type — asks before saving"
                         : `Save ${att.filename} to Downloads`
                     }
                     className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors ${

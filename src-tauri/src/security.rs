@@ -64,8 +64,8 @@ pub fn restrict_dir_files_permissions(dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Strips path traversal sequences, path separators, null bytes, control chars,
-/// and Windows reserved device names from an untrusted attachment filename.
+/// Strips path traversal sequences, path separators, null bytes, control chars, text direction
+/// overrides (which can disguise the extension), and Windows reserved device names from an untrusted attachment filename.
 pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Take only the final path segment across both Unix and Windows separators
     let last_segment = raw
@@ -78,7 +78,7 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Strip control characters and Windows-forbidden filename characters
     let mut cleaned: String = last_segment
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .filter(|c| !c.is_control() && !is_direction_control(*c) && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         .collect();
 
     // Trim leading/trailing dots & whitespace, then collapse any embedded traversal markers
@@ -104,6 +104,10 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     }
 
     cleaned
+}
+
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Tags a saved attachment as coming from the internet, so Windows warns before running it.

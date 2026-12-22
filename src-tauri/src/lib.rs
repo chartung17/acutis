@@ -97,6 +97,8 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        // Only used from Rust: the capabilities grant the web view no access to it.
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = app
                 .path()
