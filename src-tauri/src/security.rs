@@ -93,16 +93,17 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
         return "attachment.bin".to_string();
     }
 
-    // Prefix Windows reserved device names (e.g. CON, NUL.txt)
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
-        cleaned = format!("_{cleaned}");
-    }
+    // Enforce a reasonable max length
+    let shorten = |name: String| {
+        let short: String = name.chars().take(200).collect();
+        short.trim_end_matches(dot_or_space).to_string()
+    };
+    cleaned = shorten(cleaned);
 
-    // Enforce a reasonable max length while preserving extension when possible
-    if cleaned.chars().count() > 200 {
-        cleaned = cleaned.chars().take(200).collect();
-        cleaned.truncate(cleaned.trim_end_matches(dot_or_space).len());
+    // Prefix Windows reserved device names (e.g. CON, NUL.txt), which shortening can produce
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.to_ascii_uppercase().as_str()) {
+        cleaned = shorten(format!("_{cleaned}"));
     }
 
     cleaned
@@ -222,7 +223,8 @@ mod tests {
         assert_eq!(sanitize_attachment_filename("nul"), "_nul");
         assert_eq!(sanitize_attachment_filename("foo\0bar.pdf"), "foobar.pdf");
         assert_eq!(sanitize_attachment_filename("..."), "attachment.bin");
-        // Sanitizing again changes nothing, so every check sees the same name.
+        let hidden = format!("CON{}x", " ".repeat(197));
+        assert_eq!(sanitize_attachment_filename(&hidden), "_CON");
         for raw in [
             "a.exe. . .".to_string(),
             ". .a.exe".to_string(),
@@ -230,8 +232,16 @@ mod tests {
         ] {
             let name = sanitize_attachment_filename(&raw);
             assert!(name.ends_with("a.exe"), "{name}");
-            assert_eq!(sanitize_attachment_filename(&name), name);
             assert!(is_high_risk_attachment(&raw));
+        }
+
+        // Sanitizing again changes nothing, so every check sees the same name.
+        let (long, spaces) = ("a".repeat(194), " ".repeat(194));
+        let pieces = [".", " ", "_", "/", ":", "CON", "exe", &long, &spaces];
+        for n in 0..pieces.len().pow(5) {
+            let raw: String = (0..5).map(|i| pieces[n / pieces.len().pow(i) % pieces.len()]).collect();
+            let name = sanitize_attachment_filename(&raw);
+            assert_eq!(sanitize_attachment_filename(&name), name, "from {raw:?}");
         }
         assert_eq!(sanitize_attachment_filename("Q4-Report.pdf"), "Q4-Report.pdf");
     }
