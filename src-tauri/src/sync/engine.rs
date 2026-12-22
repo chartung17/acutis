@@ -185,8 +185,9 @@ async fn sync_folder(
     let total_missing = missing.len();
     missing.truncate(budget);
     let mut remaining = total_missing;
+    let mut failed = 0;
     for chunk in missing.chunks(SIZE_CHUNK) {
-        remaining = download(conn, db, account_id, folder_id, chunk, remaining, progress).await?;
+        failed += download(conn, db, account_id, folder_id, chunk, &mut remaining, progress).await?;
     }
     if total_missing > budget {
         return Ok(true);
@@ -223,7 +224,9 @@ async fn sync_folder(
     // Saved only now: an interrupted sync resumes by comparing UIDs again. Values are from
     // SELECT, so anything that changed since is picked up next time.
     let db = db.clone();
-    let (modseq, exists) = (mailbox.highest_modseq, mailbox.exists);
+    let modseq = mailbox.highest_modseq;
+    // Without the count the folder never looks unchanged, so failed messages are tried again.
+    let exists = (failed == 0).then_some(mailbox.exists);
     blocking(move || {
         sync_store::save_folder_state(&mut *db.conn()?, folder_id, modseq, last_uid, exists)
     })
@@ -231,26 +234,32 @@ async fn sync_folder(
     Ok(false)
 }
 
-/// Downloads `uids` (newest first) and returns the new remaining count.
+/// Downloads `uids` (newest first), counting down `remaining`. Returns how many the server failed
+/// to deliver.
 async fn download(
     conn: &mut ImapConnection,
     db: &Database,
     account_id: i64,
     folder_id: i64,
     uids: &[u32],
-    mut remaining: usize,
+    remaining: &mut usize,
     progress: &dyn Progress,
 ) -> AppResult<usize> {
+    // Servers may add unrequested flag updates, which have no size.
     let mut sized: Vec<(u32, u32)> = conn
         .uid_fetch(&uid_set(uids), "(UID RFC822.SIZE)")
         .await?
         .into_iter()
-        .map(|m| (m.uid, m.size.unwrap_or(0)))
+        .filter_map(|m| Some((m.uid, m.size?)))
+        .filter(|(uid, _)| uids.contains(uid))
         .collect();
     sized.sort_unstable_by(|a, b| b.cmp(a));
+    sized.dedup_by_key(|(uid, _)| *uid);
+    let mut delivered = 0;
 
     for (batch, partial) in batches(&sized) {
         let fetched = fetch_batch(conn, &batch, partial).await?;
+        delivered += fetched.iter().filter(|m| m.body.is_some()).count();
         let db = db.clone();
         let stored = blocking(move || {
             let messages: Vec<IncomingMessage> = fetched
@@ -260,12 +269,12 @@ async fn download(
             sync_store::insert_messages(&mut *db.conn()?, account_id, folder_id, &messages)
         })
         .await?;
-        remaining = remaining.saturating_sub(batch.len());
+        *remaining = remaining.saturating_sub(batch.len());
         if stored > 0 {
-            progress.mail_changed(remaining);
+            progress.mail_changed(*remaining);
         }
     }
-    Ok(remaining)
+    Ok(uids.len().saturating_sub(delivered))
 }
 
 /// Groups messages into fetches bounded by count and bytes. The flag marks partial downloads.

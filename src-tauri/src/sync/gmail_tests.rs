@@ -43,6 +43,8 @@ struct State {
     accepted_token: String,
     /// Message bodies sent to the client.
     downloads: usize,
+    /// Subject of a message whose content the server can't deliver.
+    corrupt: Option<String>,
     /// Set to refuse all changes.
     read_only: bool,
 }
@@ -192,11 +194,17 @@ impl State {
                 n + 1, m.thread, labels.join(" "), m.uid, flags.join(" "), m.modseq, m.raw.len()
             ));
             if items.contains("BODY.PEEK[]") {
+                let corrupt = self.corrupt.as_ref();
+                if corrupt.is_some_and(|c| m.raw.contains(&format!("Subject: {c}\r\n"))) {
+                    return (String::new(), "NO internal error".to_string());
+                }
                 assert!(items.contains("X-GM-THRID X-GM-LABELS"));
                 self.downloads += 1;
                 out.push_str(&format!(" BODY[] {{{}}}\r\n{}", m.raw.len(), m.raw));
             }
             out.push_str(")\r\n");
+            // Servers may repeat flags unasked.
+            out.push_str(&format!("* {} FETCH (UID {} FLAGS ({}))\r\n", n + 1, m.uid, flags.join(" ")));
         }
         (out, "OK done".to_string())
     }
@@ -464,6 +472,23 @@ async fn each_message_is_downloaded_once_and_shown_under_its_labels() {
 }
 
 #[tokio::test]
+async fn a_message_the_server_fails_to_deliver_is_tried_again() {
+    let server = mailbox().await;
+    server.state.lock().unwrap().corrupt = Some("inbox".to_string());
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.shown("Inbox"), "to-self");
+    assert_eq!(server.state.lock().unwrap().downloads, 4);
+
+    // Nothing else changed in the mailbox, but the message can be read now.
+    server.state.lock().unwrap().corrupt = None;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.shown("Inbox"), "inbox,to-self");
+    assert_eq!(server.state.lock().unwrap().downloads, 5);
+}
+
+#[tokio::test]
 async fn local_changes_reach_gmail() {
     let server = mailbox().await;
     let env = server.env();
@@ -698,7 +723,7 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     // Without Google, the account can go back to a password.
     let config = accounts::get_live_account(&env.db.conn().unwrap(), env.account_id);
     let config = config.unwrap().unwrap();
-    m.manager.use_password(&config, "secret".to_string()).await.unwrap();
+    m.manager.replace_password(config, "secret".to_string()).await.unwrap();
     assert_eq!(env.text("SELECT auth_type FROM accounts"), "password");
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
     m.manager.remove_account(env.account_id).await.unwrap();

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -42,6 +42,8 @@ interface MessageReaderProps {
   onToggleStar: (msg: MessageDetail) => void;
   onArchive: (msgId: number) => void;
   onDelete: (msgId: number, folderId: number) => void;
+  /** Changes whenever synced mail may have changed. */
+  refreshKey?: number;
 }
 
 function EmailBodyFrame({
@@ -241,6 +243,11 @@ function EmailBodyFrame({
   );
 }
 
+/** New content for a message on screen, keeping flags the user may just have changed. */
+function withContentOf(current: MessageDetail, next: MessageDetail) {
+  return { ...next, isRead: current.isRead, isStarred: current.isStarred };
+}
+
 export function MessageReader({
   messageId,
   accountId,
@@ -254,6 +261,7 @@ export function MessageReader({
   onToggleStar,
   onArchive,
   onDelete,
+  refreshKey = 0,
 }: MessageReaderProps) {
   const [messages, setMessages] = useState<MessageDetail[]>([]);
   const [loading, setLoading] = useState(true);
@@ -271,7 +279,7 @@ export function MessageReader({
     setWarningAttachment(null);
     setNotice({ text: `Downloading ${att.filename}...`, isError: false });
     try {
-      const path = await api.saveAttachment(att.id);
+      const path = await api.saveAttachment(att);
       setNotice({ text: `Saved to ${path}`, isError: false });
     } catch (err) {
       setNotice({
@@ -281,8 +289,15 @@ export function MessageReader({
     }
   };
 
+  // Messages whose remainder has been requested, so a refresh doesn't ask again.
+  const requestedRef = useRef(new Set<number>());
+  // Counts flag changes, to recognize data that was read before one.
+  const flagChangesRef = useRef(0);
+  const completeRef = useRef<(loaded: MessageDetail[]) => void>(() => {});
+
   useEffect(() => {
     let cancelled = false;
+    requestedRef.current = new Set();
     setLoading(true);
     setError(null);
     setWarningAttachment(null);
@@ -291,14 +306,22 @@ export function MessageReader({
 
     // Large messages are synced from their first part; fetch the rest when one is opened.
     const completePartial = (loaded: MessageDetail[]) => {
-      const partial = loaded.filter((m) => m.isPartial);
-      setCompletingIds(new Set(partial.map((m) => m.id)));
+      const partial = loaded.filter(
+        (m) => m.isPartial && !requestedRef.current.has(m.id)
+      );
+      if (partial.length === 0) return;
+      setCompletingIds((prev) => new Set([...prev, ...partial.map((m) => m.id)]));
       for (const msg of partial) {
+        requestedRef.current.add(msg.id);
         api
           .loadFullMessage(msg.id)
           .then((full) => {
             if (cancelled) return;
-            setMessages((prev) => prev.map((m) => (m.id === full.id ? full : m)));
+            setMessages((prev) =>
+              prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
+            );
+            // Its attachments were replaced, so a warning may name one that is gone.
+            setWarningAttachment((w) => (w?.messageId === full.id ? null : w));
           })
           .catch((err) => {
             if (cancelled) return;
@@ -317,6 +340,8 @@ export function MessageReader({
           });
       }
     };
+
+    completeRef.current = completePartial;
 
     const load = threaded
       ? api.getThreadMessages(accountId, threadId)
@@ -341,6 +366,37 @@ export function MessageReader({
       cancelled = true;
     };
   }, [messageId, accountId, threadId, threaded]);
+
+  // Pick up new replies and changes made elsewhere, without disturbing what is on screen.
+  useEffect(() => {
+    if (refreshKey === 0) return;
+    let cancelled = false;
+    const flagChanges = flagChangesRef.current;
+    const load = threaded
+      ? api.getThreadMessages(accountId, threadId)
+      : api.getMessageDetail(messageId).then((m) => [m]);
+    load
+      .then((latest) => {
+        // A message deleted elsewhere stays readable until the reader is closed.
+        if (cancelled || latest.length === 0) return;
+        setMessages((prev) => {
+          if (prev.length === 0) return prev;
+          return latest.map((next) => {
+            const current = prev.find((m) => m.id === next.id);
+            if (!current) return next;
+            if (next.isPartial && !current.isPartial) return current;
+            return flagChanges === flagChangesRef.current
+              ? next
+              : withContentOf(current, next);
+          });
+        });
+        completeRef.current(latest);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKey, messageId, accountId, threadId, threaded]);
 
   const effectiveTheme: ThemeMode =
     themeOverride === "inherit" ? globalTheme : themeOverride;
@@ -427,6 +483,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
+              flagChangesRef.current += 1;
               onToggleRead(primaryMsg);
               setMessages((prev) =>
                 prev.map((m) =>
@@ -446,6 +503,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
+              flagChangesRef.current += 1;
               onToggleStar(primaryMsg);
               setMessages((prev) =>
                 prev.map((m) =>

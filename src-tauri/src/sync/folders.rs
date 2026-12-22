@@ -127,18 +127,29 @@ pub fn plan_folders(mailboxes: &[RemoteMailbox]) -> Vec<FolderPlan> {
         if assigned.contains(role) {
             continue;
         }
-        let path = format!("{prefix}{name}");
-        if let Some(existing) = plans.iter_mut().find(|p| p.path.eq_ignore_ascii_case(&path)) {
-            existing.role = role.to_string();
-        } else {
-            plans.push(FolderPlan {
-                path,
-                name: name.to_string(),
-                role: role.to_string(),
-                exists_remote: false,
-                label: None,
-                is_synced: true,
-            });
+        let base = *name;
+        let mut name = base.to_string();
+        for n in 2.. {
+            let path = format!("{prefix}{name}");
+            match plans.iter_mut().find(|p| p.path.eq_ignore_ascii_case(&path)) {
+                Some(existing) if existing.role == "custom" => {
+                    existing.role = role.to_string();
+                    break;
+                }
+                // The server uses this name for something else.
+                Some(_) => name = format!("{base} {n}"),
+                None => {
+                    plans.push(FolderPlan {
+                        path,
+                        name,
+                        role: role.to_string(),
+                        exists_remote: false,
+                        label: None,
+                        is_synced: true,
+                    });
+                    break;
+                }
+            }
         }
     }
     plans
@@ -318,6 +329,17 @@ mod tests {
         assert_eq!(plans.len(), 8);
 
         assert!(plan_gmail_folders(&list[..4]).is_none());
+    }
+
+    #[test]
+    fn roles_given_by_the_server_are_never_replaced() {
+        let plans = plan_folders(&[
+            mailbox("INBOX", "/", None),
+            mailbox("Sent", "/", Some("drafts")),
+        ]);
+        assert_eq!(role(&plans, "drafts").path, "Sent");
+        assert_eq!(role(&plans, "sent").path, "Sent 2");
+        assert!(!role(&plans, "sent").exists_remote);
     }
 
     #[test]

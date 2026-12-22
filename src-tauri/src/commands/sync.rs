@@ -94,16 +94,7 @@ pub async fn add_account(state: State<'_, AppState>, account: NewAccount) -> App
     let sync = state.sync()?;
     sync.test_sign_in(&config, &password).await?;
 
-    let db = state.db.clone();
-    let email = config.email.clone();
-    let id = blocking(move || accounts::insert_account(&*db.conn()?, &config)).await?;
-    if let Err(e) = sync.set_password(&email, password).await {
-        let db = state.db.clone();
-        blocking(move || accounts::delete_account(&*db.conn()?, id)).await?;
-        return Err(e);
-    }
-    sync.start(id);
-    Ok(id)
+    sync.add_account(config, password).await
 }
 
 /// Whether this build can offer "Sign in with Google".
@@ -146,9 +137,7 @@ pub async fn update_account_password(
         .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
     let password = normalize_password(&account.provider, &password);
     sync.test_sign_in(&account, &password).await?;
-    sync.use_password(&account, password).await?;
-    sync.start(account_id);
-    Ok(())
+    sync.replace_password(account, password).await
 }
 
 #[tauri::command]
@@ -192,15 +181,19 @@ pub async fn load_full_message(
 pub async fn save_attachment(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    message_id: i64,
     attachment_id: i64,
+    filename: String,
 ) -> AppResult<String> {
     let dir = app
         .path()
         .download_dir()
         .map_err(|e| AppError::NotFound(format!("Downloads folder: {e}")))?;
     let db = state.db.clone();
-    let (message_id, part_index, filename) =
-        blocking(move || sync_store::attachment_source(&*db.conn()?, attachment_id)).await?;
+    let (part_index, filename) = blocking(move || {
+        sync_store::attachment_source(&*db.conn()?, attachment_id, message_id, &filename)
+    })
+    .await?;
     let raw = state.sync()?.fetch_raw(message_id).await?;
     blocking(move || {
         let bytes = mime::attachment_bytes(&raw, part_index).ok_or_else(|| {
@@ -232,7 +225,11 @@ fn write_download(dir: &Path, untrusted_name: &str, bytes: &[u8]) -> AppResult<P
             .open(&candidate)
         {
             Ok(mut file) => {
-                file.write_all(bytes)?;
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e.into());
+                }
                 security::mark_as_downloaded(&candidate);
                 return Ok(candidate);
             }
