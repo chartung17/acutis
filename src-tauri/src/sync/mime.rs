@@ -1,6 +1,10 @@
 //! Turns raw RFC 5322 bytes into the fields Acutis stores.
 
-use mail_parser::{Address, HeaderValue, Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::decoders::base64::base64_decode;
+use mail_parser::decoders::quoted_printable::quoted_printable_decode;
+use mail_parser::{
+    Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
+};
 
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
@@ -103,7 +107,13 @@ pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
-        .map(|(info, part)| (info, part.contents().to_vec()))
+        .map(|(mut info, part)| {
+            let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
+            if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
+                info.content_type = format!("{}; charset={charset}", info.content_type);
+            }
+            (info, original_bytes(&msg, part))
+        })
         .collect()
 }
 
@@ -111,7 +121,27 @@ pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
 pub fn attachment_bytes(raw: &[u8], part_index: i64) -> Option<Vec<u8>> {
     let msg = MessageParser::default().parse(raw)?;
     let part = msg.attachment(u32::try_from(part_index).ok()?)?;
-    Some(part.contents().to_vec())
+    Some(original_bytes(&msg, part))
+}
+
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// The file as it was attached. The parser converts text to UTF-8, so decode that again.
+fn original_bytes(msg: &Message<'_>, part: &MessagePart<'_>) -> Vec<u8> {
+    let encoded = msg
+        .raw_message()
+        .get(part.offset_body as usize..part.offset_end as usize)
+        .filter(|_| part.is_text());
+    encoded
+        .and_then(|raw| match part.encoding {
+            Encoding::None => Some(raw.to_vec()),
+            Encoding::QuotedPrintable => quoted_printable_decode(raw),
+            Encoding::Base64 => base64_decode(raw),
+        })
+        .unwrap_or_else(|| part.contents().to_vec())
 }
 
 fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
@@ -260,6 +290,31 @@ mod tests {
         "--mix\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=plan.pdf\r\n",
         "Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--mix--\r\n",
     );
+
+    #[test]
+    fn text_files_keep_their_original_bytes() {
+        let part = |encoding: &str, body: &[u8]| {
+            let mut raw = b"From: a@example.com\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n\
+                --b\r\nContent-Type: text/plain\r\n\r\nhi\r\n--b\r\n\
+                Content-Type: text/csv; charset=iso-8859-1\r\n\
+                Content-Disposition: attachment; filename=a.csv\r\n"
+                .to_vec();
+            raw.extend_from_slice(format!("Content-Transfer-Encoding: {encoding}\r\n\r\n").as_bytes());
+            raw.extend_from_slice(body);
+            raw.extend_from_slice(b"\r\n--b--\r\n");
+            raw
+        };
+        for raw in [
+            part("8bit", b"caf\xe9;1\r\nx"),
+            part("quoted-printable", b"caf=E9;1\r\nx"),
+            part("base64", b"Y2Fm6TsxDQp4"),
+        ] {
+            let files = attached_files(&raw);
+            assert_eq!(files[0].1, b"caf\xe9;1\r\nx");
+            assert_eq!(files[0].0.content_type, "text/csv; charset=iso-8859-1");
+            assert_eq!(attachment_bytes(&raw, 0).unwrap(), b"caf\xe9;1\r\nx");
+        }
+    }
 
     #[test]
     fn parses_headers_bodies_and_attachments() {

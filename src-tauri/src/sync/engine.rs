@@ -69,7 +69,9 @@ pub async fn sync_round(
     let mut changed = push_changes(conn, db, account_id, true).await?;
     for folder in load_folders(db, account_id).await? {
         changed.extend(push_changes(conn, db, account_id, false).await?);
-        more |= sync_or_skip(conn, db, account_id, &folder, budget, progress).await?;
+        // Loads the folder again, as pushing may have updated it.
+        let only = HashSet::from([folder.id]);
+        more |= sync_only(conn, db, account_id, &only, budget, progress).await?;
         changed.remove(&folder.id);
     }
     changed.extend(push_changes(conn, db, account_id, false).await?);
@@ -156,7 +158,7 @@ async fn sync_folder(
         return Ok(false);
     }
 
-    let remote: HashSet<u32> = if mailbox.exists == 0 {
+    let mut remote: HashSet<u32> = if mailbox.exists == 0 {
         HashSet::new()
     } else {
         // Gmail keeps drafts in All Mail too.
@@ -167,10 +169,18 @@ async fn sync_folder(
         };
         conn.uid_search(criteria).await?.into_iter().collect()
     };
-    let local = {
+    let (local, hidden) = {
         let db = db.clone();
-        blocking(move || sync_store::local_uids(&*db.conn()?, folder_id)).await?
+        blocking(move || {
+            let conn = db.conn()?;
+            Ok((
+                sync_store::local_uids(&conn, folder_id)?,
+                sync_store::hidden_uids(&conn, folder_id)?,
+            ))
+        })
+        .await?
     };
+    remote.retain(|uid| !hidden.contains(uid));
 
     let gone: Vec<u32> = local.difference(&remote).copied().collect();
     if !gone.is_empty() {

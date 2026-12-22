@@ -5,7 +5,7 @@ use crate::db::draft_files::{self, DraftFile};
 use crate::db::queries;
 use crate::error::{blocking, AppError, AppResult};
 use crate::models::{AddressSuggestion, Draft, DraftAttachment, DraftInput};
-use crate::sync::mime;
+use crate::sync::{mime, SendOutcome};
 use crate::AppState;
 
 #[tauri::command]
@@ -61,10 +61,14 @@ pub async fn autocomplete_addresses(
     .map_err(|e| AppError::InvalidInput(e.to_string()))?
 }
 
-/// Sends a saved draft. The draft is kept if sending fails.
+/// Sends a saved draft. The draft is kept unless it is certain that it was sent.
 #[tauri::command]
-pub async fn send_draft(state: State<'_, AppState>, draft_id: i64) -> AppResult<()> {
-    state.sync()?.send_draft(draft_id).await
+pub async fn send_draft(
+    state: State<'_, AppState>,
+    draft_id: i64,
+    resend: bool,
+) -> AppResult<SendOutcome> {
+    state.sync()?.send_draft(draft_id, resend).await
 }
 
 /// Attaches one file. The body is the file's bytes; its details are in the headers, because raw

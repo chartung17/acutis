@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use super::imap::{uid_set, ImapConnection};
-use crate::db::pending::{self, FolderRef, PendingChange};
+use crate::db::pending::{self, FolderRef, PendingAppend, PendingChange};
 use crate::db::Database;
 use crate::error::{blocking, AppError, AppResult};
 
@@ -21,6 +21,7 @@ pub async fn push_changes(
     retry_refused: bool,
 ) -> AppResult<HashSet<i64>> {
     let mut touched = HashSet::new();
+    push_expunges(conn, db, account_id, retry_refused, &mut touched).await?;
     push_sent_mail(conn, db, account_id, retry_refused, &mut touched).await?;
 
     let changes = {
@@ -39,7 +40,51 @@ pub async fn push_changes(
             push_folder(conn, db, folder_id, chunk, &mut touched).await?;
         }
     }
+    push_expunges(conn, db, account_id, false, &mut touched).await?;
     Ok(touched)
+}
+
+/// Deletes the originals of messages that were moved by copying.
+async fn push_expunges(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    retry_refused: bool,
+    touched: &mut HashSet<i64>,
+) -> AppResult<()> {
+    let pending = {
+        let db = db.clone();
+        blocking(move || pending::expunges(&*db.conn()?, account_id, retry_refused)).await?
+    };
+    let mut by_folder: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+    for (folder_id, uid) in pending {
+        by_folder.entry(folder_id).or_default().push(uid);
+    }
+    for (folder_id, uids) in by_folder {
+        let folder = load_folder(db, folder_id).await?;
+        touched.insert(folder_id);
+        let mailbox = unless_refused(conn.select(&folder.path).await, "open a folder")?;
+        if mailbox.as_ref().is_some_and(|m| m.uid_validity != folder.uid_validity) {
+            // The stored UIDs no longer mean anything. Syncing the folder starts it over.
+            continue;
+        }
+        for chunk in uids.chunks(UIDS_PER_COMMAND) {
+            let deleted = mailbox.is_some()
+                && unless_refused(conn.uid_delete(&uid_set(chunk)).await, "delete messages")?
+                    .is_some();
+            let (db, chunk) = (db.clone(), chunk.to_vec());
+            blocking(move || {
+                let mut conn = db.conn()?;
+                if deleted {
+                    pending::finish_expunges(&mut conn, folder_id, &chunk)
+                } else {
+                    pending::refuse_expunges(&mut conn, folder_id, &chunk)
+                }
+            })
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn load_folder(db: &Database, folder_id: i64) -> AppResult<FolderRef> {
@@ -152,11 +197,19 @@ async fn push_folder(
             continue;
         };
         touched.insert(target_id);
+        let was_copied = !conn.caps.uid_move;
         let db = db.clone();
         blocking(move || {
             let mut conn = db.conn()?;
             pending::mark_folder_created(&conn, target_id)?;
-            pending::finish_move(&mut conn, &group, target_id, moved.uid_validity, &moved.uids)
+            pending::finish_move(
+                &mut conn,
+                &group,
+                target_id,
+                moved.uid_validity,
+                &moved.uids,
+                was_copied,
+            )
         })
         .await?;
     }
@@ -168,6 +221,18 @@ async fn push_folder(
 async fn ensure_exists(conn: &mut ImapConnection, folder: &FolderRef) -> AppResult<()> {
     if !folder.exists_remote {
         unless_refused(conn.create_folder(&folder.path).await, "create a folder")?;
+    }
+    Ok(())
+}
+
+async fn store_sent_copy(
+    conn: &mut ImapConnection,
+    path: &str,
+    copy: &PendingAppend,
+) -> AppResult<()> {
+    conn.select(path).await?;
+    if !conn.contains_message(&copy.message_id_header).await? {
+        conn.append(path, "(\\Seen)", &copy.raw).await?;
     }
     Ok(())
 }
@@ -199,21 +264,12 @@ async fn push_sent_mail(
         };
         // The server may have saved its own copy, or an earlier attempt may have succeeded
         // just before the connection dropped.
-        let opened = unless_refused(conn.select(&sent.path).await, "open the Sent folder")?;
-        let already_there = opened.is_some()
-            && unless_refused(
-                conn.contains_message(&copy.message_id_header).await,
-                "search the Sent folder",
-            )?
-            .unwrap_or(false);
-        if !already_there {
-            let result = conn.append(&sent.path, "(\\Seen)", &copy.raw).await;
-            if unless_refused(result, "store a sent message")?.is_none() {
-                // Never dropped: this may be the only copy of the message.
-                let db = db.clone();
-                blocking(move || pending::refuse_append(&*db.conn()?, id)).await?;
-                continue;
-            }
+        let stored = store_sent_copy(conn, &sent.path, &copy).await;
+        if unless_refused(stored, "store a sent message")?.is_none() {
+            // Never dropped: this may be the only copy of the message.
+            let db = db.clone();
+            blocking(move || pending::refuse_append(&*db.conn()?, id)).await?;
+            continue;
         }
         touched.insert(sent.id);
         let (db, folder_id) = (db.clone(), sent.id);

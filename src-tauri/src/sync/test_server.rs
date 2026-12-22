@@ -837,7 +837,11 @@ impl FakeSmtp {
             if in_data {
                 if line == ".\r\n" {
                     in_data = false;
+                    let lost = message.contains("lost@");
                     log.lock().unwrap().push(std::mem::take(&mut message));
+                    if lost {
+                        return None;
+                    }
                     stream.write_all(b"250 ok\r\n").await.ok()?;
                 } else {
                     message.push_str(&line);
@@ -958,7 +962,7 @@ async fn sends_mail_and_files_a_copy_in_sent() {
         )
         .unwrap();
 
-        h.manager.send_draft(draft).await.unwrap();
+        assert_eq!(h.manager.send_draft(draft, false).await.unwrap(), SendOutcome::Sent);
         let sent = smtp.received.lock().unwrap().concat();
         for expected in [
             "MAIL FROM:<tester@example.com>",
@@ -992,6 +996,37 @@ async fn sends_mail_and_files_a_copy_in_sent() {
 }
 
 #[tokio::test]
+async fn messages_that_may_have_been_sent_are_not_sent_again_unasked() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    h.manager.set_password(USER, PASSWORD.to_string()).await.unwrap();
+    let smtp = FakeSmtp::start(server.dir.path(), true).await;
+    env.use_smtp(smtp.port, "tls");
+    let received = || smtp.received.lock().unwrap().len();
+
+    // The server takes the message, but the connection drops before it says so.
+    let lost = env.draft("lost@example.com", "a", None);
+    // The message is sent, but can't be recorded.
+    let unrecorded = env.draft("ok@example.com", "b", None);
+    let conn = env.db.conn().unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER broken BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT, 'broken'); END",
+    )
+    .unwrap();
+    for (n, id) in [(1, lost), (2, unrecorded)] {
+        for _ in 0..2 {
+            assert_eq!(h.manager.send_draft(id, false).await.unwrap(), SendOutcome::Unknown);
+            assert_eq!(received(), n);
+        }
+    }
+    conn.execute_batch("DROP TRIGGER broken").unwrap();
+    assert_eq!(h.manager.send_draft(unrecorded, true).await.unwrap(), SendOutcome::Sent);
+    assert_eq!(received(), 3);
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "1");
+}
+
+#[tokio::test]
 async fn failed_sends_keep_the_draft() {
     let Some(server) = Dovecot::start("") else { return };
     let env = env(&server);
@@ -1003,7 +1038,7 @@ async fn failed_sends_keep_the_draft() {
 
     let error = |id: i64| {
         let manager = h.manager.clone();
-        async move { manager.send_draft(id).await.unwrap_err() }
+        async move { manager.send_draft(id, false).await.unwrap_err() }
     };
     let refused = env.draft("ok@example.com, refused@example.com", "a", None);
     let err = error(refused).await;
@@ -1023,5 +1058,7 @@ async fn failed_sends_keep_the_draft() {
 
     assert!(smtp.received.lock().unwrap().is_empty());
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "3");
+    // Fixing the problem is enough to try again.
+    assert_eq!(env.text("SELECT CAST(SUM(send_attempted) AS TEXT) FROM drafts"), "0");
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_appends"), "0");
 }

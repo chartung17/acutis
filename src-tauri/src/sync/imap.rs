@@ -430,7 +430,8 @@ impl ImapConnection {
         Ok(())
     }
 
-    /// Moves messages from the selected folder.
+    /// Moves messages from the selected folder. Without `caps.uid_move` they are only copied, and
+    /// the caller must delete the originals.
     pub async fn uid_move(&mut self, set: &str, target: &str) -> AppResult<Moved> {
         let verb = if self.caps.uid_move { "MOVE" } else { "COPY" };
         let mut moved = Moved::default();
@@ -444,9 +445,6 @@ impl ImapConnection {
             }
         })
         .await?;
-        if !self.caps.uid_move {
-            self.uid_delete(set).await?;
-        }
         Ok(moved)
     }
 

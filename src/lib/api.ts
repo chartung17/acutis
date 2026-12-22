@@ -81,7 +81,9 @@ export const api = {
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
 
-  sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
+  /** Fails if the draft was not sent. "unknown" means it may have been, now or earlier. */
+  sendDraft: (draftId: number, resend = false) =>
+    invoke<"sent" | "unknown">("send_draft", { draftId, resend }),
 
   /** Attaches a file and resolves to all of the draft's attachments. */
   addDraftAttachment: async (draftId: number, file: File) =>
@@ -135,9 +137,9 @@ export const api = {
   loadFullMessage: (messageId: number) =>
     invoke<MessageDetail>("load_full_message", { messageId }),
 
-  /** Resolves to the saved file's path. */
+  /** Asks first if the file is risky. Resolves to its path, or null if the user declined. */
   saveAttachment: (att: AttachmentInfo) =>
-    invoke<string>("save_attachment", {
+    invoke<string | null>("save_attachment", {
       messageId: att.messageId,
       attachmentId: att.id,
       filename: att.filename,

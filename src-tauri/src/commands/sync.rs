@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tauri::{Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::db::accounts::{self, AccountConfig};
 use crate::db::{queries, sync_store};
@@ -176,15 +177,17 @@ pub async fn load_full_message(
     blocking(move || queries::get_message_detail(&*db.conn()?, message_id)).await
 }
 
-/// Saves an attachment to the Downloads folder without opening it. Returns the file's path.
+/// Saves an attachment to the Downloads folder without opening it. Returns the file's path, or
+/// `None` if the user declined to save a risky file.
 #[tauri::command]
 pub async fn save_attachment(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     message_id: i64,
     attachment_id: i64,
     filename: String,
-) -> AppResult<String> {
+) -> AppResult<Option<String>> {
     let dir = app
         .path()
         .download_dir()
@@ -194,15 +197,47 @@ pub async fn save_attachment(
         sync_store::attachment_source(&*db.conn()?, attachment_id, message_id, &filename)
     })
     .await?;
+    let name = filename.clone();
+    let allowed = blocking(move || {
+        Ok(may_save(&name, |shown| {
+            app.dialog()
+                .message(risk_warning(shown))
+                .title("Save risky attachment?")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "Save anyway".to_string(),
+                    "Cancel".to_string(),
+                ))
+                .parent(&window)
+                .blocking_show()
+        }))
+    })
+    .await?;
+    if !allowed {
+        return Ok(None);
+    }
     let raw = state.sync()?.fetch_raw(message_id).await?;
     blocking(move || {
         let bytes = mime::attachment_bytes(&raw, part_index).ok_or_else(|| {
             AppError::NotFound("The attachment is missing from this message".to_string())
         })?;
         let path = write_download(&dir, &filename, &bytes)?;
-        Ok(path.display().to_string())
+        Ok(Some(path.display().to_string()))
     })
     .await
+}
+
+/// Risky files need the user's approval in a native dialog, which the web view can't answer.
+fn may_save(untrusted_name: &str, ask: impl FnOnce(&str) -> bool) -> bool {
+    !security::is_high_risk_attachment(untrusted_name)
+        || ask(&security::sanitize_attachment_filename(untrusted_name))
+}
+
+fn risk_warning(name: &str) -> String {
+    format!(
+        "{name}\n\nThis type of file can contain programs or scripts that harm your computer. \
+         Save it only if you trust the sender and expected it."
+    )
 }
 
 /// Writes a file under a sanitized name, never overwriting an existing one.
@@ -245,6 +280,18 @@ fn write_download(dir: &Path, untrusted_name: &str, bytes: &[u8]) -> AppResult<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn risky_attachments_are_saved_only_with_approval() {
+        assert!(may_save("statement.pdf", |_| panic!("asked about a safe file")));
+        assert!(!may_save("../invoice.exe", |_| false));
+        assert!(may_save("../invoice.exe", |shown| shown == "invoice.exe"));
+        // A direction override would display this as "invoiceexe.pdf".
+        assert!(!may_save("invoice\u{202E}fdp.exe", |shown| {
+            assert_eq!(shown, "invoicefdp.exe");
+            false
+        }));
+    }
 
     #[test]
     fn downloads_stay_in_the_folder_and_never_overwrite() {

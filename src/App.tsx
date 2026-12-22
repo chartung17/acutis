@@ -376,6 +376,12 @@ export function App() {
     (item: MessageListItem) => {
       // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
       if (isDraftView) {
+        // Two editors for one draft would overwrite each other's changes.
+        const open = tabs.find((t) => t.kind === "compose" && t.draftId === item.id);
+        if (open) {
+          setActiveTabId(open.id);
+          return;
+        }
         const tabId = `compose-draft-${item.id}`;
         // Fetch the authoritative persisted draft from SQLite instead of trusting the list cache
         api
@@ -486,6 +492,7 @@ export function App() {
     [
       isDraftView,
       draftsById,
+      tabs,
       threaded,
       debouncedQuery,
       activeMailbox.folderId,

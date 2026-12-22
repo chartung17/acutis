@@ -710,13 +710,13 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     assert_eq!(m.secrets.get(&password_key(USER)).unwrap(), None);
 
     let draft = env.draft("sam@example.com", "hi", None);
-    m.manager.send_draft(draft).await.unwrap();
+    assert_eq!(m.manager.send_draft(draft, false).await.unwrap(), SendOutcome::Sent);
     assert_eq!(smtp.received.lock().unwrap().len(), 1);
 
     // A token the outgoing server refuses is a sign-in problem, and the draft stays.
     m.manager.inner.access_tokens.lock().await.clear();
     let draft = env.draft("sam@example.com", "again", None);
-    let error = m.manager.send_draft(draft).await.unwrap_err();
+    let error = m.manager.send_draft(draft, false).await.unwrap_err();
     assert!(matches!(error, AppError::Auth(_)), "{error}");
     assert!(queries::get_draft(&env.db.conn().unwrap(), draft).is_ok());
 

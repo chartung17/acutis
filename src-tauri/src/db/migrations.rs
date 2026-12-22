@@ -69,6 +69,22 @@ const MIGRATIONS: &[&str] = &[
         attempts          INTEGER NOT NULL DEFAULT 0
     );
 
+    -- Originals of messages moved by copying, on servers without MOVE. They are hidden here until
+    -- they have been deleted.
+    CREATE TABLE pending_expunges (
+        folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        imap_uid   INTEGER NOT NULL,
+        attempts   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (folder_id, imap_uid)
+    ) WITHOUT ROWID;
+
+    -- Finds the local copy of a message whose UID isn't known after a move.
+    CREATE INDEX idx_messages_unassigned_uid ON messages(remote_folder_id, message_id_header)
+        WHERE remote_folder_id IS NOT NULL AND imap_uid IS NULL;
+
+    -- 1 = handed to the mail server without learning whether it was accepted.
+    ALTER TABLE drafts ADD COLUMN send_attempted INTEGER NOT NULL DEFAULT 0;
+
     CREATE TABLE draft_attachments (
         id           INTEGER PRIMARY KEY,
         draft_id     INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,

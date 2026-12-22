@@ -51,6 +51,43 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+function Question({
+  text,
+  primary,
+  onPrimary,
+  secondary,
+  onSecondary,
+}: {
+  text: string;
+  primary: string;
+  onPrimary: () => void;
+  secondary: string;
+  onSecondary: () => void;
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/50 dark:text-amber-200"
+    >
+      <span className="flex-1">{text}</span>
+      <button
+        type="button"
+        onClick={onPrimary}
+        className="rounded bg-amber-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+      >
+        {primary}
+      </button>
+      <button
+        type="button"
+        onClick={onSecondary}
+        className="rounded border border-amber-400 px-2.5 py-0.5 text-[11px] font-medium hover:bg-amber-100 dark:border-amber-700 dark:hover:bg-amber-900/50"
+      >
+        {secondary}
+      </button>
+    </div>
+  );
+}
+
 export function ComposerTab({
   accounts,
   initialAccountId,
@@ -81,7 +118,11 @@ export function ComposerTab({
   const [body, setBody] = useState(initialBody);
   const [attachments, setAttachments] =
     useState<DraftAttachment[]>(initialAttachments);
-  const [attaching, setAttaching] = useState(0);
+  const [changingFiles, setChangingFiles] = useState(0);
+  // Files of the forwarded message that couldn't be attached.
+  const [filesMissing, setFilesMissing] = useState(false);
+  // The draft was handed to the server, but it's unknown whether it was sent.
+  const [mayBeSent, setMayBeSent] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const sendingRef = useRef(false);
   const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
@@ -348,22 +389,37 @@ export function ComposerTab({
     retrySaveTick,
   ]);
 
-  /** Runs an attachment upload for the saved draft. Send waits until all are done. */
-  const attach = async (
+  /**
+   * Changes the attached files, one change at a time. Send waits until all are done. Resolves to
+   * whether it worked.
+   */
+  const filesQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const changeFiles = (failure: string, change: () => Promise<void>) => {
+    setChangingFiles((n) => n + 1);
+    const done = filesQueueRef.current.then(async () => {
+      try {
+        await change();
+        return true;
+      } catch (err) {
+        setComposeError(`${failure}: ${String(err)}`);
+        return false;
+      } finally {
+        setChangingFiles((n) => n - 1);
+      }
+    });
+    filesQueueRef.current = done;
+    return done;
+  };
+
+  const attach = (
     failure: string,
     upload: (draftId: number) => Promise<DraftAttachment[]>
-  ) => {
-    setAttaching((n) => n + 1);
-    try {
+  ) =>
+    changeFiles(failure, async () => {
       const id = await ensureSavedDraft();
       if (id === null) throw new Error("the draft could not be saved");
       setAttachments(await upload(id));
-    } catch (err) {
-      setComposeError(`${failure}: ${String(err)}`);
-    } finally {
-      setAttaching((n) => n - 1);
-    }
-  };
+    });
 
   const handleFilesChosen = async (files: File[]) => {
     setComposeError(null);
@@ -374,13 +430,19 @@ export function ComposerTab({
     }
   };
 
-  const handleRemoveAttachment = async (id: number) => {
-    try {
+  const handleRemoveAttachment = (id: number) =>
+    changeFiles("Couldn't remove the file", async () => {
       await api.removeDraftAttachment(id);
       setAttachments((prev) => prev.filter((a) => a.id !== id));
-    } catch (err) {
-      setComposeError(`Couldn't remove the file: ${String(err)}`);
-    }
+    });
+
+  const attachOriginalFiles = async (from: number) => {
+    setComposeError(null);
+    setFilesMissing(false);
+    const attached = await attach("Couldn't attach the original files", (id) =>
+      api.attachFromMessage(id, from)
+    );
+    setFilesMissing(!attached);
   };
 
   // A forwarded message carries its files along.
@@ -388,21 +450,23 @@ export function ComposerTab({
   useEffect(() => {
     if (forwardFilesFrom === null || forwardStartedRef.current) return;
     forwardStartedRef.current = true;
-    void attach("Couldn't attach the original files", (id) =>
-      api.attachFromMessage(id, forwardFilesFrom)
-    );
+    void attachOriginalFiles(forwardFilesFrom);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSend = async () => {
-    if (sendingRef.current || attaching > 0) return;
+  const handleSend = async (resend = false) => {
+    if (sendingRef.current || changingFiles > 0 || filesMissing) return;
     sendingRef.current = true;
     setIsSending(true);
     setComposeError(null);
+    setMayBeSent(false);
     try {
       const id = await ensureSavedDraft();
       if (id === null) throw new Error("the draft could not be saved");
-      await api.sendDraft(id);
+      if ((await api.sendDraft(id, resend)) === "unknown") {
+        setMayBeSent(true);
+        return;
+      }
       // The draft is gone, so nothing may save it again.
       discardingRef.current = true;
       onClose();
@@ -500,8 +564,8 @@ export function ComposerTab({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={handleSend}
-            disabled={isSending || attaching > 0}
+            onClick={() => void handleSend()}
+            disabled={isSending || changingFiles > 0 || filesMissing || mayBeSent}
             className="flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
             <Send className="h-3.5 w-3.5" />
@@ -585,6 +649,29 @@ export function ComposerTab({
         >
           {composeError}
         </div>
+      )}
+
+      {filesMissing && forwardFilesFrom !== null && (
+        <Question
+          text="The original message's files are not attached."
+          primary="Try again"
+          onPrimary={() => void attachOriginalFiles(forwardFilesFrom)}
+          secondary="Leave them out"
+          onSecondary={() => {
+            setFilesMissing(false);
+            setComposeError(null);
+          }}
+        />
+      )}
+
+      {mayBeSent && (
+        <Question
+          text="This message may already have been sent. Check your Sent folder or ask a recipient before sending it again."
+          primary="Send again"
+          onPrimary={() => void handleSend(true)}
+          secondary="Keep as draft"
+          onSecondary={() => setMayBeSent(false)}
+        />
       )}
 
       {discardError && (
@@ -722,7 +809,7 @@ export function ComposerTab({
           <Link2 className="h-3.5 w-3.5" />
         </button>
 
-        {(attachments.length > 0 || attaching > 0) && (
+        {(attachments.length > 0 || changingFiles > 0) && (
           <div className="ml-3 flex flex-wrap gap-1">
             {attachments.map((file) => (
               <span
@@ -741,8 +828,8 @@ export function ComposerTab({
                 </button>
               </span>
             ))}
-            {attaching > 0 && (
-              <span className="text-[11px] text-slate-400">Attaching...</span>
+            {changingFiles > 0 && (
+              <span className="text-[11px] text-slate-400">Updating files...</span>
             )}
           </div>
         )}

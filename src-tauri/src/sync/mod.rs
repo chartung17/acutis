@@ -68,6 +68,14 @@ pub enum SyncState {
     AuthError,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendOutcome {
+    Sent,
+    /// The message may have been sent, now or in an earlier attempt. The draft is kept.
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountSyncStatus {
@@ -445,24 +453,28 @@ impl SyncManager {
         result
     }
 
-    /// Sends a draft. On success the draft is gone and a copy is on its way to the Sent folder;
-    /// on failure the draft is untouched.
-    pub async fn send_draft(&self, draft_id: i64) -> AppResult<()> {
+    /// Sends a draft. If it was sent, the draft is gone and a copy is on its way to the Sent
+    /// folder. An error means it was not sent. A draft that may have been sent before is only sent
+    /// again with `resend`.
+    pub async fn send_draft(&self, draft_id: i64, resend: bool) -> AppResult<SendOutcome> {
         if !self.inner.sending.lock().unwrap().insert(draft_id) {
             return Err(AppError::InvalidInput(
                 "this message is already being sent".to_string(),
             ));
         }
-        let result = self.send_draft_once(draft_id).await;
+        let result = self.send_draft_once(draft_id, resend).await;
         self.inner.sending.lock().unwrap().remove(&draft_id);
         result
     }
 
-    async fn send_draft_once(&self, draft_id: i64) -> AppResult<()> {
+    async fn send_draft_once(&self, draft_id: i64, resend: bool) -> AppResult<SendOutcome> {
         let db = self.inner.db.clone();
-        let (account, outgoing) = blocking(move || {
+        let prepared = blocking(move || {
             let conn = db.conn()?;
             let draft = queries::get_draft(&conn, draft_id)?;
+            if !resend && pending::send_attempted(&conn, draft_id)? {
+                return Ok(None);
+            }
             let account = accounts::get_live_account(&conn, draft.account_id)?
                 .ok_or_else(|| AppError::InvalidInput("sample accounts can't send mail".into()))?;
             let reply = match draft.reply_to_message_id {
@@ -477,9 +489,12 @@ impl SyncManager {
                 files,
                 reply.as_ref(),
             )?;
-            Ok((account, outgoing))
+            Ok(Some((account, outgoing)))
         })
         .await?;
+        let Some((account, outgoing)) = prepared else {
+            return Ok(SendOutcome::Unknown);
+        };
 
         self.inner.check_sign_in(account.id)?;
         let auth = self.inner.auth(&account).await?;
@@ -487,21 +502,52 @@ impl SyncManager {
         // Gmail files sent mail itself.
         let is_gmail = account.auth_type == OAUTH || account.smtp_host == "smtp.gmail.com";
         let copy = (!is_gmail).then(|| outgoing.sent_copy());
-        if let Err(e) = smtp::send(&transport, outgoing.message).await {
-            if matches!(e, AppError::Auth(_)) {
-                // Trying again then gets a new token.
-                self.inner.access_tokens.lock().await.remove(&account.id);
+        // Most problems show up here, where it is certain that nothing has been sent.
+        if let Err(e) = smtp::test(&transport).await {
+            return Err(self.not_sent(account.id, e).await);
+        }
+
+        // Saved first, so that a crash can't make a sent message look unsent.
+        self.set_send_attempted(draft_id, true).await?;
+        match smtp::send(&transport, outgoing.message).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(SendOutcome::Unknown),
+            Err(e) => {
+                if let Err(e) = self.set_send_attempted(draft_id, false).await {
+                    tracing::warn!(error = %e, "could not record that a message was not sent");
+                }
+                return Err(self.not_sent(account.id, e).await);
             }
-            return Err(e);
         }
 
         let db = self.inner.db.clone();
-        blocking(move || {
+        let recorded = blocking(move || {
             let copy = copy.as_deref().map(|raw| (outgoing.message_id.as_str(), raw));
             pending::record_sent(&mut *db.conn()?, account.id, draft_id, copy)
         })
-        .await?;
-        self.push_changes().await
+        .await;
+        if let Err(e) = recorded {
+            tracing::error!(error = %e, "a message was sent, but could not be recorded");
+            return Ok(SendOutcome::Unknown);
+        }
+        if let Err(e) = self.push_changes().await {
+            // The copy stays queued for the next sync.
+            tracing::warn!(error = %e, "could not start filing a sent message");
+        }
+        Ok(SendOutcome::Sent)
+    }
+
+    async fn not_sent(&self, account_id: i64, error: AppError) -> AppError {
+        if matches!(error, AppError::Auth(_)) {
+            // Trying again then gets a new token.
+            self.inner.access_tokens.lock().await.remove(&account_id);
+        }
+        error
+    }
+
+    async fn set_send_attempted(&self, draft_id: i64, attempted: bool) -> AppResult<()> {
+        let db = self.inner.db.clone();
+        blocking(move || pending::set_send_attempted(&*db.conn()?, draft_id, attempted)).await
     }
 
     /// Downloads a complete message from the server over a separate short-lived connection.
