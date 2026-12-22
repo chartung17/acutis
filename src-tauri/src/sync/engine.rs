@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use super::folders::plan_folders;
+use super::folders::{plan_folders, plan_gmail_folders};
 use super::imap::{uid_set, FetchedMessage, ImapConnection};
 use super::mime::parse_message;
 use super::push::push_changes;
@@ -42,7 +42,12 @@ pub async fn sync_folder_list(
             "the server did not list an inbox".to_string(),
         ));
     }
-    let plans = plan_folders(&mailboxes);
+    let gmail_plans = if conn.caps.gmail {
+        plan_gmail_folders(&mailboxes)
+    } else {
+        None
+    };
+    let plans = gmail_plans.unwrap_or_else(|| plan_folders(&mailboxes));
     let db = db.clone();
     blocking(move || {
         let mut conn = db.conn()?;
@@ -107,13 +112,13 @@ async fn sync_or_skip(
     budget: usize,
     progress: &dyn Progress,
 ) -> AppResult<bool> {
-        match sync_folder(conn, db, account_id, folder, budget, progress).await {
-            Err(AppError::Protocol(e)) if folder.role != "inbox" => {
-                tracing::warn!(folder_id = folder.id, error = %e, "skipping folder");
-                Ok(false)
-            }
-            other => other,
+    match sync_folder(conn, db, account_id, folder, budget, progress).await {
+        Err(AppError::Protocol(e)) if !folder.is_primary => {
+            tracing::warn!(folder_id = folder.id, error = %e, "skipping folder");
+            Ok(false)
         }
+        other => other,
+    }
 }
 
 async fn sync_folder(
@@ -154,7 +159,13 @@ async fn sync_folder(
     let remote: HashSet<u32> = if mailbox.exists == 0 {
         HashSet::new()
     } else {
-        conn.live_uids().await?.into_iter().collect()
+        // Gmail keeps drafts in All Mail too.
+        let criteria = if conn.caps.gmail {
+            "UNDELETED UNDRAFT"
+        } else {
+            "UNDELETED"
+        };
+        conn.uid_search(criteria).await?.into_iter().collect()
     };
     let local = {
         let db = db.clone();
@@ -183,20 +194,27 @@ async fn sync_folder(
 
     // New messages arrived with their flags, so only previously known ones can be stale.
     if !local.is_empty() {
-        let query = match (conn.caps.condstore, known_modseq) {
-            (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
-            _ => "(UID FLAGS)".to_string(),
+        let items = if conn.caps.gmail {
+            "(UID FLAGS X-GM-LABELS)"
+        } else {
+            "(UID FLAGS)"
         };
-        let updates: Vec<_> = conn
-            .uid_fetch("1:*", &query)
-            .await?
-            .into_iter()
-            .filter_map(|m| m.flags.map(|f| (m.uid, f)))
-            .collect();
+        let query = match (conn.caps.condstore, known_modseq) {
+            (true, Some(modseq)) => format!("{items} (CHANGEDSINCE {modseq})"),
+            _ => items.to_string(),
+        };
+        let (mut flags, mut labels) = (Vec::new(), Vec::new());
+        for m in conn.uid_fetch("1:*", &query).await? {
+            flags.extend(m.flags.map(|f| (m.uid, f)));
+            labels.extend(m.gmail_labels.map(|l| (m.uid, l)));
+        }
         let db = db.clone();
-        let changed =
-            blocking(move || sync_store::apply_flags(&mut *db.conn()?, folder_id, &updates))
-                .await?;
+        let changed = blocking(move || {
+            let mut conn = db.conn()?;
+            Ok(sync_store::apply_flags(&mut conn, folder_id, &flags)?
+                + sync_store::apply_labels(&mut conn, folder_id, &labels)?)
+        })
+        .await?;
         if changed > 0 {
             progress.mail_changed(0);
         }
@@ -283,7 +301,12 @@ async fn fetch_batch(
     } else {
         "BODY.PEEK[]".to_string()
     };
-    let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE {body})");
+    let gmail = if conn.caps.gmail {
+        "X-GM-THRID X-GM-LABELS "
+    } else {
+        ""
+    };
+    let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE {gmail}{body})");
     match conn.uid_fetch(&uid_set(uids), &items).await {
         // The server refused the batch, usually over one corrupt message: isolate it.
         Err(AppError::Protocol(_)) => {
@@ -310,6 +333,8 @@ fn to_incoming(m: FetchedMessage, partial: bool) -> Option<IncomingMessage> {
         flags: m.flags.unwrap_or_default(),
         size_bytes: i64::from(m.size.unwrap_or(body.len() as u32)),
         is_partial: partial,
+        gmail_thread_id: m.gmail_thread_id,
+        labels: m.gmail_labels.unwrap_or_default(),
         parsed: parse_message(&body, m.internal_date),
     })
 }

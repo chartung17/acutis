@@ -13,7 +13,7 @@ use rustls::pki_types::CertificateDer;
 use tempfile::TempDir;
 
 use super::engine::{self, Progress};
-use super::imap::{ImapAuth, ImapConnection};
+use super::imap::{MailAuth, ImapConnection};
 use super::net::{tls_config, Security, ServerConfig, TlsSettings};
 use super::*;
 use crate::credentials::MemoryStore;
@@ -64,6 +64,18 @@ fn run_openssl(dir: &Path, args: &[&str]) {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 }
 
+/// Writes a private CA (`ca.pem`) and a certificate for `localhost` (`tls.pem`, `tls.key`).
+pub fn make_certificate(base: &Path) {
+    // A private CA proves that certificates really are verified.
+    run_openssl(base, &["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Test CA"]);
+    run_openssl(base, &["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        "-keyout", "tls.key", "-out", "tls.csr", "-subj", "/CN=localhost"]);
+    std::fs::write(base.join("san"), "subjectAltName=DNS:localhost\n").unwrap();
+    run_openssl(base, &["x509", "-req", "-in", "tls.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+        "-CAcreateserial", "-out", "tls.pem", "-days", "2", "-extfile", "san"]);
+}
+
 impl Dovecot {
     /// Returns `None` if Dovecot isn't installed.
     pub fn start(extra_config: &str) -> Option<Self> {
@@ -81,15 +93,7 @@ impl Dovecot {
         for d in ["run", "mail"] {
             std::fs::create_dir(base.join(d)).unwrap();
         }
-        // A private CA proves that certificates really are verified.
-        run_openssl(base, &["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "2", "-subj", "/CN=Test CA"]);
-        run_openssl(base, &["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-            "-keyout", "tls.key", "-out", "tls.csr", "-subj", "/CN=localhost"]);
-        std::fs::write(base.join("san"), "subjectAltName=DNS:localhost\n").unwrap();
-        run_openssl(base, &["x509", "-req", "-in", "tls.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
-            "-CAcreateserial", "-out", "tls.pem", "-days", "2", "-extfile", "san"]);
-
+        make_certificate(base);
         let (user, group) = (output("id", &["-un"]), output("id", &["-gn"]));
         let (mut uid, mut gid) = (output("id", &["-u"]), output("id", &["-g"]));
         // Dovecot refuses to handle logins or mail as root, so use its own users in root
@@ -290,8 +294,8 @@ namespace inbox {{
     }
 }
 
-fn auth(password: &str) -> ImapAuth {
-    ImapAuth::Password {
+fn auth(password: &str) -> MailAuth {
+    MailAuth::Password {
         username: USER.to_string(),
         password: password.to_string(),
     }
@@ -487,6 +491,7 @@ fn manager(server: &Dovecot, env: &Env) -> Harness {
         env.search.clone(),
         Arc::new(MemoryStore::default()),
         server.tls.clone(),
+        None,
         Arc::new(move |e| {
             if matches!(e, SyncEvent::MailChanged { .. }) {
                 *counter.lock().unwrap() += 1;
@@ -497,7 +502,7 @@ fn manager(server: &Dovecot, env: &Env) -> Harness {
 }
 
 /// Polls until `check` passes.
-async fn eventually(what: &str, limit: Duration, mut check: impl FnMut() -> bool) {
+pub async fn eventually(what: &str, limit: Duration, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + limit;
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
@@ -612,7 +617,7 @@ impl Dovecot {
 }
 
 impl Env {
-    fn id(&self, subject: &str) -> i64 {
+    pub fn id(&self, subject: &str) -> i64 {
         self.text(&format!(
             "SELECT CAST(id AS TEXT) FROM messages WHERE subject = '{subject}'"
         ))
@@ -620,11 +625,11 @@ impl Env {
         .unwrap()
     }
 
-    fn mutate(&self, f: impl FnOnce(&mut rusqlite::Connection) -> AppResult<usize>) {
+    pub fn mutate(&self, f: impl FnOnce(&mut rusqlite::Connection) -> AppResult<usize>) {
         assert!(f(&mut self.db.conn().unwrap()).unwrap() > 0);
     }
 
-    fn pending(&self) -> String {
+    pub fn pending(&self) -> String {
         self.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_changes")
     }
 }
@@ -737,27 +742,30 @@ async fn refused_changes_are_undone_after_a_few_tries() {
     assert_eq!(server.on_server("INBOX"), "stuck");
 }
 
+pub fn tls_acceptor(dir: &Path) -> tokio_rustls::TlsAcceptor {
+    use rustls::pki_types::PrivateKeyDer;
+    let cert = CertificateDer::from_pem_file(dir.join("tls.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_file(dir.join("tls.key")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
 /// A minimal SMTP server that records what it receives.
-struct FakeSmtp {
-    port: u16,
-    received: Arc<Mutex<Vec<String>>>,
+pub struct FakeSmtp {
+    pub port: u16,
+    pub received: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeSmtp {
-    async fn start(dovecot: &Dovecot, implicit_tls: bool) -> Self {
-        use rustls::pki_types::PrivateKeyDer;
-        let dir = dovecot.dir.path();
-        let cert = CertificateDer::from_pem_file(dir.join("tls.pem")).unwrap();
-        let key = PrivateKeyDer::from_pem_file(dir.join("tls.key")).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    pub async fn start(certificates: &Path, implicit_tls: bool) -> Self {
+        let acceptor = tls_acceptor(certificates);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -813,7 +821,7 @@ impl FakeSmtp {
             let command = line.trim_end();
             let reply = if command.starts_with("EHLO") {
                 if secure {
-                    "250-test\r\n250 AUTH PLAIN".to_string()
+                    "250-test\r\n250 AUTH PLAIN XOAUTH2".to_string()
                 } else {
                     "250-test\r\n250 STARTTLS".to_string()
                 }
@@ -826,6 +834,15 @@ impl FakeSmtp {
                 let expected = base64::engine::general_purpose::STANDARD
                     .encode(format!("\0{USER}\0{PASSWORD}"));
                 if credentials == expected { "235 ok" } else { "535 no" }.to_string()
+            } else if let Some(credentials) = command.strip_prefix("AUTH XOAUTH2 ") {
+                assert!(secure, "credentials sent without encryption");
+                let decoded = base64::engine::general_purpose::STANDARD.decode(credentials);
+                if decoded.unwrap().ends_with(b"\x01auth=Bearer access-1\x01\x01") {
+                    "235 ok".to_string()
+                } else {
+                    // Like Gmail, which explains the refusal in a challenge.
+                    "334 eyJzdGF0dXMiOiI0MDAifQ==".to_string()
+                }
             } else if command.starts_with("RCPT") && command.contains("refused@") {
                 "550 no such user".to_string()
             } else if command == "DATA" {
@@ -852,7 +869,7 @@ impl FakeSmtp {
 }
 
 impl Env {
-    fn use_smtp(&self, port: u16, security: &str) {
+    pub fn use_smtp(&self, port: u16, security: &str) {
         self.db
             .conn()
             .unwrap()
@@ -864,7 +881,7 @@ impl Env {
             .unwrap();
     }
 
-    fn draft(&self, to: &str, subject: &str, reply_to: Option<i64>) -> i64 {
+    pub fn draft(&self, to: &str, subject: &str, reply_to: Option<i64>) -> i64 {
         queries::save_draft(
             &self.db.conn().unwrap(),
             &DraftInput {
@@ -900,7 +917,7 @@ async fn sends_mail_and_files_a_copy_in_sent() {
     eventually("first sync", limit, || env.subjects("Inbox") == "question").await;
 
     for (security, implicit) in [("tls", true), ("starttls", false)] {
-        let smtp = FakeSmtp::start(&server, implicit).await;
+        let smtp = FakeSmtp::start(server.dir.path(), implicit).await;
         env.use_smtp(smtp.port, security);
         let subject = format!("answer over {security}");
         let draft = env.draft("Sam <sam@example.com>", &subject, Some(env.id("question")));
@@ -955,7 +972,7 @@ async fn failed_sends_keep_the_draft() {
     let h = manager(&server, &env);
     let set_password = |p: &str| h.manager.set_password(USER, p.to_string());
     set_password(PASSWORD).await.unwrap();
-    let smtp = FakeSmtp::start(&server, true).await;
+    let smtp = FakeSmtp::start(server.dir.path(), true).await;
     env.use_smtp(smtp.port, "tls");
 
     let error = |id: i64| {

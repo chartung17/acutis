@@ -63,6 +63,41 @@ pub fn live_account_ids(conn: &Connection) -> AppResult<Vec<i64>> {
     Ok(ids)
 }
 
+/// Finds a real account by address, ignoring case.
+pub fn find_live_account(conn: &Connection, email: &str) -> AppResult<Option<AccountConfig>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {COLUMNS} FROM accounts WHERE LOWER(email) = LOWER(?1) AND is_demo = 0"),
+            [email],
+            map_row,
+        )
+        .optional()?)
+}
+
+/// Replaces how an existing account connects. Its mail is kept.
+pub fn update_connection(conn: &Connection, id: i64, account: &AccountConfig) -> AppResult<()> {
+    conn.execute(
+        "UPDATE accounts SET provider = ?2, username = ?3, imap_host = ?4, imap_port = ?5,
+                imap_security = ?6, smtp_host = ?7, smtp_port = ?8, smtp_security = ?9,
+                auth_type = ?10, updated_at = ?11
+         WHERE id = ?1",
+        params![
+            id,
+            account.provider,
+            account.username,
+            account.imap_host,
+            account.imap_port,
+            account.imap_security,
+            account.smtp_host,
+            account.smtp_port,
+            account.smtp_security,
+            account.auth_type,
+            chrono::Utc::now().timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
 /// Inserts an account and returns its id. `account.id` is ignored.
 pub fn insert_account(conn: &Connection, account: &AccountConfig) -> AppResult<i64> {
     let now = chrono::Utc::now().timestamp();

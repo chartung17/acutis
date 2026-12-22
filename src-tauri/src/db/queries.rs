@@ -100,7 +100,7 @@ pub fn list_folders(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec
         })
     };
 
-    let rows = if let Some(aid) = account_id {
+    let mut rows = if let Some(aid) = account_id {
         stmt.query_map([aid], map_row)?
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -108,7 +108,65 @@ pub fn list_folders(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec
             .collect::<Result<Vec<_>, _>>()?
     };
 
+    // Messages a Gmail folder shows because of their label.
+    let mut stmt = conn.prepare(
+        "SELECT f.id, COUNT(*), SUM(m.is_read = 0)
+         FROM folders f
+         JOIN message_labels ml ON ml.label = f.label
+         JOIN messages m ON m.id = ml.message_id AND m.account_id = f.account_id
+         JOIN folders home ON home.id = m.folder_id
+         WHERE m.is_deleted = 0 AND m.folder_id <> f.id AND home.role NOT IN ('trash', 'spam')
+         GROUP BY f.id",
+    )?;
+    let labelled: HashMap<i64, (i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<Result<_, _>>()?;
+    for folder in &mut rows {
+        if let Some((total, unread)) = labelled.get(&folder.id) {
+            folder.total_count += total;
+            folder.unread_count += unread;
+        }
+    }
+
     Ok(rows)
+}
+
+/// SQL condition for "message `m` is shown in this folder", where `matches` selects folders by
+/// their own columns, e.g. `id = ?1`. Gmail folders show the messages carrying their label in
+/// addition to the ones filed in them.
+fn in_folder_sql(matches: &str) -> String {
+    format!(
+        "(m.folder_id IN (SELECT id FROM folders WHERE {matches})
+          OR m.id IN (
+            SELECT ml.message_id
+            FROM (SELECT account_id, label FROM folders WHERE label IS NOT NULL AND {matches}) lf
+            JOIN message_labels ml ON ml.label = lf.label
+            JOIN messages lm ON lm.id = ml.message_id AND lm.account_id = lf.account_id
+            JOIN folders home ON home.id = lm.folder_id AND home.role NOT IN ('trash', 'spam')))"
+    )
+}
+
+/// Like `in_folder_sql` for `folders.{column} = ?{param}`, but keeps the plain, index-ordered
+/// condition when no such folder shows a label.
+fn folder_condition(
+    conn: &Connection,
+    column: &str,
+    param: usize,
+    value: &dyn ToSql,
+) -> AppResult<String> {
+    let shows_label = conn
+        .prepare_cached(&format!(
+            "SELECT 1 FROM folders WHERE {column} = ?1 AND label IS NOT NULL"
+        ))?
+        .exists([value])?;
+    let matches = format!("{column} = ?{param}");
+    Ok(if shows_label {
+        in_folder_sql(&matches)
+    } else if column == "id" {
+        format!("m.folder_id = ?{param}")
+    } else {
+        format!("m.folder_id IN (SELECT id FROM folders WHERE {matches})")
+    })
 }
 
 fn build_order_by(sort: &[SortKey], prefix: &str) -> String {
@@ -148,7 +206,7 @@ pub fn list_messages(conn: &Connection, query: &MessageListQuery) -> AppResult<M
 
     if let Some(fid) = query.folder_id {
         bind_values.push(Box::new(fid));
-        where_clauses.push(format!("m.folder_id = ?{}", bind_values.len()));
+        where_clauses.push(folder_condition(conn, "id", bind_values.len(), &fid)?);
     } else {
         if let Some(aid) = query.account_id {
             bind_values.push(Box::new(aid));
@@ -164,7 +222,7 @@ pub fn list_messages(conn: &Connection, query: &MessageListQuery) -> AppResult<M
                 }
                 other => {
                     bind_values.push(Box::new(other.to_string()));
-                    where_clauses.push(format!("f.role = ?{}", bind_values.len()));
+                    where_clauses.push(folder_condition(conn, "role", bind_values.len(), &other)?);
                 }
             }
         }
@@ -315,7 +373,7 @@ pub fn hydrate_search_results(
     }
     if let Some(fid) = filters.folder_id {
         base_binds.push(Box::new(fid));
-        base_where.push(format!("m.folder_id = ?{}", base_binds.len()));
+        base_where.push(folder_condition(conn, "id", base_binds.len(), &fid)?);
     }
     if let Some(is_read) = filters.is_read {
         base_binds.push(Box::new(if is_read { 1i64 } else { 0i64 }));
@@ -785,20 +843,21 @@ pub fn set_thread_read(
     let tx = conn.transaction()?;
     // A folder id wins over a role; with neither, the whole thread is updated.
     let ids: Vec<i64> = tx
-        .prepare_cached(
-            "UPDATE messages SET is_read = ?1
+        .prepare_cached(&format!(
+            "UPDATE messages AS m SET is_read = ?1
              WHERE account_id = ?2 AND thread_id = ?3 AND is_deleted = 0
                AND CASE
-                 WHEN ?4 IS NOT NULL THEN folder_id = ?4
+                 WHEN ?4 IS NOT NULL THEN {}
                  WHEN ?5 IS NULL THEN 1
                  WHEN ?5 = 'starred' THEN is_starred = 1
                  WHEN ?5 = 'all' THEN folder_id IN
                    (SELECT id FROM folders WHERE role NOT IN ('trash', 'spam'))
-                 ELSE folder_id IN
-                   (SELECT id FROM folders WHERE account_id = ?2 AND role = ?5)
+                 ELSE {}
                END
              RETURNING id",
-        )?
+            in_folder_sql("id = ?4"),
+            in_folder_sql("role = ?5")
+        ))?
         .query_map(
             params![is_read, account_id, thread_id, folder_id, folder_role],
             |r| r.get(0),

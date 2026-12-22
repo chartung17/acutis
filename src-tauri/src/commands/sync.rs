@@ -106,6 +106,32 @@ pub async fn add_account(state: State<'_, AppState>, account: NewAccount) -> App
     Ok(id)
 }
 
+/// Whether this build can offer "Sign in with Google".
+#[tauri::command]
+pub fn google_sign_in_available(state: State<'_, AppState>) -> bool {
+    state.sync().is_ok_and(|s| s.can_sign_in_with_google())
+}
+
+/// Opens Google's sign-in page in the system browser and waits for the user to finish. Adds the
+/// account, or renews the sign-in of `account_id`.
+#[tauri::command]
+pub async fn sign_in_with_google(
+    state: State<'_, AppState>,
+    account_id: Option<i64>,
+    display_name: String,
+) -> AppResult<i64> {
+    state
+        .sync()?
+        .sign_in_with_google(account_id, display_name, security::open_in_system_browser)
+        .await
+}
+
+#[tauri::command]
+pub fn cancel_google_sign_in(state: State<'_, AppState>) -> AppResult<()> {
+    state.sync()?.cancel_google_sign_in();
+    Ok(())
+}
+
 /// Replaces a rejected or changed password.
 #[tauri::command]
 pub async fn update_account_password(
@@ -120,7 +146,7 @@ pub async fn update_account_password(
         .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
     let password = normalize_password(&account.provider, &password);
     sync.test_sign_in(&account, &password).await?;
-    sync.set_password(&account.email, password).await?;
+    sync.use_password(&account, password).await?;
     sync.start(account_id);
     Ok(())
 }

@@ -8,6 +8,7 @@ import {
   primaryButtonClass,
   secondaryButtonClass,
 } from "./Dialog";
+import { GoogleSignIn, useGoogleAvailable } from "./GoogleSignIn";
 
 interface ManageAccountDialogProps {
   account: Account;
@@ -22,6 +23,7 @@ export function ManageAccountDialog({
   onClose,
   onRemoved,
 }: ManageAccountDialogProps) {
+  const googleAvailable = useGoogleAvailable();
   const [password, setPassword] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -50,10 +52,20 @@ export function ManageAccountDialog({
       <div className="space-y-4 text-xs">
         {status?.message && <ErrorNote>{status.message}</ErrorNote>}
 
+        {googleAvailable && account.provider === "gmail" && (
+          <GoogleSignIn
+            accountId={account.id}
+            displayName={account.displayName}
+            disabled={busy}
+            onSignedIn={onClose}
+          />
+        )}
         <form onSubmit={handlePassword} className="space-y-2">
           <label className="block">
             <span className="mb-1 block text-slate-500 dark:text-slate-400">
-              New password or app password
+              {account.authType === "oauth2"
+                ? "Or switch to an app password"
+                : "New password or app password"}
             </span>
             <input
               className={inputClass}
@@ -73,7 +85,7 @@ export function ManageAccountDialog({
           {confirmRemove ? (
             <div className="space-y-2">
               <p>
-                Remove this account? Its mail, drafts and saved password are
+                Remove this account? Its mail, drafts and saved sign-in are
                 deleted from this computer. Mail on the server is not affected.
               </p>
               <div className="flex gap-2">

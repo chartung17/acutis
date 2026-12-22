@@ -81,6 +81,7 @@ fn start_sync(
         search.clone(),
         Arc::new(KeychainStore),
         sync::net::TlsSettings::new(Vec::new())?,
+        sync::oauth::GoogleClient::configured(),
         events,
     );
     manager.start_all()?;
@@ -144,6 +145,9 @@ pub fn run() {
             commands::security::open_external_url,
             commands::sync::suggest_server_settings,
             commands::sync::add_account,
+            commands::sync::google_sign_in_available,
+            commands::sync::sign_in_with_google,
+            commands::sync::cancel_google_sign_in,
             commands::sync::update_account_password,
             commands::sync::remove_account,
             commands::sync::remove_demo_data,

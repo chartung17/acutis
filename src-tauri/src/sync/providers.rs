@@ -20,6 +20,24 @@ pub struct ServerSettings {
 const APP_PASSWORD: &str =
     "This provider needs an app password. Create one in your account's security settings.";
 
+/// Gmail's servers, which also handle custom domains hosted by Google.
+pub fn gmail() -> ServerSettings {
+    ServerSettings {
+        provider: "gmail".to_string(),
+        imap_host: "imap.gmail.com".to_string(),
+        imap_port: 993,
+        imap_security: "tls".to_string(),
+        smtp_host: "smtp.gmail.com".to_string(),
+        smtp_port: 465,
+        smtp_security: "tls".to_string(),
+        is_known: true,
+        hint: Some(
+            "Gmail needs an app password, which requires 2-Step Verification. Create one at myaccount.google.com/apppasswords."
+                .to_string(),
+        ),
+    }
+}
+
 /// Suggests settings for an address. Works offline: the address is never sent anywhere.
 pub fn suggest(email: &str) -> Option<ServerSettings> {
     let (local, domain) = email.trim().rsplit_once('@')?;
@@ -43,13 +61,7 @@ pub fn suggest(email: &str) -> Option<ServerSettings> {
     };
 
     match domain.as_str() {
-        "gmail.com" | "googlemail.com" => known(
-            "gmail",
-            "imap.gmail.com",
-            "smtp.gmail.com",
-            465,
-            Some("Gmail needs an app password, which requires 2-Step Verification. Create one at myaccount.google.com/apppasswords."),
-        ),
+        "gmail.com" | "googlemail.com" => Some(gmail()),
         "fastmail.com" | "fastmail.fm" => known(
             "imap",
             "imap.fastmail.com",

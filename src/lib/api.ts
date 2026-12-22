@@ -110,6 +110,14 @@ export const api = {
   addAccount: (account: NewAccount) =>
     invoke<number>("add_account", { account }),
 
+  googleSignInAvailable: () => invoke<boolean>("google_sign_in_available"),
+
+  /** Resolves once the user has finished in their browser. */
+  signInWithGoogle: (accountId: number | null, displayName: string) =>
+    invoke<number>("sign_in_with_google", { accountId, displayName }),
+
+  cancelGoogleSignIn: () => invoke<void>("cancel_google_sign_in"),
+
   updateAccountPassword: (accountId: number, password: string) =>
     invoke<void>("update_account_password", { accountId, password }),
 

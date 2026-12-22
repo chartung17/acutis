@@ -5,6 +5,7 @@
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
+use super::sync_store::{place_message, INBOX_LABEL};
 use crate::error::AppResult;
 
 /// After this many refusals by the server, the local change is undone.
@@ -31,6 +32,8 @@ pub struct PendingChange {
     pub is_deleted: bool,
     pub read_changed: bool,
     pub star_changed: bool,
+    /// Archived in Gmail, where that only means taking the inbox label off.
+    pub leaves_inbox: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -89,15 +92,21 @@ pub fn load(
     include_refused: bool,
 ) -> AppResult<Vec<PendingChange>> {
     let mut stmt = conn.prepare(
-        "SELECT p.message_id, p.revision, m.imap_uid, m.remote_folder_id, m.folder_id,
-                m.is_read, m.is_starred, m.is_deleted, p.read_changed, p.star_changed
-         FROM pending_changes p JOIN messages m ON m.id = p.message_id
+        "SELECT p.message_id, p.revision, m.imap_uid, m.remote_folder_id,
+                -- A label view isn't a place messages can be moved to.
+                CASE WHEN f.is_synced THEN m.folder_id ELSE m.remote_folder_id END,
+                m.is_read, m.is_starred, m.is_deleted, p.read_changed, p.star_changed,
+                m.folder_id = m.remote_folder_id AND f.role = 'archive' AND EXISTS
+                    (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id AND ml.label = ?3)
+         FROM pending_changes p
+         JOIN messages m ON m.id = p.message_id
+         JOIN folders f ON f.id = m.folder_id
          WHERE p.account_id = ?1 AND m.imap_uid IS NOT NULL AND m.remote_folder_id IS NOT NULL
            AND (?2 OR p.attempts = 0)
          ORDER BY m.remote_folder_id, m.imap_uid",
     )?;
     let rows = stmt
-        .query_map(params![account_id, include_refused], |r| {
+        .query_map(params![account_id, include_refused, INBOX_LABEL], |r| {
             Ok(PendingChange {
                 message_id: r.get(0)?,
                 revision: r.get(1)?,
@@ -109,6 +118,7 @@ pub fn load(
                 is_deleted: r.get(7)?,
                 read_changed: r.get(8)?,
                 star_changed: r.get(9)?,
+                leaves_inbox: r.get(10)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -151,6 +161,10 @@ fn finish_in(conn: &Connection, changes: &[PendingChange]) -> AppResult<()> {
         .prepare_cached("DELETE FROM pending_changes WHERE message_id = ?1 AND revision = ?2")?;
     for c in changes {
         stmt.execute(params![c.message_id, c.revision])?;
+        if c.leaves_inbox {
+            conn.prepare_cached("DELETE FROM message_labels WHERE message_id = ?1 AND label = ?2")?
+                .execute(params![c.message_id, INBOX_LABEL])?;
+        }
     }
     Ok(())
 }
@@ -219,10 +233,7 @@ pub fn refuse(conn: &mut Connection, changes: &[PendingChange]) -> AppResult<usi
             .prepare_cached("DELETE FROM pending_changes WHERE message_id = ?1 AND attempts >= ?2")?
             .execute(params![c.message_id, MAX_ATTEMPTS])?;
         if given_up > 0 {
-            tx.prepare_cached(
-                "UPDATE messages SET folder_id = remote_folder_id, is_deleted = 0 WHERE id = ?1",
-            )?
-            .execute([c.message_id])?;
+            place_message(&tx, c.message_id)?;
             // Without a saved state, the next sync re-reads every flag in the folder.
             tx.prepare_cached("UPDATE folders SET highest_modseq = NULL WHERE id = ?1")?
                 .execute([c.source_folder])?;

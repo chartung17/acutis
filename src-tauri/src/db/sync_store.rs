@@ -14,7 +14,8 @@ use crate::sync::mime::ParsedMessage;
 pub struct SyncFolder {
     pub id: i64,
     pub path: String,
-    pub role: String,
+    /// The folder new mail arrives in: the inbox, or Gmail's All Mail.
+    pub is_primary: bool,
     pub uid_validity: Option<u32>,
     pub highest_modseq: Option<u64>,
     /// `UIDNEXT - 1` at the end of the last complete sync.
@@ -30,7 +31,14 @@ pub struct IncomingMessage {
     pub size_bytes: i64,
     pub is_partial: bool,
     pub parsed: ParsedMessage,
+    /// Gmail's own conversation id.
+    pub gmail_thread_id: Option<u64>,
+    pub labels: Vec<String>,
 }
+
+pub const INBOX_LABEL: &str = "\\Inbox";
+/// Gmail's documentation and its server may not agree on the name.
+const DRAFT_LABELS: [&str; 2] = ["\\Draft", "\\Drafts"];
 
 /// Where a message lives on the server.
 #[derive(Debug, Clone)]
@@ -73,40 +81,64 @@ pub fn reconcile_folders(
     }
     for plan in plans {
         tx.execute(
-            "INSERT INTO folders (account_id, name, imap_path, role, exists_remote)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO folders (account_id, name, imap_path, role, exists_remote, label, is_synced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(account_id, imap_path) DO UPDATE SET
-                name = excluded.name, role = excluded.role, exists_remote = excluded.exists_remote",
-            params![account_id, plan.name, plan.path, plan.role, plan.exists_remote],
+                name = excluded.name, role = excluded.role, exists_remote = excluded.exists_remote,
+                label = excluded.label, is_synced = excluded.is_synced",
+            params![
+                account_id,
+                plan.name,
+                plan.path,
+                plan.role,
+                plan.exists_remote,
+                plan.label,
+                plan.is_synced
+            ],
         )?;
     }
+    // Folders that used to be downloaded but are label views now: their mail comes from All Mail.
+    tx.execute(
+        "DELETE FROM messages WHERE remote_folder_id IN
+            (SELECT id FROM folders WHERE account_id = ?1 AND is_synced = 0)",
+        [account_id],
+    )?;
+    tx.execute(
+        "UPDATE folders SET uid_validity = NULL, highest_modseq = NULL, last_uid = 0,
+                remote_exists_count = NULL
+         WHERE account_id = ?1 AND is_synced = 0",
+        [account_id],
+    )?;
     tx.commit()?;
     Ok(())
 }
 
-/// Folders to download, inbox first. Drafts are local-only, so the server's are left alone.
+/// Folders to download, the one receiving new mail first. Drafts are local-only, so the server's are left alone.
 pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<SyncFolder>> {
     let mut stmt = conn.prepare(
-        "SELECT id, imap_path, role, uid_validity, highest_modseq, last_uid, remote_exists_count
+        "SELECT id, imap_path, uid_validity, highest_modseq, last_uid, remote_exists_count
          FROM folders
-         WHERE account_id = ?1 AND exists_remote = 1 AND role <> 'drafts'
+         WHERE account_id = ?1 AND exists_remote = 1 AND is_synced = 1 AND role <> 'drafts'
          ORDER BY CASE role
             WHEN 'inbox' THEN 0 WHEN 'sent' THEN 1 WHEN 'archive' THEN 2
             WHEN 'custom' THEN 3 ELSE 4 END, id",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([account_id], |r| {
             Ok(SyncFolder {
                 id: r.get(0)?,
                 path: r.get(1)?,
-                role: r.get(2)?,
-                uid_validity: r.get(3)?,
-                highest_modseq: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                last_uid: r.get(5)?,
-                remote_exists: r.get(6)?,
+                is_primary: false,
+                uid_validity: r.get(2)?,
+                highest_modseq: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                last_uid: r.get(4)?,
+                remote_exists: r.get(5)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(first) = rows.first_mut() {
+        first.is_primary = true;
+    }
     Ok(rows)
 }
 
@@ -181,6 +213,79 @@ pub fn apply_flags(
     Ok(changed)
 }
 
+/// Applies Gmail labels from the server and shows each message where they say it belongs. Returns
+/// how many messages actually changed.
+pub fn apply_labels(
+    conn: &mut Connection,
+    folder_id: i64,
+    updates: &[(u32, Vec<String>)],
+) -> AppResult<usize> {
+    let mut changed = 0;
+    for chunk in updates.chunks(500) {
+        let tx = immediate(conn)?;
+        for (uid, labels) in chunk {
+            let id: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT id FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2
+                       -- As with flags, local changes win until they are pushed.
+                       AND NOT EXISTS
+                         (SELECT 1 FROM pending_changes p WHERE p.message_id = messages.id)",
+                )?
+                .query_row(params![folder_id, uid], |r| r.get(0))
+                .optional()?;
+            if let Some(id) = id {
+                if set_labels(&tx, id, labels)? {
+                    place_message(&tx, id)?;
+                    changed += 1;
+                }
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(changed)
+}
+
+/// Returns whether anything changed.
+fn set_labels(conn: &Connection, message_id: i64, labels: &[String]) -> AppResult<bool> {
+    let current: HashSet<String> = conn
+        .prepare_cached("SELECT label FROM message_labels WHERE message_id = ?1")?
+        .query_map([message_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let wanted: HashSet<String> = labels.iter().cloned().collect();
+    if current == wanted {
+        return Ok(false);
+    }
+    for label in current.difference(&wanted) {
+        conn.prepare_cached("DELETE FROM message_labels WHERE message_id = ?1 AND label = ?2")?
+            .execute(params![message_id, label])?;
+    }
+    for label in wanted.difference(&current) {
+        conn.prepare_cached("INSERT INTO message_labels (message_id, label) VALUES (?1, ?2)")?
+            .execute(params![message_id, label])?;
+    }
+    Ok(true)
+}
+
+/// Shows a message in the folder it has on the server. A message in Gmail's All Mail is shown in
+/// the inbox or in Sent if it is labelled so.
+pub fn place_message(conn: &Connection, message_id: i64) -> AppResult<()> {
+    conn.prepare_cached(
+        "UPDATE messages SET is_deleted = 0, folder_id = COALESCE(
+            (SELECT f.id
+             FROM folders f
+             JOIN folders home ON home.id = messages.remote_folder_id AND home.role = 'archive'
+             JOIN message_labels ml ON ml.message_id = messages.id
+             WHERE f.account_id = messages.account_id AND f.is_synced = 0
+               AND ((f.role = 'inbox' AND ml.label = ?2) OR (f.role = 'sent' AND ml.label = f.label))
+             ORDER BY f.role = 'inbox' DESC
+             LIMIT 1),
+            remote_folder_id)
+         WHERE id = ?1 AND remote_folder_id IS NOT NULL",
+    )?
+    .execute(params![message_id, INBOX_LABEL])?;
+    Ok(())
+}
+
 /// Records that the folder fully matches the server as of this state.
 pub fn save_folder_state(
     conn: &mut Connection,
@@ -223,6 +328,10 @@ pub fn insert_messages(
     let now = chrono::Utc::now().timestamp();
     let mut inserted = 0;
     for m in messages {
+        // Drafts aren't synced.
+        if m.labels.iter().any(|l| DRAFT_LABELS.contains(&l.as_str())) {
+            continue;
+        }
         let known = tx
             .prepare_cached("SELECT 1 FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2")?
             .exists(params![folder_id, m.uid])?;
@@ -245,7 +354,10 @@ pub fn insert_messages(
             continue;
         }
         let id = next_message_id(&tx)?;
-        let thread_id = resolve_thread(&tx, account_id, id, p)?;
+        let thread_id = match m.gmail_thread_id {
+            Some(thread) => format!("gm-{thread}"),
+            None => resolve_thread(&tx, account_id, id, p)?,
+        };
         tx.prepare_cached(
             "INSERT INTO messages (
                 id, account_id, folder_id, remote_folder_id, imap_uid, message_id_header,
@@ -282,6 +394,9 @@ pub fn insert_messages(
             p.reply_to
         ])?;
         insert_attachments(&tx, id, p)?;
+        if set_labels(&tx, id, &m.labels)? {
+            place_message(&tx, id)?;
+        }
         inserted += 1;
     }
     tx.commit()?;
@@ -453,6 +568,8 @@ pub(crate) mod tests {
             name: path.to_string(),
             role: role.to_string(),
             exists_remote: true,
+            label: None,
+            is_synced: true,
         }
     }
 
@@ -473,6 +590,8 @@ pub(crate) mod tests {
             flags: MessageFlags::default(),
             size_bytes: 10,
             is_partial: false,
+            gmail_thread_id: None,
+            labels: Vec::new(),
             parsed: ParsedMessage {
                 message_id: Some(id.to_string()),
                 in_reply_to: reply_to.map(str::to_string),

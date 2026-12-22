@@ -20,6 +20,11 @@ pub fn password_key(email: &str) -> String {
     format!("password:{}", email.trim().to_lowercase())
 }
 
+/// Keychain entry name for a Google account's refresh token.
+pub fn oauth_key(email: &str) -> String {
+    format!("oauth:{}", email.trim().to_lowercase())
+}
+
 pub struct KeychainStore;
 
 fn keychain_error(err: keyring::Error) -> AppError {

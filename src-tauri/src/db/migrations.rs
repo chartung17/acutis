@@ -75,6 +75,14 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX idx_draft_attachments_draft ON draft_attachments(draft_id);
     ",
+    // 3: Gmail. Its folders are labels on messages that are stored once, in All Mail.
+    "
+    -- The Gmail label whose messages this folder shows besides those with this `folder_id`.
+    ALTER TABLE folders ADD COLUMN label TEXT;
+    -- 0 = a view of messages that are downloaded from another folder.
+    ALTER TABLE folders ADD COLUMN is_synced INTEGER NOT NULL DEFAULT 1;
+    CREATE INDEX idx_message_labels_label ON message_labels(label, message_id);
+    ",
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {
