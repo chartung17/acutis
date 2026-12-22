@@ -314,6 +314,8 @@ export function ComposerTab({
       do {
         queued = filesQueueRef.current;
         await queued;
+        // More files can be added while this saves.
+        await drainPendingSaves();
       } while (queued !== filesQueueRef.current);
       if (filesFailedRef.current) return false;
       if (sendingRef.current) return false;
