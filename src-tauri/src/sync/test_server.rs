@@ -545,6 +545,32 @@ async fn background_sync_pushes_new_mail_and_recovers_from_disconnects() {
     })
     .await;
 
+    // A rejected password isn't tried again behind the user's back.
+    h.manager
+        .set_password(USER, "outdated".to_string())
+        .await
+        .unwrap();
+    let id: i64 = env
+        .text("SELECT CAST(id AS TEXT) FROM messages WHERE subject = 'first'")
+        .parse()
+        .unwrap();
+    let error = h.manager.fetch_raw(id).await.unwrap_err();
+    assert!(matches!(error, AppError::Auth(_)), "{error}");
+    assert_eq!(state(), Some(SyncState::AuthError));
+    let current = accounts::get_live_account(&env.db.conn().unwrap(), env.account_id);
+    let current = current.unwrap().unwrap();
+    let mut replaced = current.clone();
+    replaced.imap_host = "elsewhere.example.com".to_string();
+    let error = h.manager.replace_password(replaced, PASSWORD.to_string()).await;
+    assert!(matches!(error, Err(AppError::NotFound(_))));
+    let error = h.manager.fetch_raw(id).await.unwrap_err().to_string();
+    assert!(error.contains("account's settings"), "{error}");
+    h.manager
+        .replace_password(current, PASSWORD.to_string())
+        .await
+        .unwrap();
+    eventually("signed in again", limit, || state() == Some(SyncState::Idle)).await;
+
     // Removing the account removes its mail from SQLite and from the search index.
     drain_all_pending(&env.db, &env.search).unwrap();
     assert_eq!(env.search.reader.searcher().num_docs(), 3);

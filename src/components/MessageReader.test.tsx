@@ -100,9 +100,9 @@ describe("MessageReader", () => {
     expect(onChangeThemeOverride).toHaveBeenCalledWith("light");
   });
 
-  const renderReader = () =>
-    render(
+  const reader = (refreshKey = 0) => (
       <MessageReader
+        refreshKey={refreshKey}
         messageId={7}
         accountId={1}
         threadId="thr-1-7"
@@ -116,7 +116,29 @@ describe("MessageReader", () => {
         onArchive={vi.fn()}
         onDelete={vi.fn()}
       />
+  );
+  const renderReader = () => render(reader());
+
+  it("shows mail synced while it is open and keeps a flag changed during a download", async () => {
+    const partial = { ...sampleMessage, bodyHtml: null, bodyText: "Start", isPartial: true };
+    const full = { ...partial, bodyText: "The whole text", isPartial: false };
+    let finish: (m: MessageDetail) => void = () => {};
+    vi.spyOn(api, "getMessageDetail")
+      .mockResolvedValueOnce(partial)
+      .mockResolvedValueOnce({ ...full, bodyText: "Synced again", isStarred: true });
+    vi.spyOn(api, "loadFullMessage").mockReturnValueOnce(
+      new Promise((resolve) => (finish = resolve))
     );
+
+    const view = renderReader();
+    fireEvent.click(await screen.findByTitle("Star"));
+    finish(full);
+    expect(await screen.findByText("The whole text")).toBeInTheDocument();
+    expect(screen.getByTitle("Unstar")).toBeInTheDocument();
+
+    view.rerender(reader(1));
+    expect(await screen.findByText("Synced again")).toBeInTheDocument();
+  });
 
   it("downloads the rest of a partially synced message when it is opened", async () => {
     const partial = {
@@ -148,7 +170,9 @@ describe("MessageReader", () => {
     fireEvent.click(await screen.findByText("invoice.exe"));
     expect(save).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
-    expect(save).toHaveBeenCalledWith(1);
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 1, messageId: 7, filename: "invoice.exe" })
+    );
     expect(
       await screen.findByText(/Couldn't save invoice.exe: Connection problem/)
     ).toBeInTheDocument();

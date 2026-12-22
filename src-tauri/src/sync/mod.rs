@@ -111,8 +111,13 @@ struct Inner {
     db: Database,
     search: SearchEngine,
     secrets: Arc<dyn SecretStore>,
+    /// Held while an account row and its keychain entry are read or changed together, so a
+    /// password is never paired with another account's server.
+    accounts_lock: Mutex<()>,
     tls: TlsSettings,
     events: EventSink,
+    /// Serializes sign-ins made outside the background tasks.
+    foreground: tokio::sync::Mutex<()>,
     /// Drafts being sent right now, so none can be sent twice.
     sending: Mutex<HashSet<i64>>,
     runners: Mutex<HashMap<i64, Runner>>,
@@ -137,9 +142,11 @@ impl SyncManager {
                 db,
                 search,
                 secrets,
+                accounts_lock: Mutex::new(()),
                 tls,
                 events,
                 sending: Mutex::new(HashSet::new()),
+                foreground: tokio::sync::Mutex::new(()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
             }),
@@ -157,6 +164,11 @@ impl SyncManager {
 
     /// Starts, or restarts, one account.
     pub fn start(&self, account_id: i64) {
+        self.spawn_runner(account_id, None);
+    }
+
+    /// With `rejected`, the account waits for the user instead of signing in.
+    fn spawn_runner(&self, account_id: i64, rejected: Option<AppError>) {
         let wake = Arc::new(Wake::default());
         let inner = self.inner.clone();
         let task_wake = wake.clone();
@@ -164,7 +176,16 @@ impl SyncManager {
         if let Some(old) = runners.remove(&account_id) {
             old.task.abort();
         }
+        let paused = rejected.is_some();
+        if let Some(err) = rejected {
+            let message = Some(err.to_string());
+            self.inner
+                .set_state(account_id, SyncState::AuthError, message);
+        }
         let task = tauri::async_runtime::spawn(async move {
+            if paused {
+                task_wake.sync_requested().await;
+            }
             run_account(inner, account_id, task_wake).await;
         });
         runners.insert(account_id, Runner { wake, task });
@@ -225,23 +246,67 @@ impl SyncManager {
         smtp::test(&self.inner.smtp(account, password)?).await
     }
 
+    #[cfg(test)]
     pub async fn set_password(&self, email: &str, password: String) -> AppResult<()> {
-        let secrets = self.inner.secrets.clone();
-        let key = password_key(email);
-        blocking(move || secrets.set(&key, &password)).await
+        self.inner.secrets.set(&password_key(email), &password)
+    }
+
+    /// Saves an account whose sign-in has been tested, and starts syncing it.
+    pub async fn add_account(&self, account: AccountConfig, password: String) -> AppResult<i64> {
+        let inner = self.inner.clone();
+        let id = blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            let conn = inner.db.conn()?;
+            let id = accounts::insert_account(&conn, &account)?;
+            if let Err(e) = inner.secrets.set(&password_key(&account.email), &password) {
+                accounts::delete_account(&conn, id)?;
+                return Err(e);
+            }
+            Ok(id)
+        })
+        .await?;
+        self.start(id);
+        Ok(id)
+    }
+
+    /// Saves a new password that has been tested against exactly this account.
+    pub async fn replace_password(
+        &self,
+        account: AccountConfig,
+        password: String,
+    ) -> AppResult<()> {
+        let id = account.id;
+        let inner = self.inner.clone();
+        blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            inner.check_unchanged(&account)?;
+            inner.secrets.set(&password_key(&account.email), &password)
+        })
+        .await?;
+        self.start(id);
+        Ok(())
     }
 
     /// Stops syncing an account and deletes its local mail and saved password.
     pub async fn remove_account(&self, account_id: i64) -> AppResult<()> {
         self.stop(account_id);
         let inner = self.inner.clone();
-        blocking(move || {
-            let email = accounts::delete_account(&*inner.db.conn()?, account_id)?
+        let result = blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            let conn = inner.db.conn()?;
+            let account = accounts::get_live_account(&conn, account_id)?
                 .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
+            // The password goes first: if the keychain fails, removal can be tried again.
+            inner.secrets.delete(&password_key(&account.email))?;
+            accounts::delete_account(&conn, account_id)?;
             inner.search.notify_indexer();
-            inner.secrets.delete(&password_key(&email))
+            Ok(())
         })
-        .await
+        .await;
+        if result.is_err() {
+            self.start(account_id);
+        }
+        result
     }
 
     /// Sends a draft. On success the draft is gone and a copy is on its way to the Sent folder;
@@ -280,6 +345,7 @@ impl SyncManager {
         })
         .await?;
 
+        self.inner.check_sign_in(account.id)?;
         let password = self.inner.password(&account).await?;
         let transport = self.inner.smtp(&account, &password)?;
         // Gmail files sent mail itself.
@@ -307,7 +373,18 @@ impl SyncManager {
         })
         .await?;
 
-        let mut conn = self.inner.connect(&account).await?;
+        let mut conn = {
+            // One at a time, so a rejected password isn't tried again by the next in line.
+            let _turn = self.inner.foreground.lock().await;
+            self.inner.check_sign_in(account.id)?;
+            match self.inner.connect(&account).await {
+                Err(AppError::Auth(e)) => {
+                    self.spawn_runner(account.id, Some(AppError::Auth(e.clone())));
+                    return Err(AppError::Auth(e));
+                }
+                other => other?,
+            }
+        };
         let mailbox = conn.examine(&location.folder_path).await?;
         if mailbox.uid_validity != location.uid_validity {
             return Err(AppError::NotFound(
@@ -348,10 +425,26 @@ pub fn imap_server(account: &AccountConfig) -> AppResult<ServerConfig> {
 }
 
 impl Inner {
-    async fn password(&self, account: &AccountConfig) -> AppResult<String> {
-        let secrets = self.secrets.clone();
-        let key = password_key(&account.email);
-        blocking(move || secrets.get(&key)).await?.ok_or_else(|| {
+    /// Fails if the account was removed or replaced since `account` was loaded. Call with
+    /// `accounts_lock` held.
+    fn check_unchanged(&self, account: &AccountConfig) -> AppResult<()> {
+        let current = accounts::get_live_account(&*self.db.conn()?, account.id)?;
+        if current.as_ref() == Some(account) {
+            Ok(())
+        } else {
+            Err(AppError::NotFound("this account was changed or removed".to_string()))
+        }
+    }
+
+    async fn password(self: &Arc<Self>, account: &AccountConfig) -> AppResult<String> {
+        let (inner, account) = (self.clone(), account.clone());
+        blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            inner.check_unchanged(&account)?;
+            inner.secrets.get(&password_key(&account.email))
+        })
+        .await?
+        .ok_or_else(|| {
             AppError::Auth("no password is saved for this account. Enter it again".to_string())
         })
     }
@@ -365,7 +458,18 @@ impl Inner {
         smtp::transport(&server, &self.tls.extra_roots, &account.username, password)
     }
 
-    async fn connect(&self, account: &AccountConfig) -> AppResult<ImapConnection> {
+    /// Fails if the account's last sign-in was rejected: repeating it could lock the account.
+    fn check_sign_in(&self, account_id: i64) -> AppResult<()> {
+        let statuses = self.statuses.lock().unwrap();
+        match statuses.get(&account_id) {
+            Some(s) if s.state == SyncState::AuthError => Err(AppError::Auth(
+                "signing in failed earlier. Check the account's settings".to_string(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    async fn connect(self: &Arc<Self>, account: &AccountConfig) -> AppResult<ImapConnection> {
         let password = self.password(account).await?;
         let auth = ImapAuth::Password {
             username: account.username.clone(),
@@ -458,7 +562,7 @@ enum SessionEnd {
 
 /// Runs one connection until it fails.
 async fn run_session(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     account_id: i64,
     wake: &Wake,
     failures: &mut u32,
@@ -551,7 +655,9 @@ async fn wait_for_changes(
 
     // IDLE only reports what happens after it starts, so check for mail that slipped in since.
     let mailbox = conn.select(&inbox.path).await?;
-    let changed = inbox.remote_exists != Some(mailbox.exists)
+    let changed = inbox
+        .remote_exists
+        .is_some_and(|known| known != mailbox.exists)
         || mailbox.uid_next.is_some_and(|n| n != inbox.last_uid + 1);
     // Never skip twice in a row, in case a server reports inconsistent numbers.
     if changed && !skipped_last_wait {
@@ -613,7 +719,10 @@ async fn clock_jump() {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::credentials::MemoryStore;
 
     #[test]
     fn backoff_grows_and_is_capped() {
@@ -623,5 +732,72 @@ mod tests {
         for n in [10, 50, u32::MAX] {
             assert!(backoff(n) <= BACKOFF_MAX.mul_f64(1.25));
         }
+    }
+
+    /// A keychain that can be locked, which makes deletion fail.
+    #[derive(Default)]
+    struct LockableStore {
+        store: MemoryStore,
+        locked: AtomicBool,
+    }
+
+    impl SecretStore for LockableStore {
+        fn set(&self, key: &str, secret: &str) -> AppResult<()> {
+            self.store.set(key, secret)
+        }
+        fn get(&self, key: &str) -> AppResult<Option<String>> {
+            self.store.get(key)
+        }
+        fn delete(&self, key: &str) -> AppResult<()> {
+            if self.locked.load(Ordering::Relaxed) {
+                return Err(AppError::Keychain("locked".to_string()));
+            }
+            self.store.delete(key)
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_can_be_retried_when_the_keychain_fails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        let secrets = Arc::new(LockableStore::default());
+        let manager = SyncManager::new(
+            db.clone(),
+            SearchEngine::open(&dir.path().join("index")).unwrap(),
+            secrets.clone(),
+            net::TlsSettings::new(Vec::new()).unwrap(),
+            Arc::new(|_| {}),
+        );
+        let account = AccountConfig {
+            id: 0,
+            email: "me@example.com".to_string(),
+            display_name: "Me".to_string(),
+            provider: "imap".to_string(),
+            username: "me".to_string(),
+            imap_host: "127.0.0.1".to_string(),
+            imap_port: 1,
+            imap_security: "tls".to_string(),
+            smtp_host: "127.0.0.1".to_string(),
+            smtp_port: 1,
+            smtp_security: "tls".to_string(),
+            auth_type: "password".to_string(),
+        };
+        let id = manager
+            .add_account(account, "secret".to_string())
+            .await
+            .unwrap();
+        let exists = || {
+            accounts::get_live_account(&db.conn().unwrap(), id)
+                .unwrap()
+                .is_some()
+        };
+
+        secrets.locked.store(true, Ordering::Relaxed);
+        assert!(manager.remove_account(id).await.is_err());
+        assert!(exists());
+        secrets.locked.store(false, Ordering::Relaxed);
+        manager.remove_account(id).await.unwrap();
+        assert!(!exists());
+        assert_eq!(secrets.get(&password_key("me@example.com")).unwrap(), None);
     }
 }

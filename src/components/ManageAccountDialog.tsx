@@ -61,7 +61,10 @@ export function ManageAccountDialog({
               autoComplete="off"
               required
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                setError(null);
+              }}
             />
           </label>
           <button type="submit" disabled={busy} className={primaryButtonClass}>

@@ -195,6 +195,39 @@ mod tests {
     }
 
     #[test]
+    fn sample_data_leaves_live_accounts_and_deleted_ids_alone() {
+        let (_dir, db, search) = setup_test_env(20);
+        let mut conn = db.conn().unwrap();
+        let max = |conn: &rusqlite::Connection, column: &str| -> i64 {
+            let sql = format!("SELECT {column}(id) FROM messages");
+            conn.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        let last = max(&conn, "MAX");
+        // The user removes the samples and adds a real account with a sample's address.
+        conn.execute("DELETE FROM accounts", []).unwrap();
+        conn.execute(
+            "INSERT INTO accounts (email, display_name, provider, imap_host, imap_port,
+                smtp_host, smtp_port, auth_type, is_enabled, is_demo, created_at, updated_at)
+             VALUES ('alex@acutis.dev', 'Me', 'imap', 'h', 993, 'h', 465, 'password', 1, 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        seed::seed_messages(&mut conn, 20).unwrap();
+        assert!(max(&conn, "MIN") > last, "ids were reused");
+        let in_live_account: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages m JOIN accounts a ON a.id = m.account_id
+                 WHERE a.is_demo = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(in_live_account, 0);
+        drop(conn);
+        assert_eq!(drain_all_pending(&db, &search).unwrap(), 20);
+    }
+
+    #[test]
     fn fuzzy_search_and_two_step_mutable_filtering() {
         let (_dir, db, search) = setup_test_env(300);
 
