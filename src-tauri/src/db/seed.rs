@@ -1,6 +1,6 @@
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::error::AppResult;
 
@@ -188,8 +188,10 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
         return Ok(0);
     }
 
+    // Taken before reading the last id, so a sync can't use the same ids meanwhile.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Ids of deleted messages may still be queued for removal from the search index.
-    let existing_max: i64 = conn.query_row(
+    let existing_max: i64 = tx.query_row(
         "SELECT MAX((SELECT COALESCE(MAX(id), 0) FROM messages), last_id) FROM message_id_seq",
         [],
         |r| r.get(0),
@@ -197,7 +199,6 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
     let now = chrono::Utc::now().timestamp();
     let mut rng = StdRng::seed_from_u64(42 + existing_max as u64);
 
-    let tx = conn.transaction()?;
     {
         let mut insert_msg = tx.prepare_cached(
             "INSERT INTO messages (
