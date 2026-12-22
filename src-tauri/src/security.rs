@@ -189,7 +189,6 @@ pub fn open_in_system_browser(raw_url: &str) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
     #[test]
     fn sanitizes_traversal_and_reserved_attachment_names() {
@@ -233,6 +232,7 @@ mod tests {
     #[test]
     fn enforces_0700_dir_and_0600_file_permissions() {
         use std::os::unix::fs::PermissionsExt;
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
         let private_dir = tmp.path().join("private_data");

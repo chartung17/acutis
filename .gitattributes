@@ -1,0 +1,14 @@
+# Store and check out text files with LF on every platform so Windows clones build identically to CI.
+* text=auto eol=lf
+
+# Windows command scripts must keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+*.png binary
+*.ico binary
+*.icns binary
+
+# Lockfiles are generated: collapse them in diffs.
+package-lock.json linguist-generated=true
+Cargo.lock linguist-generated=true
