@@ -197,9 +197,14 @@ describe("ComposerTab", () => {
     await act(async () => expect(await close!()).toBe(true));
   });
 
-  it("waits for a file added while closing", async () => {
+  it.each([
+    ["the first save", 0],
+    ["a retried save", 1],
+  ])("waits for a file added during %s while closing", async (_, failures) => {
     let save: () => void = () => {};
-    vi.mocked(api.saveDraft).mockImplementationOnce(
+    const saveDraft = vi.mocked(api.saveDraft);
+    for (let i = 0; i < failures; i++) saveDraft.mockRejectedValueOnce("disk full");
+    saveDraft.mockImplementationOnce(
       (input) =>
         new Promise((resolve) => {
           save = () => resolve({ ...input, id: 7, attachments: [], updatedAt: 0 });
@@ -213,7 +218,7 @@ describe("ComposerTab", () => {
     renderComposer({ registerCloseGuard: (guard) => (close = guard) });
     const closed = vi.fn();
     const closing = close!().then(closed);
-    await waitFor(() => expect(api.saveDraft).toHaveBeenCalled());
+    await waitFor(() => expect(saveDraft).toHaveBeenCalledTimes(failures + 1));
     fireEvent.change(screen.getByLabelText("Attach files"), {
       target: { files: [new File(["a"], "a.txt")] },
     });
