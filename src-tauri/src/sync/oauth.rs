@@ -26,7 +26,7 @@ const MAX_REQUEST_LINE: u64 = 16 * 1024;
 #[derive(Clone)]
 pub struct GoogleClient {
     pub id: String,
-    pub secret: Option<String>,
+    pub secret: String,
     pub endpoints: Endpoints,
 }
 
@@ -55,7 +55,7 @@ impl GoogleClient {
             secret: setting(
                 "ACUTIS_GOOGLE_CLIENT_SECRET",
                 option_env!("ACUTIS_GOOGLE_CLIENT_SECRET"),
-            ),
+            )?,
             endpoints: Endpoints {
                 authorize: "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
                 token: "https://oauth2.googleapis.com/token".to_string(),
@@ -223,9 +223,7 @@ async fn request_token<'a>(
     form: &mut Vec<(&'a str, &'a str)>,
 ) -> AppResult<TokenResponse> {
     form.push(("client_id", &client.id));
-    if let Some(secret) = &client.secret {
-        form.push(("client_secret", secret));
-    }
+    form.push(("client_secret", &client.secret));
     let response = http(tls)?
         .post(&client.endpoints.token)
         .form(form)
@@ -376,7 +374,7 @@ pub(crate) mod tests {
         });
         let client = GoogleClient {
             id: "client".to_string(),
-            secret: Some("not-a-secret".to_string()),
+            secret: "not-a-secret".to_string(),
             endpoints: Endpoints {
                 authorize: "https://accounts.example.com/auth".to_string(),
                 token: format!("{base}/token"),

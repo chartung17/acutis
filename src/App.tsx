@@ -263,6 +263,8 @@ export function App() {
   // Background sync: refresh what's on screen when mail changes. Bursts (a first download
   // reports every batch) are coalesced into at most one refresh per second.
   const [syncTick, setSyncTick] = useState(0);
+  const accountIdsRef = useRef(new Set<number>());
+  accountIdsRef.current = new Set(accounts.map((a) => a.id));
   const refreshFromSyncRef = useRef(() => {});
   refreshFromSyncRef.current = () => {
     setSyncTick((n) => n + 1);
@@ -287,9 +289,11 @@ export function App() {
       })
     );
     keep(
-      api.onSyncStatus((status) =>
-        setSyncStatuses((prev) => ({ ...prev, [status.accountId]: status }))
-      )
+      api.onSyncStatus((status) => {
+        setSyncStatuses((prev) => ({ ...prev, [status.accountId]: status }));
+        // An account can be added after its dialog was closed.
+        if (!accountIdsRef.current.has(status.accountId)) refreshMetadata();
+      })
     );
     // Statuses reported before the listeners were attached; newer events win.
     api
@@ -307,7 +311,7 @@ export function App() {
       if (timer) clearTimeout(timer);
       unlisten.forEach((stop) => stop());
     };
-  }, []);
+  }, [refreshMetadata]);
 
   /** Closes everything that belonged to accounts that no longer exist. */
   const forgetAccounts = useCallback(

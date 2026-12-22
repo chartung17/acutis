@@ -6,7 +6,7 @@
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use super::sync_store::{place_message, INBOX_LABEL};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// After this many refusals by the server, the local change is undone.
 pub const MAX_ATTEMPTS: i64 = 5;
@@ -161,10 +161,14 @@ fn finish_in(conn: &Connection, changes: &[PendingChange]) -> AppResult<()> {
     let mut stmt = conn
         .prepare_cached("DELETE FROM pending_changes WHERE message_id = ?1 AND revision = ?2")?;
     for c in changes {
-        stmt.execute(params![c.message_id, c.revision])?;
+        let is_settled = stmt.execute(params![c.message_id, c.revision])? > 0;
         if c.leaves_inbox {
             conn.prepare_cached("DELETE FROM message_labels WHERE message_id = ?1 AND label = ?2")?
                 .execute(params![c.message_id, INBOX_LABEL])?;
+        }
+        // Archived mail that was sent belongs in Sent, as if it had just been downloaded.
+        if is_settled && !c.is_deleted && c.target_folder == c.source_folder {
+            place_message(conn, c.message_id)?;
         }
     }
     Ok(())
@@ -316,11 +320,15 @@ pub fn send_attempted(conn: &Connection, draft_id: i64) -> AppResult<bool> {
 }
 
 /// Set while a draft may have been sent without that being known, to prevent sending it twice.
+/// Fails if the draft was deleted.
 pub fn set_send_attempted(conn: &Connection, draft_id: i64, attempted: bool) -> AppResult<()> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE drafts SET send_attempted = ?2 WHERE id = ?1",
         params![draft_id, attempted],
     )?;
+    if updated == 0 {
+        return Err(AppError::NotFound("This draft was deleted".to_string()));
+    }
     Ok(())
 }
 

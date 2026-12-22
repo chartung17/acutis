@@ -41,6 +41,10 @@ pub const INBOX_LABEL: &str = "\\Inbox";
 /// Gmail's documentation and its server may not agree on the name.
 const DRAFT_LABELS: [&str; 2] = ["\\Draft", "\\Drafts"];
 
+pub fn is_draft(labels: &[String]) -> bool {
+    labels.iter().any(|l| DRAFT_LABELS.contains(&l.as_str()))
+}
+
 /// Where a message lives on the server.
 #[derive(Debug, Clone)]
 pub struct RemoteLocation {
@@ -52,6 +56,124 @@ pub struct RemoteLocation {
 
 fn immediate(conn: &mut Connection) -> AppResult<Transaction<'_>> {
     Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// Where a message with local changes goes when its folder is no longer downloaded.
+struct Rehomed {
+    message_id: i64,
+    folder_id: i64,
+    /// Path of the folder its new copy will be downloaded from.
+    home: String,
+    /// Role of the folder the user moved it to, if that hasn't reached the server.
+    moved_to: Option<String>,
+}
+
+/// Gmail accounts switch between downloading All Mail and downloading each folder when All Mail is
+/// shown or hidden in the Gmail settings. Finds the messages whose local changes must outlive that.
+fn find_rehomed(
+    conn: &Connection,
+    account_id: i64,
+    plans: &[FolderPlan],
+) -> AppResult<Vec<Rehomed>> {
+    let plan = |path: &str| plans.iter().find(|p| p.path == path);
+    let all_mail = plans
+        .iter()
+        .any(|p| !p.is_synced)
+        .then(|| plans.iter().find(|p| p.role == "archive" && p.is_synced))
+        .flatten();
+    let mut stmt = conn.prepare(
+        "SELECT m.id, home.id, home.imap_path, home.role,
+                CASE WHEN shown.role = 'trash'
+                       OR shown.role = 'archive' AND (shown.id <> home.id OR EXISTS
+                            (SELECT 1 FROM message_labels ml
+                             WHERE ml.message_id = m.id AND ml.label = ?2))
+                     THEN shown.role END,
+                (SELECT v.imap_path
+                 FROM message_labels ml
+                 JOIN folders v ON v.label = ml.label OR (v.role = 'inbox' AND ml.label = ?2)
+                 WHERE ml.message_id = m.id AND v.account_id = m.account_id AND v.is_synced = 0
+                 ORDER BY v.role = 'inbox' DESC, v.role = 'sent' DESC
+                 LIMIT 1)
+         FROM pending_changes p
+         JOIN messages m ON m.id = p.message_id
+         JOIN folders home ON home.id = m.remote_folder_id
+         JOIN folders shown ON shown.id = m.folder_id
+         WHERE p.account_id = ?1 AND m.message_id_header IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![account_id, INBOX_LABEL], |r| {
+        let labelled: Option<String> = r.get(5)?;
+        Ok((
+            Rehomed {
+                message_id: r.get(0)?,
+                folder_id: r.get(1)?,
+                home: r.get(2)?,
+                moved_to: r.get(4)?,
+            },
+            r.get::<_, String>(3)?,
+            labelled,
+        ))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (mut message, role, labelled) = row?;
+        let current = plan(&message.home);
+        if current.is_some_and(|p| p.is_synced) {
+            continue;
+        }
+        let home = match all_mail {
+            Some(all_mail) => current.map(|_| all_mail.path.clone()),
+            None => labelled.filter(|path| role == "archive" && plan(path).is_some()),
+        };
+        if let Some(home) = home {
+            message.home = home;
+            found.push(message);
+        }
+    }
+    Ok(found)
+}
+
+/// Points messages at their new folder, where they are matched when it is downloaded.
+fn rehome(
+    conn: &Connection,
+    account_id: i64,
+    plans: &[FolderPlan],
+    messages: Vec<Rehomed>,
+) -> AppResult<()> {
+    let folder_id = |path: &str| -> AppResult<i64> {
+        Ok(conn.query_row(
+            "SELECT id FROM folders WHERE account_id = ?1 AND imap_path = ?2",
+            params![account_id, path],
+            |r| r.get(0),
+        )?)
+    };
+    let to_views = plans.iter().any(|p| !p.is_synced);
+    for m in messages {
+        let home = folder_id(&m.home)?;
+        let moved_to = m
+            .moved_to
+            .as_ref()
+            .and_then(|role| plans.iter().find(|p| p.role == *role));
+        let shown = match moved_to {
+            Some(plan) => folder_id(&plan.path)?,
+            None if to_views => m.folder_id,
+            None => home,
+        };
+        conn.execute(
+            "UPDATE messages SET remote_folder_id = ?2, imap_uid = NULL, folder_id = ?3
+             WHERE id = ?1",
+            params![m.message_id, home, shown],
+        )?;
+        if !to_views {
+            conn.execute("DELETE FROM message_labels WHERE message_id = ?1", [m.message_id])?;
+        } else if moved_to.is_some_and(|p| p.role == "archive") {
+            // Archiving means taking this label off.
+            conn.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label) VALUES (?1, ?2)",
+                params![m.message_id, INBOX_LABEL],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Makes the account's folders match the server's.
@@ -68,18 +190,7 @@ pub fn reconcile_folders(
             .collect::<Result<_, _>>()?;
         rows
     };
-    let wanted: HashSet<&str> = plans.iter().map(|p| p.path.as_str()).collect();
-    for (path, id) in &existing {
-        if !wanted.contains(path.as_str()) {
-            // Messages on their way into this folder still exist where they came from.
-            tx.execute(
-                "UPDATE messages SET folder_id = remote_folder_id
-                 WHERE folder_id = ?1 AND remote_folder_id <> ?1",
-                [id],
-            )?;
-            tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
-        }
-    }
+    let rehomed = find_rehomed(&tx, account_id, plans)?;
     for plan in plans {
         tx.execute(
             "INSERT INTO folders (account_id, name, imap_path, role, exists_remote, label, is_synced, id)
@@ -99,6 +210,19 @@ pub fn reconcile_folders(
                 min_new_id()
             ],
         )?;
+    }
+    rehome(&tx, account_id, plans, rehomed)?;
+    let wanted: HashSet<&str> = plans.iter().map(|p| p.path.as_str()).collect();
+    for (path, id) in &existing {
+        if !wanted.contains(path.as_str()) {
+            // Messages on their way into this folder still exist where they came from.
+            tx.execute(
+                "UPDATE messages SET folder_id = remote_folder_id
+                 WHERE folder_id = ?1 AND remote_folder_id <> ?1",
+                [id],
+            )?;
+            tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        }
     }
     // Folders that used to be downloaded but are label views now: their mail comes from All Mail.
     tx.execute(
@@ -248,21 +372,37 @@ pub fn apply_labels(
         for (uid, labels) in chunk {
             let id: Option<i64> = tx
                 .prepare_cached(
-                    "SELECT id FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2
-                       -- As with flags, local changes win until they are pushed.
-                       AND NOT EXISTS
-                         (SELECT 1 FROM pending_changes p WHERE p.message_id = messages.id)",
+                    "SELECT id FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2",
                 )?
                 .query_row(params![folder_id, uid], |r| r.get(0))
                 .optional()?;
             if let Some(id) = id {
-                if set_labels(&tx, id, labels)? {
-                    place_message(&tx, id)?;
-                    changed += 1;
-                }
+                changed += usize::from(update_labels(&tx, id, labels)?);
             }
         }
         tx.commit()?;
+    }
+    Ok(changed)
+}
+
+/// Stores a message's labels and shows it where they say it belongs, unless the user has moved it
+/// and that hasn't been pushed yet. Returns whether anything changed.
+fn update_labels(conn: &Connection, message_id: i64, labels: &[String]) -> AppResult<bool> {
+    let is_moved: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM pending_changes p WHERE p.message_id = m.id)
+                AND (m.is_deleted
+                  OR (f.is_synced AND m.folder_id <> m.remote_folder_id)
+                  OR (f.role = 'archive' AND EXISTS
+                        (SELECT 1 FROM message_labels ml
+                         WHERE ml.message_id = m.id AND ml.label = ?2)))
+             FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.id = ?1",
+        )?
+        .query_row(params![message_id, INBOX_LABEL], |r| r.get(0))?;
+    let changed = set_labels(conn, message_id, labels)?;
+    if changed && !is_moved {
+        place_message(conn, message_id)?;
     }
     Ok(changed)
 }
@@ -353,7 +493,7 @@ pub fn insert_messages(
     let mut inserted = 0;
     for m in messages {
         // Drafts aren't synced.
-        if m.labels.iter().any(|l| DRAFT_LABELS.contains(&l.as_str())) {
+        if is_draft(&m.labels) {
             continue;
         }
         let known = tx
@@ -365,10 +505,12 @@ pub fn insert_messages(
         let p = &m.parsed;
         // A message moved here from another folder keeps its identity. Different messages can
         // share a Message-ID, so the sender and subject must match too.
-        let moved = tx
+        let gmail_thread = m.gmail_thread_id.map(|thread| format!("gm-{thread}"));
+        let moved: Option<i64> = tx
             .prepare_cached(
                 "UPDATE messages SET
                     imap_uid = ?3,
+                    thread_id = COALESCE(?8, thread_id),
                     is_read = IIF(id IN (SELECT message_id FROM pending_changes WHERE read_changed),
                                   is_read, ?4),
                     is_starred = IIF(id IN (SELECT message_id FROM pending_changes WHERE star_changed),
@@ -376,24 +518,31 @@ pub fn insert_messages(
                  WHERE id = (SELECT id FROM messages
                              WHERE remote_folder_id = ?1 AND imap_uid IS NULL
                                AND message_id_header = ?2 AND from_addr = ?6 AND subject = ?7
-                             LIMIT 1)",
+                             LIMIT 1)
+                 RETURNING id",
             )?
-            .execute(params![
-                folder_id,
-                p.message_id,
-                m.uid,
-                m.flags.seen,
-                m.flags.flagged,
-                p.from_addr,
-                p.subject
-            ])?;
-        if moved > 0 {
+            .query_row(
+                params![
+                    folder_id,
+                    p.message_id,
+                    m.uid,
+                    m.flags.seen,
+                    m.flags.flagged,
+                    p.from_addr,
+                    p.subject,
+                    gmail_thread
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = moved {
+            update_labels(&tx, id, &m.labels)?;
             inserted += 1;
             continue;
         }
         let id = next_message_id(&tx)?;
-        let thread_id = match m.gmail_thread_id {
-            Some(thread) => format!("gm-{thread}"),
+        let thread_id = match gmail_thread {
+            Some(thread) => thread,
             None => resolve_thread(&tx, account_id, id, p)?,
         };
         tx.prepare_cached(
@@ -432,9 +581,7 @@ pub fn insert_messages(
             p.reply_to
         ])?;
         insert_attachments(&tx, id, p)?;
-        if set_labels(&tx, id, &m.labels)? {
-            place_message(&tx, id)?;
-        }
+        update_labels(&tx, id, &m.labels)?;
         inserted += 1;
     }
     tx.commit()?;

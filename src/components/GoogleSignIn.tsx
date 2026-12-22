@@ -53,7 +53,8 @@ export function GoogleSignIn({
     try {
       const id = await api.signInWithGoogle(accountId, displayName);
       waitingRef.current = false;
-      onSignedIn(id);
+      // Too late to cancel. The dialog open now, if any, isn't the one that asked.
+      if (mountedRef.current) onSignedIn(id);
     } catch (err) {
       waitingRef.current = false;
       if (!mountedRef.current) return;

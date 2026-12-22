@@ -192,14 +192,20 @@ async fn sync_folder(
     // Newest first, so recent mail is usable long before a big mailbox finishes.
     let mut missing: Vec<u32> = remote.difference(&local).copied().collect();
     missing.sort_unstable_by(|a, b| b.cmp(a));
-    let total_missing = missing.len();
-    missing.truncate(budget);
-    let mut remaining = total_missing;
+    let mut remaining = missing.len();
     let mut failed = 0;
-    for chunk in missing.chunks(SIZE_CHUNK) {
-        failed += download(conn, db, account_id, folder_id, chunk, &mut remaining, progress).await?;
+    let mut handled = 0;
+    let mut rest = missing.as_slice();
+    while !rest.is_empty() && handled < budget {
+        let (chunk, later) = rest.split_at(rest.len().min(SIZE_CHUNK).min(budget));
+        let result =
+            download(conn, db, account_id, folder_id, chunk, &mut remaining, progress).await?;
+        // Drafts don't count: they are found missing every time, and would use up the budget.
+        handled += chunk.len() - result.drafts;
+        failed += result.failed;
+        rest = later;
     }
-    if total_missing > budget {
+    if !rest.is_empty() {
         return Ok(true);
     }
 
@@ -244,8 +250,14 @@ async fn sync_folder(
     Ok(false)
 }
 
-/// Downloads `uids` (newest first), counting down `remaining`. Returns how many the server failed
-/// to deliver.
+struct Downloaded {
+    /// Messages the server failed to deliver.
+    failed: usize,
+    /// Messages skipped because Gmail labels them as drafts. Not all of them have the draft flag.
+    drafts: usize,
+}
+
+/// Downloads `uids` (newest first), counting down `remaining`.
 async fn download(
     conn: &mut ImapConnection,
     db: &Database,
@@ -254,15 +266,26 @@ async fn download(
     uids: &[u32],
     remaining: &mut usize,
     progress: &dyn Progress,
-) -> AppResult<usize> {
-    // Servers may add unrequested flag updates, which have no size.
-    let mut sized: Vec<(u32, u32)> = conn
-        .uid_fetch(&uid_set(uids), "(UID RFC822.SIZE)")
-        .await?
-        .into_iter()
-        .filter_map(|m| Some((m.uid, m.size?)))
-        .filter(|(uid, _)| uids.contains(uid))
-        .collect();
+) -> AppResult<Downloaded> {
+    let items = if conn.caps.gmail {
+        "(UID RFC822.SIZE X-GM-LABELS)"
+    } else {
+        "(UID RFC822.SIZE)"
+    };
+    let mut sized: Vec<(u32, u32)> = Vec::new();
+    let mut drafts: HashSet<u32> = HashSet::new();
+    for m in conn.uid_fetch(&uid_set(uids), items).await? {
+        if !uids.contains(&m.uid) {
+            continue;
+        }
+        if m.gmail_labels.is_some_and(|l| sync_store::is_draft(&l)) {
+            drafts.insert(m.uid);
+        }
+        // Servers may add unrequested flag updates, which have no size.
+        sized.extend(m.size.map(|size| (m.uid, size)));
+    }
+    sized.retain(|(uid, _)| !drafts.contains(uid));
+    *remaining = remaining.saturating_sub(drafts.len());
     sized.sort_unstable_by(|a, b| b.cmp(a));
     sized.dedup_by_key(|(uid, _)| *uid);
     let mut delivered = 0;
@@ -284,7 +307,10 @@ async fn download(
             progress.mail_changed(*remaining);
         }
     }
-    Ok(uids.len().saturating_sub(delivered))
+    Ok(Downloaded {
+        failed: uids.len().saturating_sub(delivered + drafts.len()),
+        drafts: drafts.len(),
+    })
 }
 
 /// Groups messages into fetches bounded by count and bytes. The flag marks partial downloads.

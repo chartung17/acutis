@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
 import type { ServerSettings } from "../types/mail";
@@ -77,13 +77,15 @@ describe("AddAccountDialog", () => {
     vi.spyOn(api, "suggestServerSettings").mockImplementation(async (email) =>
       email.endsWith("@gmail.com") ? gmail : guess
     );
+    let finish: (id: number) => void = () => {};
     const signIn = vi
       .spyOn(api, "signInWithGoogle")
       .mockRejectedValueOnce("Sign-in failed: access was not granted")
-      .mockReturnValue(new Promise(() => undefined));
+      .mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const onAdded = vi.fn();
     const cancel = vi.spyOn(api, "cancelGoogleSignIn").mockResolvedValue();
     const { unmount } = render(
-      <AddAccountDialog onClose={vi.fn()} onAdded={vi.fn()} />
+      <AddAccountDialog onClose={vi.fn()} onAdded={onAdded} />
     );
 
     fill("me@example.org");
@@ -102,6 +104,9 @@ describe("AddAccountDialog", () => {
     expect(cancel).not.toHaveBeenCalled();
     unmount();
     expect(cancel).toHaveBeenCalledOnce();
+    // It finished anyway, but another dialog may be open by now.
+    await act(async () => finish(1));
+    expect(onAdded).not.toHaveBeenCalled();
   });
 
   it("shows guessed servers for review and keeps the user's corrections", async () => {

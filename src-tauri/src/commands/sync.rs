@@ -114,7 +114,12 @@ pub async fn sign_in_with_google(
 ) -> AppResult<i64> {
     state
         .sync()?
-        .sign_in_with_google(account_id, display_name, security::open_in_system_browser)
+        .sign_in_with_google(
+            account_id,
+            display_name,
+            providers::gmail(),
+            security::open_in_system_browser,
+        )
         .await
 }
 

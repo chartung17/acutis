@@ -555,6 +555,104 @@ async fn drafts_without_the_standard_flag_are_recognized_by_label() {
 }
 
 #[tokio::test]
+async fn many_drafts_do_not_hold_up_older_mail() {
+    let server = FakeGmail::start().await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.deliver("old", 1, &["\\Inbox"], &[]);
+        // More than one round downloads.
+        for n in 0..10 {
+            state.deliver(&format!("draft {n}"), 10 + n, &["\\Draft"], &[]);
+        }
+    }
+    let env = server.env();
+    sync(&mut server.connect().await, &env).await;
+    assert_eq!(env.shown("Inbox"), "old");
+    assert_eq!(server.state.lock().unwrap().downloads, 1);
+}
+
+#[tokio::test]
+async fn labels_arriving_with_local_changes_are_kept() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+
+    server.state.lock().unwrap().read_only = true;
+    let (read, archived) = (env.id("archived"), env.id("to-self"));
+    env.mutate(|c| queries::set_messages_read(c, &[read], false));
+    env.mutate(|c| queries::archive_messages(c, &[archived]));
+    for subject in ["archived", "to-self"] {
+        let mut state = server.state.lock().unwrap();
+        let labels = &mut state.find(subject).labels;
+        labels.insert("\\Inbox".to_string());
+        labels.insert("R&-D".to_string());
+    }
+    sync(&mut conn, &env).await;
+    // Only the message the user archived stays out of the inbox.
+    assert_eq!(env.shown("Inbox"), "archived,inbox");
+    assert_eq!(env.shown("R&D"), "archived,inbox,to-self");
+
+    // Archived mail the user sent goes where a fresh download would put it.
+    server.state.lock().unwrap().read_only = false;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.pending(), "0");
+    assert_eq!(env.shown("Inbox"), "archived,inbox");
+    assert_eq!(env.shown("Archive"), "");
+    assert_eq!(env.shown("Sent Mail"), "sent,to-self");
+}
+
+#[tokio::test]
+async fn local_changes_survive_switching_between_folders_and_labels() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let mailbox = |path: &str, special_use| super::folders::RemoteMailbox {
+        path: path.to_string(),
+        delimiter: Some("/".to_string()),
+        selectable: true,
+        special_use,
+    };
+    // All Mail hidden from IMAP: every folder is downloaded separately.
+    let plain = super::folders::plan_folders(&[
+        mailbox("INBOX", None),
+        mailbox("[Gmail]/Sent Mail", Some("sent")),
+        mailbox("[Gmail]/Trash", Some("trash")),
+        mailbox("Work", None),
+    ]);
+
+    // Each made offline: archive from the inbox, star a labelled message, delete a sent one.
+    let ids = ["inbox", "archived", "sent"].map(|s| env.id(s));
+    env.mutate(|c| queries::archive_messages(c, &ids[..1]));
+    env.mutate(|c| queries::set_messages_starred(c, &ids[1..2], true));
+    env.mutate(|c| queries::delete_messages(c, &ids[2..], false));
+    sync_store::reconcile_folders(&mut env.db.conn().unwrap(), env.account_id, &plain).unwrap();
+    let place = |id: i64| {
+        env.text(&format!(
+            "SELECT home.name || ' > ' || shown.name
+             FROM messages m JOIN folders home ON home.id = m.remote_folder_id
+             JOIN folders shown ON shown.id = m.folder_id WHERE m.id = {id}"
+        ))
+    };
+    assert_eq!(place(ids[0]), "Inbox > Archive");
+    assert_eq!(place(ids[1]), "Work > Work");
+    assert_eq!(place(ids[2]), "[Gmail]/Sent Mail > [Gmail]/Trash");
+    assert_eq!(env.pending(), "3");
+
+    // Shown again: the changes reach Gmail.
+    sync(&mut conn, &env).await;
+    assert_eq!(env.pending(), "0");
+    let on_server = |subject: &str| server.state.lock().unwrap().describe(subject);
+    assert_eq!(on_server("inbox"), format!("{ALL} [R&-D Work \\Important] []"));
+    assert_eq!(on_server("archived"), format!("{ALL} [Work] [\\Flagged \\Seen]"));
+    assert!(on_server("sent").starts_with(TRASH));
+    assert_eq!(["inbox", "archived", "sent"].map(|s| env.id(s)), ids);
+    assert_eq!(env.shown("Inbox"), "to-self");
+    assert_eq!(env.shown("Archive"), "archived,inbox");
+}
+
+#[tokio::test]
 async fn marking_a_thread_read_follows_labels() {
     let server = mailbox().await;
     let env = server.env();
@@ -655,12 +753,17 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
 
     let result = m
         .manager
-        .sign_in_with_google(Some(env.account_id), String::new(), approving_browser)
+        .sign_in_with_google(
+            Some(env.account_id),
+            String::new(),
+            providers::gmail(),
+            approving_browser,
+        )
         .await;
     let error = result.unwrap_err().to_string();
     assert!(error.contains("different Google account"), "{error}");
 
-    let waiting = m.manager.sign_in_with_google(None, String::new(), |_| Ok(()));
+    let waiting = m.manager.sign_in_with_google(None, String::new(), providers::gmail(), |_| Ok(()));
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         m.manager.cancel_google_sign_in();
@@ -669,6 +772,76 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
     assert!(result.unwrap_err().to_string().contains("cancelled"));
     assert_eq!(m.secrets.get(&oauth_key("other@example.com")).unwrap(), None);
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM accounts"), "1");
+}
+
+#[tokio::test]
+async fn a_sign_in_overtaken_by_cancelling_or_removal_saves_nothing() {
+    let server = FakeGmail::start().await;
+    let env = server.env();
+    let (google, forms) =
+        fake_google(|_| (200, tokens(USER, "https://mail.google.com/"))).await;
+    let m = manager(&server, &env, google);
+    let smtp = FakeSmtp::start(server.dir.path(), true).await;
+    let servers = providers::ServerSettings {
+        imap_host: "localhost".to_string(),
+        imap_port: server.port,
+        smtp_host: "localhost".to_string(),
+        smtp_port: smtp.port,
+        ..providers::gmail()
+    };
+    let sign_in = || {
+        m.manager.sign_in_with_google(
+            Some(env.account_id),
+            String::new(),
+            servers.clone(),
+            approving_browser,
+        )
+    };
+    // Holds the sign-in back just before it is saved.
+    let limit = Duration::from_secs(10);
+    let approved = |n: usize| {
+        let forms = forms.clone();
+        async move {
+            eventually("approval", limit, || forms.lock().unwrap().len() == n).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+
+    let turn = m.manager.inner.foreground.lock().await;
+    let cancel = async {
+        approved(1).await;
+        m.manager.cancel_google_sign_in();
+    };
+    let (result, ()) = tokio::join!(sign_in(), cancel);
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+
+    let remove = async {
+        approved(2).await;
+        m.manager.remove_account(env.account_id).await.unwrap();
+        drop(turn);
+    };
+    let (result, ()) = tokio::join!(sign_in(), remove);
+    assert!(result.unwrap_err().to_string().contains("changed or removed"));
+    assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM accounts"), "0");
+}
+
+#[tokio::test]
+async fn a_cached_token_is_not_used_after_the_account_is_removed() {
+    let server = FakeGmail::start().await;
+    let env = server.env();
+    let (google, _) = fake_google(|_| (500, "{}".to_string())).await;
+    let m = manager(&server, &env, google);
+    let conn = env.db.conn().unwrap();
+    let config = accounts::get_live_account(&conn, env.account_id).unwrap().unwrap();
+    let token = oauth::AccessToken {
+        token: "access-1".to_string(),
+        expires_in: Duration::from_secs(3600),
+    };
+    m.manager.inner.remember_token(env.account_id, token).await;
+    assert!(m.manager.inner.auth(&config).await.is_ok());
+    accounts::delete_account(&conn, env.account_id).unwrap();
+    assert!(matches!(m.manager.inner.auth(&config).await, Err(AppError::NotFound(_))));
 }
 
 #[tokio::test]
@@ -698,9 +871,13 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     // An account that used an app password so far keeps its id and mail.
     env.db.conn().unwrap().execute("UPDATE accounts SET auth_type = 'password'", []).unwrap();
     m.secrets.set(&password_key(USER), "app password").unwrap();
-    let save = |token: &str| {
-        m.manager
-            .save_google_account(sign_in(token), "Me".to_string(), servers.clone())
+    let save = async |token: &str| {
+        let signed_in = sign_in(token);
+        let account = m
+            .manager
+            .test_google_account(&signed_in, "Me", servers.clone())
+            .await?;
+        m.manager.save_google_account(None, account, signed_in).await
     };
     assert!(matches!(save("wrong").await, Err(AppError::Auth(_))));
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
