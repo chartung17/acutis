@@ -81,12 +81,13 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
         .filter(|c| !c.is_control() && !is_direction_control(*c) && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         .collect();
 
-    // Trim leading/trailing dots & whitespace, then collapse any embedded traversal markers
-    cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    // Trim leading/trailing dots & whitespace, then collapse any embedded traversal markers.
+    // Windows drops trailing ones itself, so "a.exe." would be saved as "a.exe".
+    let dot_or_space = |c: char| c == '.' || c.is_whitespace();
+    cleaned = cleaned.trim_matches(dot_or_space).to_string();
     while cleaned.contains("..") {
         cleaned = cleaned.replace("..", "_");
     }
-    cleaned = cleaned.trim().trim_matches('.').trim().to_string();
 
     if cleaned.is_empty() {
         return "attachment.bin".to_string();
@@ -101,6 +102,7 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Enforce a reasonable max length while preserving extension when possible
     if cleaned.chars().count() > 200 {
         cleaned = cleaned.chars().take(200).collect();
+        cleaned.truncate(cleaned.trim_end_matches(dot_or_space).len());
     }
 
     cleaned
@@ -220,6 +222,17 @@ mod tests {
         assert_eq!(sanitize_attachment_filename("nul"), "_nul");
         assert_eq!(sanitize_attachment_filename("foo\0bar.pdf"), "foobar.pdf");
         assert_eq!(sanitize_attachment_filename("..."), "attachment.bin");
+        // Sanitizing again changes nothing, so every check sees the same name.
+        for raw in [
+            "a.exe. . .".to_string(),
+            ". .a.exe".to_string(),
+            format!("{}.exe x", "a".repeat(195)),
+        ] {
+            let name = sanitize_attachment_filename(&raw);
+            assert!(name.ends_with("a.exe"), "{name}");
+            assert_eq!(sanitize_attachment_filename(&name), name);
+            assert!(is_high_risk_attachment(&raw));
+        }
         assert_eq!(sanitize_attachment_filename("Q4-Report.pdf"), "Q4-Report.pdf");
     }
 
