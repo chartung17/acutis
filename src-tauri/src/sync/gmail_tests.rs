@@ -811,10 +811,13 @@ async fn a_sign_in_overtaken_by_cancelling_or_removal_saves_nothing() {
     let cancel = async {
         approved(1).await;
         m.manager.cancel_google_sign_in();
+        // The sign-in could be saved now, but cancelling came first.
+        drop(turn);
     };
     let (result, ()) = tokio::join!(sign_in(), cancel);
     assert!(result.unwrap_err().to_string().contains("cancelled"));
 
+    let turn = m.manager.inner.foreground.lock().await;
     let remove = async {
         approved(2).await;
         m.manager.remove_account(env.account_id).await.unwrap();

@@ -322,10 +322,12 @@ impl SyncManager {
             Ok((account, signed_in, turn))
         };
         let (account, signed_in, _turn) = tokio::select! {
-            result = prepare => result?,
+            // In this order, so cancelling wins if both are ready.
+            biased;
             _ = cancelled => {
                 return Err(AppError::InvalidInput("sign-in was cancelled".to_string()));
             }
+            result = prepare => result?,
         };
         self.save_google_account(expected, account, signed_in).await
     }
