@@ -39,6 +39,7 @@ socket2 = "0.6"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12", "logging"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tauri-plugin-dialog = "2"
 
 [dev-dependencies]
 tempfile = "3"

@@ -41,7 +41,7 @@ const sampleMessage: MessageDetail = {
 };
 
 describe("MessageReader", () => {
-  it("enforces sandbox='', blocks remote images, flags spoofed links, and warns on high-risk attachments", async () => {
+  it("enforces sandbox='', blocks remote images, flags spoofed links, and marks high-risk attachments", async () => {
     vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce(sampleMessage);
     const openUrlSpy = vi
       .spyOn(api, "openExternalUrl")
@@ -84,9 +84,11 @@ describe("MessageReader", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
     expect(openUrlSpy).toHaveBeenCalledWith("https://evil.example/steal");
 
-    // Clicking high-risk attachment shows explicit warning banner
-    fireEvent.click(screen.getByRole("button", { name: /invoice\.exe/i }));
-    expect(screen.getByText(/High-risk attachment:/i)).toBeInTheDocument();
+    // The backend asks before saving these
+    expect(screen.getByRole("button", { name: /invoice\.exe/i })).toHaveAttribute(
+      "title",
+      expect.stringMatching(/High-risk file type/)
+    );
 
     // Remote image opt-in
     fireEvent.click(screen.getByRole("button", { name: "Load images" }));
@@ -198,21 +200,31 @@ describe("MessageReader", () => {
     expect(screen.queryByText(/Downloading the rest/)).not.toBeInTheDocument();
   });
 
-  it("saves a high-risk attachment only after confirmation, and reports failures", async () => {
+  it("reports whether an attachment was saved, declined, or failed", async () => {
     vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce(sampleMessage);
     const save = vi
       .spyOn(api, "saveAttachment")
-      .mockRejectedValueOnce("Connection problem");
+      .mockRejectedValueOnce("Connection problem")
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("/downloads/invoice.exe");
 
     renderReader();
     fireEvent.click(await screen.findByText("invoice.exe"));
-    expect(save).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
     expect(save).toHaveBeenCalledWith(
       expect.objectContaining({ id: 1, messageId: 7, filename: "invoice.exe" })
     );
     expect(
       await screen.findByText(/Couldn't save invoice.exe: Connection problem/)
     ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("invoice.exe"));
+    expect(screen.getByText("Saving invoice.exe...")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByText("Saving invoice.exe...")).not.toBeInTheDocument()
+    );
+    expect(screen.queryByText(/Saved to|Couldn't save/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("invoice.exe"));
+    expect(await screen.findByText("Saved to /downloads/invoice.exe")).toBeInTheDocument();
   });
 });

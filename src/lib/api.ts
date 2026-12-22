@@ -102,9 +102,9 @@ export const api = {
   loadFullMessage: (messageId: number) =>
     invoke<MessageDetail>("load_full_message", { messageId }),
 
-  /** Resolves to the saved file's path. */
+  /** Asks first if the file is risky. Resolves to its path, or null if the user declined. */
   saveAttachment: (att: AttachmentInfo) =>
-    invoke<string>("save_attachment", {
+    invoke<string | null>("save_attachment", {
       messageId: att.messageId,
       attachmentId: att.id,
       filename: att.filename,
