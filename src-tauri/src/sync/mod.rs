@@ -277,6 +277,8 @@ impl SyncManager {
     ) -> AppResult<()> {
         let id = account.id;
         let inner = self.inner.clone();
+        // A sign-in still using the old password must not report its rejection after this.
+        let _turn = self.inner.foreground.lock().await;
         blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.check_unchanged(&account)?;
