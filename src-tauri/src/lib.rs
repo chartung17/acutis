@@ -228,6 +228,25 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_writers_get_distinct_message_ids() {
+        let (_dir, db, _search) = setup_test_env(1);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..10 {
+                        seed::seed_messages(&mut db.conn().unwrap(), 5).unwrap();
+                    }
+                });
+            }
+        });
+        let conn = db.conn().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 201);
+    }
+
+    #[test]
     fn fuzzy_search_and_two_step_mutable_filtering() {
         let (_dir, db, search) = setup_test_env(300);
 
