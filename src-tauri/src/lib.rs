@@ -161,7 +161,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{queries, seed};
+    use crate::db::draft_files::DraftFile;
+    use crate::db::{draft_files, queries, seed};
     use crate::models::{MessageListQuery, SearchQueryRequest, SortColumn, SortDirection, SortKey};
     use crate::search::indexer::drain_all_pending;
     use crate::search::query::execute_search;
@@ -551,7 +552,7 @@ mod tests {
         assert!(!scoped.items.is_empty());
         assert!(scoped.items.iter().all(|m| m.account_id == 1));
 
-        let conn = db.conn().unwrap();
+        let mut conn = db.conn().unwrap();
 
         // Drafts insert -> update -> list -> delete
         let created = queries::save_draft(
@@ -567,6 +568,7 @@ mod tests {
                 subject: "Draft v1".to_string(),
                 body_html: "<p>Hello</p>".to_string(),
                 body_text: "Hello".to_string(),
+                forward_files_from: None,
             },
         )
         .unwrap();
@@ -584,6 +586,7 @@ mod tests {
                 subject: "Draft v2".to_string(),
                 body_html: "<p>Updated</p>".to_string(),
                 body_text: "Updated".to_string(),
+                forward_files_from: Some(5),
             },
         )
         .unwrap();
@@ -592,6 +595,24 @@ mod tests {
 
         let drafts = queries::list_drafts(&conn, Some(1)).unwrap();
         assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].forward_files_from, Some(5));
+
+        // Once the original's files are attached, they are not attached again.
+        let file = DraftFile {
+            filename: "a.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            data: b"a".to_vec(),
+        };
+        let files = [file];
+        let first = draft_files::add_forwarded(&mut conn, created.id, &files).unwrap();
+        let draft = queries::get_draft(&conn, created.id).unwrap();
+        assert_eq!(draft.forward_files_from, None);
+        assert_eq!(draft.attachments.len(), 1);
+
+        // Attachment ids aren't reused.
+        draft_files::remove(&conn, first[0].id).unwrap();
+        let second = draft_files::add(&mut conn, created.id, &files).unwrap();
+        assert!(second[0].id > first[0].id);
 
         queries::delete_draft(&conn, created.id).unwrap();
         assert!(queries::list_drafts(&conn, Some(1)).unwrap().is_empty());

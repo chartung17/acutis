@@ -85,8 +85,12 @@ const MIGRATIONS: &[&str] = &[
     -- 1 = handed to the mail server without learning whether it was accepted.
     ALTER TABLE drafts ADD COLUMN send_attempted INTEGER NOT NULL DEFAULT 0;
 
+    -- The message whose files must still be attached to this forward.
+    ALTER TABLE drafts ADD COLUMN forward_files_from INTEGER;
+
+    -- Ids are never reused, so removing a file twice can't remove another draft's file.
     CREATE TABLE draft_attachments (
-        id           INTEGER PRIMARY KEY,
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
         draft_id     INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
         filename     TEXT NOT NULL,
         content_type TEXT NOT NULL,

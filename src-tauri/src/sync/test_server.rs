@@ -908,6 +908,7 @@ impl Env {
                 subject: subject.to_string(),
                 body_html: String::new(),
                 body_text: ".leading dot\nbye".to_string(),
+                forward_files_from: None,
             },
         )
         .unwrap()

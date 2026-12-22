@@ -664,6 +664,8 @@ async fn run_session(
                         &mut conn, &inner.db, account_id, &touched, BUDGET, &progress,
                     )
                     .await?;
+                    // Finishing a folder can remove messages without reporting progress.
+                    (inner.events)(SyncEvent::MailChanged { account_id });
                 }
             }
         }

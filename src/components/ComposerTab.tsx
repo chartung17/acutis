@@ -119,7 +119,9 @@ export function ComposerTab({
   const [attachments, setAttachments] =
     useState<DraftAttachment[]>(initialAttachments);
   const [changingFiles, setChangingFiles] = useState(0);
-  // Files of the forwarded message that couldn't be attached.
+  // The message whose files must still be attached. Saved with the draft.
+  const [filesFrom, setFilesFrom] = useState(forwardFilesFrom);
+  // Attaching them failed.
   const [filesMissing, setFilesMissing] = useState(false);
   // The draft was handed to the server, but it's unknown whether it was sent.
   const [mayBeSent, setMayBeSent] = useState(false);
@@ -155,6 +157,7 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
+    filesFrom,
   });
   latestDraftRef.current = {
     accountId,
@@ -165,6 +168,7 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
+    filesFrom,
   };
 
   useEffect(() => {
@@ -233,6 +237,7 @@ export function ComposerTab({
           subject: snap.subject,
           bodyHtml: snap.body.replace(/\n/g, "<br/>"),
           bodyText: snap.body,
+          forwardFilesFrom: snap.filesFrom,
         });
         if (!discardingRef.current) {
           // Always retain the created draft ID even if a newer save is already queued
@@ -303,6 +308,14 @@ export function ComposerTab({
   useEffect(() => {
     mountedRef.current = true;
     const beforeClose = async (): Promise<boolean> => {
+      // Reopening the draft must show every file that will be sent.
+      filesFailedRef.current = false;
+      let queued;
+      do {
+        queued = filesQueueRef.current;
+        await queued;
+      } while (queued !== filesQueueRef.current);
+      if (filesFailedRef.current) return false;
       if (sendingRef.current) return false;
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
@@ -386,6 +399,7 @@ export function ComposerTab({
     bccAddrs,
     subject,
     body,
+    filesFrom,
     retrySaveTick,
   ]);
 
@@ -394,6 +408,7 @@ export function ComposerTab({
    * whether it worked.
    */
   const filesQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const filesFailedRef = useRef(false);
   const changeFiles = (failure: string, change: () => Promise<void>) => {
     setChangingFiles((n) => n + 1);
     const done = filesQueueRef.current.then(async () => {
@@ -401,6 +416,7 @@ export function ComposerTab({
         await change();
         return true;
       } catch (err) {
+        filesFailedRef.current = true;
         setComposeError(`${failure}: ${String(err)}`);
         return false;
       } finally {
@@ -421,10 +437,10 @@ export function ComposerTab({
       setAttachments(await upload(id));
     });
 
-  const handleFilesChosen = async (files: File[]) => {
+  const handleFilesChosen = (files: File[]) => {
     setComposeError(null);
     for (const file of files) {
-      await attach(`Couldn't attach ${file.name}`, (id) =>
+      void attach(`Couldn't attach ${file.name}`, (id) =>
         api.addDraftAttachment(id, file)
       );
     }
@@ -442,7 +458,8 @@ export function ComposerTab({
     const attached = await attach("Couldn't attach the original files", (id) =>
       api.attachFromMessage(id, from)
     );
-    setFilesMissing(!attached);
+    if (attached) setFilesFrom(null);
+    else setFilesMissing(true);
   };
 
   // A forwarded message carries its files along.
@@ -590,7 +607,7 @@ export function ComposerTab({
               const files = Array.from(e.target.files ?? []);
               // Lets the same file be chosen again after it is removed.
               e.target.value = "";
-              void handleFilesChosen(files);
+              handleFilesChosen(files);
             }}
           />
 
@@ -651,13 +668,14 @@ export function ComposerTab({
         </div>
       )}
 
-      {filesMissing && forwardFilesFrom !== null && (
+      {filesMissing && filesFrom !== null && (
         <Question
           text="The original message's files are not attached."
           primary="Try again"
-          onPrimary={() => void attachOriginalFiles(forwardFilesFrom)}
+          onPrimary={() => void attachOriginalFiles(filesFrom)}
           secondary="Leave them out"
           onSecondary={() => {
+            setFilesFrom(null);
             setFilesMissing(false);
             setComposeError(null);
           }}

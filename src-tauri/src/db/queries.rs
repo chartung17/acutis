@@ -926,8 +926,9 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
             "UPDATE drafts
              SET account_id = ?1, reply_to_message_id = ?2, mode = ?3,
                  to_addrs = ?4, cc_addrs = ?5, bcc_addrs = ?6,
-                 subject = ?7, body_html = ?8, body_text = ?9, updated_at = ?10
-             WHERE id = ?11",
+                 subject = ?7, body_html = ?8, body_text = ?9, updated_at = ?10,
+                 forward_files_from = ?11
+             WHERE id = ?12",
             params![
                 input.account_id,
                 input.reply_to_message_id,
@@ -939,6 +940,7 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 input.body_html,
                 input.body_text,
                 now,
+                input.forward_files_from,
                 existing_id
             ],
         )?;
@@ -952,10 +954,10 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         conn.execute(
             "INSERT INTO drafts (
                 account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at, id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                subject, body_html, body_text, updated_at, forward_files_from, id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                 -- Never reused, so finishing a send can't delete a newer draft.
-                MAX(?11, (SELECT COALESCE(MAX(id), 0) + 1 FROM drafts)))",
+                MAX(?12, (SELECT COALESCE(MAX(id), 0) + 1 FROM drafts)))",
             params![
                 input.account_id,
                 input.reply_to_message_id,
@@ -967,6 +969,7 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 input.body_html,
                 input.body_text,
                 now,
+                input.forward_files_from,
                 min_new_id()
             ],
         )?;
@@ -985,6 +988,7 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         body_html: input.body_html.clone(),
         body_text: input.body_text.clone(),
         attachments: draft_files::list(conn, id)?,
+        forward_files_from: input.forward_files_from,
         updated_at: now,
     })
 }
@@ -992,11 +996,11 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
 pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<Draft>> {
     let sql = if account_id.is_some() {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at
+                subject, body_html, body_text, updated_at, forward_files_from
          FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC"
     } else {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at
+                subject, body_html, body_text, updated_at, forward_files_from
          FROM drafts ORDER BY updated_at DESC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -1014,6 +1018,7 @@ pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<
             body_text: row.get(9)?,
             attachments: Vec::new(),
             updated_at: row.get(10)?,
+            forward_files_from: row.get(11)?,
         })
     };
     let mut rows = if let Some(aid) = account_id {
