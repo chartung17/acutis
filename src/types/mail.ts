@@ -176,6 +176,7 @@ export interface DraftInput {
   subject: string;
   bodyHtml: string;
   bodyText: string;
+  forwardFilesFrom: number | null;
 }
 
 export interface DraftAttachment {
@@ -196,6 +197,8 @@ export interface Draft {
   bodyHtml: string;
   bodyText: string;
   attachments: DraftAttachment[];
+  /** The message whose files must still be attached to this forward. */
+  forwardFilesFrom: number | null;
   updatedAt: number;
 }
 

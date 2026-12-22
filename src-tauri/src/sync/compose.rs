@@ -340,6 +340,7 @@ mod tests {
             body_html: String::new(),
             body_text: body.to_string(),
             attachments: Vec::new(),
+            forward_files_from: None,
             updated_at: 0,
         }
     }

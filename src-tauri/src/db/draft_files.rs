@@ -1,7 +1,7 @@
 //! Files attached to drafts. Their contents live in SQLite, so they are saved, discarded and
 //! protected together with the draft.
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 
 use crate::error::{AppError, AppResult};
 use crate::models::DraftAttachment;
@@ -22,6 +22,27 @@ pub fn add(
     files: &[DraftFile],
 ) -> AppResult<Vec<DraftAttachment>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    insert(&tx, draft_id, files)?;
+    let all = list(&tx, draft_id)?;
+    tx.commit()?;
+    Ok(all)
+}
+
+/// Attaches the files of the message being forwarded, and records that this is done.
+pub fn add_forwarded(
+    conn: &mut Connection,
+    draft_id: i64,
+    files: &[DraftFile],
+) -> AppResult<Vec<DraftAttachment>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    insert(&tx, draft_id, files)?;
+    tx.execute("UPDATE drafts SET forward_files_from = NULL WHERE id = ?1", [draft_id])?;
+    let all = list(&tx, draft_id)?;
+    tx.commit()?;
+    Ok(all)
+}
+
+fn insert(tx: &Transaction<'_>, draft_id: i64, files: &[DraftFile]) -> AppResult<()> {
     if !tx
         .prepare("SELECT 1 FROM drafts WHERE id = ?1")?
         .exists([draft_id])?
@@ -47,9 +68,7 @@ pub fn add(
             params![draft_id, f.filename, f.content_type, f.data.len() as i64, f.data],
         )?;
     }
-    let all = list(&tx, draft_id)?;
-    tx.commit()?;
-    Ok(all)
+    Ok(())
 }
 
 pub fn list(conn: &Connection, draft_id: i64) -> AppResult<Vec<DraftAttachment>> {

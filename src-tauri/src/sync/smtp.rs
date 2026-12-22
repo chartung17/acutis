@@ -13,6 +13,10 @@ use super::net::{Security, ServerConfig};
 use crate::error::{AppError, AppResult};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Servers may scan a message before accepting it.
+const SEND_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+/// The slowest upload that isn't considered stalled.
+const MIN_BYTES_PER_SEC: u64 = 32 * 1024;
 
 pub type Transport = AsyncSmtpTransport<Tokio1Executor>;
 
@@ -76,9 +80,18 @@ pub fn transport(
 
 /// Connects and signs in without sending anything.
 pub async fn test(transport: &Transport) -> AppResult<()> {
-    match transport.test_connection().await.map_err(error)? {
-        true => Ok(()),
-        false => Err(AppError::Network(
+    test_within(transport, TIMEOUT).await
+}
+
+// lettre's own timeout only covers connecting, not a server that stops responding later.
+async fn test_within(transport: &Transport, limit: Duration) -> AppResult<()> {
+    match tokio::time::timeout(limit, transport.test_connection()).await {
+        Err(_) => Err(AppError::Network(
+            "the outgoing server stopped responding".to_string(),
+        )),
+        Ok(Err(e)) => Err(error(e)),
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(AppError::Network(
             "the outgoing server closed the connection".to_string(),
         )),
     }
@@ -87,12 +100,53 @@ pub async fn test(transport: &Transport) -> AppResult<()> {
 /// Returns whether the server confirmed the message. An error means it was not sent; `false`
 /// means the connection failed at a point where it may have been.
 pub async fn send(transport: &Transport, message: Message) -> AppResult<bool> {
-    match transport.send(message).await {
+    let upload = message.formatted().len() as u64 / MIN_BYTES_PER_SEC;
+    send_within(transport, message, SEND_TIMEOUT + Duration::from_secs(upload)).await
+}
+
+async fn send_within(transport: &Transport, message: Message, limit: Duration) -> AppResult<bool> {
+    let Ok(result) = tokio::time::timeout(limit, transport.send(message)).await else {
+        tracing::warn!("the outgoing server stopped responding while sending");
+        return Ok(false);
+    };
+    match result {
         Ok(_) => Ok(true),
         Err(e) if e.status().is_some() || e.is_client() || e.is_tls() => Err(error(e)),
         Err(e) => {
             tracing::warn!(error = %with_cause(&e), "lost the outgoing server while sending");
             Ok(false)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_server_that_stops_responding_is_given_up_on() {
+        // Connections are accepted, but nothing ever answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            security: Security::Tls,
+        };
+        let auth = MailAuth::Password {
+            username: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let transport = transport(&server, &[], &auth).unwrap();
+        let limit = Duration::from_millis(200);
+        let error = test_within(&transport, limit).await.unwrap_err();
+        assert!(error.to_string().contains("stopped responding"), "{error}");
+
+        let message = Message::builder()
+            .from("me@example.com".parse().unwrap())
+            .to("you@example.com".parse().unwrap())
+            .body(String::new())
+            .unwrap();
+        // It may have been sent, so this must not look like a failure.
+        assert!(!send_within(&transport, message, limit).await.unwrap());
     }
 }

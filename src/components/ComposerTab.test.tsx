@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
-import type { Account, DraftInput } from "../types/mail";
+import type { Account, DraftAttachment, DraftInput } from "../types/mail";
 import { ComposerTab } from "./ComposerTab";
 
 const account = {
@@ -155,6 +155,46 @@ describe("ComposerTab", () => {
     expect(attach).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Leave them out" }));
     expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("remembers with the draft that the original files are missing", async () => {
+    vi.spyOn(api, "attachFromMessage").mockRejectedValue("offline");
+    let close: (() => Promise<boolean>) | null = null;
+    renderComposer({
+      mode: "forward",
+      forwardFilesFrom: 55,
+      registerCloseGuard: (guard) => (close = guard),
+    });
+    expect(await screen.findByText(/files are not attached/)).toBeInTheDocument();
+    expect(saved.at(-1)?.forwardFilesFrom).toBe(55);
+    fireEvent.click(screen.getByRole("button", { name: "Leave them out" }));
+    await act(async () => expect(await close!()).toBe(true));
+    expect(saved.at(-1)?.forwardFilesFrom).toBeNull();
+  });
+
+  it("closes only after file changes are done, and stays open if one fails", async () => {
+    let finish: (result: DraftAttachment[]) => void = () => {};
+    let fail: (reason: string) => void = () => {};
+    vi.spyOn(api, "addDraftAttachment")
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      .mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+    let close: (() => Promise<boolean>) | null = null;
+    renderComposer({ registerCloseGuard: (guard) => (close = guard) });
+    fireEvent.change(screen.getByLabelText("Attach files"), {
+      target: { files: [new File(["a"], "a.txt"), new File(["b"], "b.txt")] },
+    });
+    const closed = vi.fn();
+    const closing = close!().then(closed);
+    await waitFor(() => expect(api.addDraftAttachment).toHaveBeenCalledTimes(1));
+    await act(async () => finish([{ id: 1, filename: "a.txt", sizeBytes: 1 }]));
+    expect(closed).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.addDraftAttachment).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      fail("too large");
+      await closing;
+    });
+    expect(closed).toHaveBeenCalledExactlyOnceWith(false);
+    await act(async () => expect(await close!()).toBe(true));
   });
 
   it("carries the original's files along when forwarding", async () => {

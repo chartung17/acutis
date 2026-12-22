@@ -161,6 +161,7 @@ pub struct DraftInput {
     pub subject: String,
     pub body_html: String,
     pub body_text: String,
+    pub forward_files_from: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +186,8 @@ pub struct Draft {
     pub body_html: String,
     pub body_text: String,
     pub attachments: Vec<DraftAttachment>,
+    /// The message whose files must still be attached to this forward.
+    pub forward_files_from: Option<i64>,
     pub updated_at: i64,
 }
 
