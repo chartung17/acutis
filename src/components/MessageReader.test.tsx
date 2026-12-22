@@ -26,6 +26,7 @@ const sampleMessage: MessageDetail = {
   isRead: true,
   isStarred: false,
   hasAttachments: true,
+  isPartial: false,
   attachments: [
     {
       id: 1,
@@ -96,5 +97,59 @@ describe("MessageReader", () => {
     // Per-tab light/dark override toggles from Auto (dark) -> light
     fireEvent.click(screen.getByText(/Email: Auto \(dark\)/i));
     expect(onChangeThemeOverride).toHaveBeenCalledWith("light");
+  });
+
+  const renderReader = () =>
+    render(
+      <MessageReader
+        messageId={7}
+        accountId={1}
+        threadId="thr-1-7"
+        threaded={false}
+        globalTheme="light"
+        themeOverride="inherit"
+        onChangeThemeOverride={vi.fn()}
+        onReply={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleStar={vi.fn()}
+        onArchive={vi.fn()}
+        onDelete={vi.fn()}
+      />
+    );
+
+  it("downloads the rest of a partially synced message when it is opened", async () => {
+    const partial = {
+      ...sampleMessage,
+      bodyHtml: null,
+      bodyText: "The beginning",
+      isPartial: true,
+    };
+    vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce(partial);
+    const load = vi.spyOn(api, "loadFullMessage").mockResolvedValueOnce({
+      ...partial,
+      bodyText: "The whole text",
+      isPartial: false,
+    });
+
+    renderReader();
+    expect(await screen.findByText("The whole text")).toBeInTheDocument();
+    expect(load).toHaveBeenCalledWith(7);
+    expect(screen.queryByText(/Downloading the rest/)).not.toBeInTheDocument();
+  });
+
+  it("saves a high-risk attachment only after confirmation, and reports failures", async () => {
+    vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce(sampleMessage);
+    const save = vi
+      .spyOn(api, "saveAttachment")
+      .mockRejectedValueOnce("Connection problem");
+
+    renderReader();
+    fireEvent.click(await screen.findByText("invoice.exe"));
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
+    expect(save).toHaveBeenCalledWith(1);
+    expect(
+      await screen.findByText(/Couldn't save invoice.exe: Connection problem/)
+    ).toBeInTheDocument();
   });
 });

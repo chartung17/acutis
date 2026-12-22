@@ -1,5 +1,8 @@
+pub mod accounts;
+pub mod migrations;
 pub mod queries;
 pub mod seed;
+pub mod sync_store;
 
 use std::path::Path;
 use std::time::Duration;
@@ -39,8 +42,9 @@ impl Database {
             .build(manager)?;
 
         {
-            let conn = pool.get()?;
+            let mut conn = pool.get()?;
             conn.execute_batch(SCHEMA_SQL)?;
+            migrations::run(&mut conn)?;
         }
 
         // Restrict SQLite DB + WAL/SHM files to owner-only (0600 on Unix)

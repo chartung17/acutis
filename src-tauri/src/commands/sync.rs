@@ -1,0 +1,242 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use tauri::{Manager, State};
+
+use crate::db::accounts::{self, AccountConfig};
+use crate::db::{queries, sync_store};
+use crate::error::{blocking, AppError, AppResult};
+use crate::models::MessageDetail;
+use crate::security;
+use crate::sync::providers::{self, ServerSettings};
+use crate::sync::{mime, AccountSyncStatus};
+use crate::AppState;
+
+/// Deliberately has no `Debug`: it carries a password.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewAccount {
+    pub email: String,
+    pub display_name: String,
+    pub provider: String,
+    pub username: String,
+    pub password: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_security: String,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: String,
+}
+
+impl NewAccount {
+    fn into_config(self) -> AppResult<(AccountConfig, String)> {
+        let email = self.email.trim().to_string();
+        if providers::suggest(&email).is_none() {
+            return Err(AppError::InvalidInput(
+                "Enter a valid email address".to_string(),
+            ));
+        }
+        let required = |label: &str, value: &str| {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                Err(AppError::InvalidInput(format!("{label} is required")))
+            } else {
+                Ok(value)
+            }
+        };
+        let username = self.username.trim();
+        let config = AccountConfig {
+            id: 0,
+            display_name: self.display_name.trim().to_string(),
+            username: if username.is_empty() {
+                email.clone()
+            } else {
+                username.to_string()
+            },
+            imap_host: required("Incoming server", &self.imap_host)?,
+            imap_port: self.imap_port,
+            imap_security: self.imap_security,
+            smtp_host: required("Outgoing server", &self.smtp_host)?,
+            smtp_port: self.smtp_port,
+            smtp_security: self.smtp_security,
+            auth_type: "password".to_string(),
+            provider: self.provider,
+            email,
+        };
+        let password = normalize_password(&config.provider, &self.password);
+        if password.is_empty() {
+            return Err(AppError::InvalidInput("Password is required".to_string()));
+        }
+        Ok((config, password))
+    }
+}
+
+/// Google displays app passwords in groups of four, but the spaces are not part of them.
+fn normalize_password(provider: &str, password: &str) -> String {
+    if provider == "gmail" {
+        password.split_whitespace().collect()
+    } else {
+        password.to_string()
+    }
+}
+
+#[tauri::command]
+pub fn suggest_server_settings(email: String) -> Option<ServerSettings> {
+    providers::suggest(&email)
+}
+
+/// Signs in to verify the settings, then saves the account and starts syncing it.
+#[tauri::command]
+pub async fn add_account(state: State<'_, AppState>, account: NewAccount) -> AppResult<i64> {
+    let (config, password) = account.into_config()?;
+    let sync = state.sync()?;
+    sync.test_sign_in(&config, &password).await?;
+
+    let db = state.db.clone();
+    let email = config.email.clone();
+    let id = blocking(move || accounts::insert_account(&*db.conn()?, &config)).await?;
+    if let Err(e) = sync.set_password(&email, password).await {
+        let db = state.db.clone();
+        blocking(move || accounts::delete_account(&*db.conn()?, id)).await?;
+        return Err(e);
+    }
+    sync.start(id);
+    Ok(id)
+}
+
+/// Replaces a rejected or changed password.
+#[tauri::command]
+pub async fn update_account_password(
+    state: State<'_, AppState>,
+    account_id: i64,
+    password: String,
+) -> AppResult<()> {
+    let sync = state.sync()?;
+    let db = state.db.clone();
+    let account = blocking(move || accounts::get_live_account(&*db.conn()?, account_id))
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
+    let password = normalize_password(&account.provider, &password);
+    sync.test_sign_in(&account, &password).await?;
+    sync.set_password(&account.email, password).await?;
+    sync.start(account_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_account(state: State<'_, AppState>, account_id: i64) -> AppResult<()> {
+    state.sync()?.remove_account(account_id).await
+}
+
+#[tauri::command]
+pub async fn remove_demo_data(state: State<'_, AppState>) -> AppResult<usize> {
+    let _guard = state.mutation_lock.lock().await;
+    let db = state.db.clone();
+    let removed = blocking(move || accounts::delete_demo_accounts(&*db.conn()?)).await?;
+    state.search.notify_indexer();
+    Ok(removed)
+}
+
+#[tauri::command]
+pub fn sync_now(state: State<'_, AppState>, account_id: Option<i64>) -> AppResult<()> {
+    state.sync()?.sync_now(account_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_sync_statuses(state: State<'_, AppState>) -> AppResult<Vec<AccountSyncStatus>> {
+    Ok(state.sync()?.statuses())
+}
+
+/// Downloads the rest of a large message and returns it complete.
+#[tauri::command]
+pub async fn load_full_message(
+    state: State<'_, AppState>,
+    message_id: i64,
+) -> AppResult<MessageDetail> {
+    state.sync()?.complete_message(message_id).await?;
+    let db = state.db.clone();
+    blocking(move || queries::get_message_detail(&*db.conn()?, message_id)).await
+}
+
+/// Saves an attachment to the Downloads folder without opening it. Returns the file's path.
+#[tauri::command]
+pub async fn save_attachment(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    attachment_id: i64,
+) -> AppResult<String> {
+    let dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| AppError::NotFound(format!("Downloads folder: {e}")))?;
+    let db = state.db.clone();
+    let (message_id, part_index, filename) =
+        blocking(move || sync_store::attachment_source(&*db.conn()?, attachment_id)).await?;
+    let raw = state.sync()?.fetch_raw(message_id).await?;
+    blocking(move || {
+        let bytes = mime::attachment_bytes(&raw, part_index).ok_or_else(|| {
+            AppError::NotFound("The attachment is missing from this message".to_string())
+        })?;
+        let path = write_download(&dir, &filename, &bytes)?;
+        Ok(path.display().to_string())
+    })
+    .await
+}
+
+/// Writes a file under a sanitized name, never overwriting an existing one.
+fn write_download(dir: &Path, untrusted_name: &str, bytes: &[u8]) -> AppResult<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let name = security::sanitize_attachment_filename(untrusted_name);
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.clone(), String::new()),
+    };
+    for n in 0..1000 {
+        let candidate = if n == 0 {
+            dir.join(&name)
+        } else {
+            dir.join(format!("{stem} ({n}){ext}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                security::mark_as_downloaded(&candidate);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(AppError::InvalidInput(format!(
+        "Too many files named {name} in Downloads"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloads_stay_in_the_folder_and_never_overwrite() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let first = write_download(dir.path(), "../../report.pdf", b"one").unwrap();
+        let second = write_download(dir.path(), "report.pdf", b"two").unwrap();
+        assert_eq!(first, dir.path().join("report.pdf"));
+        assert_eq!(second, dir.path().join("report (1).pdf"));
+        assert_eq!(std::fs::read(first).unwrap(), b"one");
+        assert_eq!(std::fs::read(second).unwrap(), b"two");
+    }
+
+    #[test]
+    fn only_gmail_app_passwords_lose_their_spaces() {
+        assert_eq!(normalize_password("gmail", "abcd efgh "), "abcdefgh");
+        assert_eq!(normalize_password("imap", "two words"), "two words");
+    }
+}

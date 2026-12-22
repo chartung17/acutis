@@ -13,6 +13,7 @@ pub struct Account {
     pub smtp_port: i64,
     pub auth_type: String,
     pub is_enabled: bool,
+    pub is_demo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,6 +141,8 @@ pub struct MessageDetail {
     pub is_read: bool,
     pub is_starred: bool,
     pub has_attachments: bool,
+    /// Only the beginning of this large message has been downloaded so far.
+    pub is_partial: bool,
     pub attachments: Vec<AttachmentInfo>,
 }
 

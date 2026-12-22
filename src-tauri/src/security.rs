@@ -106,6 +106,21 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     cleaned
 }
 
+/// Tags a saved attachment as coming from the internet, so Windows warns before running it.
+/// Best effort: some filesystems don't support the tag.
+pub fn mark_as_downloaded(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+}
+
 /// Returns true if the filename has a high-risk executable, script, HTML/SVG, or macro extension.
 pub fn is_high_risk_attachment(filename: &str) -> bool {
     let sanitized = sanitize_attachment_filename(filename);

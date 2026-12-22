@@ -261,11 +261,62 @@ export function MessageReader({
   const [warningAttachment, setWarningAttachment] =
     useState<AttachmentInfo | null>(null);
 
+  const [completingIds, setCompletingIds] = useState<Set<number>>(new Set());
+  const [notice, setNotice] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
+
+  const saveAttachment = async (att: AttachmentInfo) => {
+    setWarningAttachment(null);
+    setNotice({ text: `Downloading ${att.filename}...`, isError: false });
+    try {
+      const path = await api.saveAttachment(att.id);
+      setNotice({ text: `Saved to ${path}`, isError: false });
+    } catch (err) {
+      setNotice({
+        text: `Couldn't save ${att.filename}: ${String(err)}`,
+        isError: true,
+      });
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
     setWarningAttachment(null);
+    setNotice(null);
+    setCompletingIds(new Set());
+
+    // Large messages are synced from their first part; fetch the rest when one is opened.
+    const completePartial = (loaded: MessageDetail[]) => {
+      const partial = loaded.filter((m) => m.isPartial);
+      setCompletingIds(new Set(partial.map((m) => m.id)));
+      for (const msg of partial) {
+        api
+          .loadFullMessage(msg.id)
+          .then((full) => {
+            if (cancelled) return;
+            setMessages((prev) => prev.map((m) => (m.id === full.id ? full : m)));
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setNotice({
+              text: `Couldn't download the rest of this message: ${String(err)}`,
+              isError: true,
+            });
+          })
+          .finally(() => {
+            if (cancelled) return;
+            setCompletingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(msg.id);
+              return next;
+            });
+          });
+      }
+    };
 
     const load = threaded
       ? api.getThreadMessages(accountId, threadId)
@@ -276,6 +327,7 @@ export function MessageReader({
         if (!cancelled) {
           setMessages(res);
           setLoading(false);
+          completePartial(res);
         }
       })
       .catch((err) => {
@@ -468,11 +520,31 @@ export function MessageReader({
             </div>
             <button
               type="button"
+              onClick={() => void saveAttachment(warningAttachment)}
+              className="rounded bg-red-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-red-700"
+            >
+              Save anyway
+            </button>
+            <button
+              type="button"
               onClick={() => setWarningAttachment(null)}
               className="rounded border border-red-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 dark:border-red-700 dark:bg-slate-900 dark:text-red-200"
             >
               Dismiss
             </button>
+          </div>
+        )}
+
+        {notice && (
+          <div
+            role={notice.isError ? "alert" : "status"}
+            className={`rounded-md border px-3 py-1.5 text-xs break-all ${
+              notice.isError
+                ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
+                : "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+            }`}
+          >
+            {notice.text}
           </div>
         )}
 
@@ -501,6 +573,11 @@ export function MessageReader({
               </div>
             </header>
 
+            {completingIds.has(msg.id) && (
+              <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                Downloading the rest of this large message...
+              </p>
+            )}
             <EmailBodyFrame msg={msg} effectiveTheme={effectiveTheme} />
 
             {msg.attachments.length > 0 && (
@@ -512,12 +589,14 @@ export function MessageReader({
                     onClick={() => {
                       if (att.isHighRisk) {
                         setWarningAttachment(att);
+                      } else {
+                        void saveAttachment(att);
                       }
                     }}
                     title={
                       att.isHighRisk
                         ? "High-risk file type — click to inspect warning"
-                        : att.filename
+                        : `Save ${att.filename} to Downloads`
                     }
                     className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
                       att.isHighRisk

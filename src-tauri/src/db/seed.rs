@@ -85,7 +85,7 @@ pub struct SeedAccountFolders {
 
 /// Ensures the default demo accounts and folders exist.
 pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccountFolders>> {
-    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM accounts WHERE is_demo = 1", [], |r| r.get(0))?;
     let now = chrono::Utc::now().timestamp();
 
     if existing == 0 {
@@ -119,8 +119,8 @@ pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccou
             tx.execute(
                 "INSERT INTO accounts (
                     email, display_name, provider, imap_host, imap_port,
-                    smtp_host, smtp_port, auth_type, is_enabled, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+                    smtp_host, smtp_port, auth_type, is_enabled, is_demo, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9)",
                 params![email, name, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, now],
             )?;
             let account_id = tx.last_insert_rowid();
@@ -148,7 +148,7 @@ pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccou
         tx.commit()?;
     }
 
-    let mut stmt = conn.prepare("SELECT id, email FROM accounts ORDER BY id ASC")?;
+    let mut stmt = conn.prepare("SELECT id, email FROM accounts WHERE is_demo = 1 ORDER BY id ASC")?;
     let accounts: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;

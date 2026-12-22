@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AddAccountDialog } from "./components/AddAccountDialog";
 import { ComposerTab } from "./components/ComposerTab";
+import { ManageAccountDialog } from "./components/ManageAccountDialog";
 import { MessageList } from "./components/MessageList";
 import { MessageReader } from "./components/MessageReader";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TopBar } from "./components/TopBar";
+import { Welcome } from "./components/Welcome";
 import { api } from "./lib/api";
 import type {
   Account,
+  AccountSyncStatus,
   ActiveMailbox,
   Folder,
   IndexStatus,
@@ -22,9 +26,16 @@ import type {
 } from "./types/mail";
 
 const PAGE_SIZE = 500;
+const DEMO_MESSAGE_COUNT = 2_500;
 
 export function App() {
   const [accounts, setAccounts] = useState<Account[]>([]);
+  const [accountsLoaded, setAccountsLoaded] = useState(false);
+  const [syncStatuses, setSyncStatuses] = useState<
+    Record<number, AccountSyncStatus>
+  >({});
+  const [isAddingAccount, setIsAddingAccount] = useState(false);
+  const [managedAccountId, setManagedAccountId] = useState<number | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [activeMailbox, setActiveMailbox] = useState<ActiveMailbox>({
     label: "Unified Inbox",
@@ -87,6 +98,7 @@ export function App() {
         api.getIndexStatus(),
       ]);
       setAccounts(accs);
+      setAccountsLoaded(true);
       setFolders(flds);
       setIndexStatus(status);
       setBackendError(null);
@@ -243,6 +255,90 @@ export function App() {
       fetchMessages(items.length, undefined, viewGenRef.current);
     }
   }, [debouncedQuery, isDraftView, items.length, total, isLoading, fetchMessages]);
+
+  // Background sync: refresh what's on screen when mail changes. Bursts (a first download
+  // reports every batch) are coalesced into at most one refresh per second.
+  const refreshFromSyncRef = useRef(() => {});
+  refreshFromSyncRef.current = () => {
+    refreshMetadata();
+    fetchMessages(0, Math.max(PAGE_SIZE, items.length));
+  };
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    const keep = (pending: Promise<() => void>) => {
+      pending
+        .then((stop) => (disposed ? stop() : unlisten.push(stop)))
+        .catch((err) => setBackendError(String(err)));
+    };
+    keep(
+      api.onMailChanged(() => {
+        timer ??= setTimeout(() => {
+          timer = null;
+          refreshFromSyncRef.current();
+        }, 1000);
+      })
+    );
+    keep(
+      api.onSyncStatus((status) =>
+        setSyncStatuses((prev) => ({ ...prev, [status.accountId]: status }))
+      )
+    );
+    // Statuses reported before the listeners were attached; newer events win.
+    api
+      .getSyncStatuses()
+      .then((statuses) => {
+        if (disposed) return;
+        setSyncStatuses((prev) => ({
+          ...Object.fromEntries(statuses.map((s) => [s.accountId, s])),
+          ...prev,
+        }));
+      })
+      .catch((err) => setBackendError(String(err)));
+    return () => {
+      disposed = true;
+      if (timer) clearTimeout(timer);
+      unlisten.forEach((stop) => stop());
+    };
+  }, []);
+
+  /** Closes everything that belonged to accounts that no longer exist. */
+  const forgetAccounts = useCallback(
+    (removed: Set<number>) => {
+      setSyncStatuses((prev) =>
+        Object.fromEntries(
+          Object.entries(prev).filter(([id]) => !removed.has(Number(id)))
+        )
+      );
+      setTabs((prev) =>
+        prev.filter((t) => t.kind === "inbox" || !removed.has(t.accountId))
+      );
+      setActiveTabId("inbox");
+      setSelectedId(null);
+      setActiveMailbox((prev) =>
+        prev.accountId != null && removed.has(prev.accountId)
+          ? {
+              label: "Unified Inbox",
+              accountId: null,
+              folderId: null,
+              folderRole: "inbox",
+            }
+          : prev
+      );
+      refreshMetadata();
+    },
+    [refreshMetadata]
+  );
+
+  const handleRemoveDemoData = useCallback(async () => {
+    try {
+      await api.removeDemoData();
+      forgetAccounts(new Set(accounts.filter((a) => a.isDemo).map((a) => a.id)));
+    } catch (err) {
+      setBackendError(String(err));
+    }
+  }, [accounts, forgetAccounts]);
 
   const handleSortClick = (column: SortColumn, shiftKey: boolean) => {
     setSort((prev) => {
@@ -609,6 +705,8 @@ export function App() {
         await api.seedMockMessages(count);
         await refreshMetadata();
         await fetchMessages(0);
+      } catch (err) {
+        setBackendError(String(err));
       } finally {
         setIsSeeding(false);
       }
@@ -693,6 +791,8 @@ export function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const selectedItem = items.find((m) => m.id === selectedId) ?? null;
+  const managedAccount = accounts.find((a) => a.id === managedAccountId) ?? null;
+  const showWelcome = accountsLoaded && accounts.length === 0;
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
@@ -732,7 +832,14 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {activeTab.kind === "inbox" && (
+        {activeTab.kind === "inbox" && showWelcome && (
+          <Welcome
+            isSeeding={isSeeding}
+            onAddAccount={() => setIsAddingAccount(true)}
+            onLoadDemo={() => handleSeedMessages(DEMO_MESSAGE_COUNT)}
+          />
+        )}
+        {activeTab.kind === "inbox" && !showWelcome && (
           <>
             <Sidebar
               accounts={accounts}
@@ -748,6 +855,10 @@ export function App() {
                   )
                 );
               }}
+              syncStatuses={syncStatuses}
+              onAddAccount={() => setIsAddingAccount(true)}
+              onManageAccount={setManagedAccountId}
+              onRemoveDemoData={handleRemoveDemoData}
               onSeedMessages={handleSeedMessages}
               isSeeding={isSeeding}
             />
@@ -917,7 +1028,33 @@ export function App() {
         isSearchActive={debouncedQuery.length > 0}
         indexStatus={indexStatus}
         isSeeding={isSeeding}
+        syncStatuses={syncStatuses}
+        onSyncNow={() => {
+          api.syncNow().catch((err) => setBackendError(String(err)));
+        }}
       />
+
+      {isAddingAccount && (
+        <AddAccountDialog
+          onClose={() => setIsAddingAccount(false)}
+          onAdded={() => {
+            setIsAddingAccount(false);
+            refreshMetadata();
+          }}
+        />
+      )}
+      {managedAccount && (
+        <ManageAccountDialog
+          key={managedAccount.id}
+          account={managedAccount}
+          status={syncStatuses[managedAccount.id] ?? null}
+          onClose={() => setManagedAccountId(null)}
+          onRemoved={(id) => {
+            setManagedAccountId(null);
+            forgetAccounts(new Set([id]));
+          }}
+        />
+      )}
     </div>
   );
 }

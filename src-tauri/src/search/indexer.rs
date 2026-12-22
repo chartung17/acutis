@@ -19,6 +19,46 @@ struct PendingRow {
     body: String,
 }
 
+/// Purges documents of messages that no longer exist, so deleted mail leaves the disk.
+/// Runs on the same task as indexing: a queued id is always gone from SQLite and, because ids
+/// are never reused, can't belong to a newer message.
+pub fn purge_deleted(db: &Database, search: &SearchEngine) -> AppResult<usize> {
+    let ids: Vec<i64> = {
+        let conn = db.conn()?;
+        let mut stmt = conn.prepare_cached("SELECT message_id FROM index_deletions")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        ids
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    {
+        let mut writer = search
+            .writer
+            .lock()
+            .expect("Tantivy IndexWriter mutex poisoned");
+        for id in &ids {
+            writer.delete_term(Term::from_field_u64(search.fields.message_id, *id as u64));
+        }
+        writer.commit()?;
+    }
+    search.reader.reload()?;
+
+    // Forget the queue entries only after Tantivy committed, as with `needs_index`.
+    let mut conn = db.conn()?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM index_deletions WHERE message_id = ?1")?;
+        for id in &ids {
+            stmt.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(ids.len())
+}
+
 /// Indexes up to `batch_size` rows where `needs_index = 1` into Tantivy, commits,
 /// reloads the reader, and then marks `needs_index = 0` in SQLite.
 /// Crash-safe: if a crash happens before `needs_index = 0` commits, re-indexing deletes
@@ -125,6 +165,7 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
             let search_clone = search.clone();
 
             let res = tauri::async_runtime::spawn_blocking(move || {
+                purge_deleted(&db_clone, &search_clone)?;
                 index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
             })
             .await;

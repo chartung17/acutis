@@ -9,6 +9,52 @@ export interface Account {
   smtpPort: number;
   authType: string;
   isEnabled: boolean;
+  /** Generated sample data that never connects to a server. */
+  isDemo: boolean;
+}
+
+export type ConnectionSecurity = "tls" | "starttls";
+
+export interface ServerSettings {
+  provider: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecurity: ConnectionSecurity;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: ConnectionSecurity;
+  isKnown: boolean;
+  hint: string | null;
+}
+
+export interface NewAccount {
+  email: string;
+  displayName: string;
+  provider: string;
+  /** Empty means "same as the email address". */
+  username: string;
+  password: string;
+  imapHost: string;
+  imapPort: number;
+  imapSecurity: ConnectionSecurity;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: ConnectionSecurity;
+}
+
+export type SyncState =
+  | "connecting"
+  | "syncing"
+  | "idle"
+  | "offline"
+  | "authError";
+
+export interface AccountSyncStatus {
+  accountId: number;
+  state: SyncState;
+  message: string | null;
+  lastSyncedAt: number | null;
+  remaining: number;
 }
 
 export interface Folder {
@@ -112,6 +158,8 @@ export interface MessageDetail {
   isRead: boolean;
   isStarred: boolean;
   hasAttachments: boolean;
+  /** Only the beginning of this large message has been downloaded so far. */
+  isPartial: boolean;
   attachments: AttachmentInfo[];
 }
 

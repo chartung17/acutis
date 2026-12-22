@@ -24,7 +24,7 @@ pub struct LiveSearchFilters {
 pub fn list_accounts(conn: &Connection) -> AppResult<Vec<Account>> {
     let mut stmt = conn.prepare(
         "SELECT id, email, display_name, provider, imap_host, imap_port,
-                smtp_host, smtp_port, auth_type, is_enabled
+                smtp_host, smtp_port, auth_type, is_enabled, is_demo
          FROM accounts
          ORDER BY id ASC",
     )?;
@@ -41,6 +41,7 @@ pub fn list_accounts(conn: &Connection) -> AppResult<Vec<Account>> {
                 smtp_port: row.get(7)?,
                 auth_type: row.get(8)?,
                 is_enabled: row.get::<_, i64>(9)? != 0,
+                is_demo: row.get::<_, i64>(10)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -631,7 +632,7 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
             "SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
                     m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject,
                     m.body_text, m.body_html, m.date, m.size_bytes,
-                    m.is_read, m.is_starred, m.has_attachments
+                    m.is_read, m.is_starred, m.has_attachments, m.is_partial
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
              WHERE m.id = ?1 AND m.is_deleted = 0",
@@ -656,6 +657,7 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
                     is_read: row.get::<_, i64>(15)? != 0,
                     is_starred: row.get::<_, i64>(16)? != 0,
                     has_attachments: row.get::<_, i64>(17)? != 0,
+                    is_partial: row.get::<_, i64>(18)? != 0,
                     attachments: Vec::new(),
                 })
             },
@@ -680,7 +682,7 @@ pub fn get_thread_messages(
         "SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
                 m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject,
                 m.body_text, m.body_html, m.date, m.size_bytes,
-                m.is_read, m.is_starred, m.has_attachments
+                m.is_read, m.is_starred, m.has_attachments, m.is_partial
          FROM messages m
          JOIN accounts a ON a.id = m.account_id
          WHERE m.account_id = ?1 AND m.thread_id = ?2 AND m.is_deleted = 0
@@ -708,6 +710,7 @@ pub fn get_thread_messages(
                 is_read: row.get::<_, i64>(15)? != 0,
                 is_starred: row.get::<_, i64>(16)? != 0,
                 has_attachments: row.get::<_, i64>(17)? != 0,
+                is_partial: row.get::<_, i64>(18)? != 0,
                 attachments: Vec::new(),
             })
         })?

@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod credentials;
 pub mod db;
 pub mod error;
 pub mod models;
@@ -6,66 +7,84 @@ pub mod search;
 pub mod security;
 pub mod sync;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use tauri::Manager;
-use tracing::info;
+use tauri::{Emitter, Manager};
+use tracing::{info, warn};
 
-use crate::db::{seed, Database};
+use crate::credentials::KeychainStore;
+use crate::db::Database;
+use crate::error::{AppError, AppResult};
 use crate::search::indexer::spawn_indexer_worker;
 use crate::search::SearchEngine;
+use crate::sync::{EventSink, SyncEvent, SyncManager};
 
 pub struct AppState {
     pub db: Database,
     pub search: SearchEngine,
     pub mutation_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// `Err` holds the reason live mail is unavailable; stored mail still works without it.
+    pub sync: Result<SyncManager, String>,
 }
 
-const INITIAL_SEED_COUNT: usize = 2_500;
-
-fn init_app_state(data_dir: PathBuf) -> Result<AppState, Box<dyn std::error::Error>> {
-    security::create_private_dir(&data_dir)?;
-    let db_path = data_dir.join("acutis.db");
-    let index_dir = data_dir.join("tantivy_index");
-
-    let db = Database::open(&db_path)?;
-    let search = SearchEngine::open(&index_dir)?;
-
-    // Seed initial realistic dataset on first launch so Phase 1 is immediately testable
-    {
-        let mut conn = db.conn()?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-        if count == 0 {
-            info!(
-                count = INITIAL_SEED_COUNT,
-                "Seeding initial demo dataset for Acutis Mail"
-            );
-            seed::seed_messages(&mut conn, INITIAL_SEED_COUNT)?;
-        } else {
-            // Reconcile if Tantivy index directory was recreated/empty while SQLite holds indexed mail
-            let indexed_in_sqlite: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM messages WHERE is_deleted = 0 AND needs_index = 0",
-                [],
-                |r| r.get(0),
-            )?;
-            if indexed_in_sqlite > 0 && search.reader.searcher().num_docs() == 0 {
-                info!(
-                    indexed_in_sqlite,
-                    "Tantivy index is empty while SQLite has acknowledged rows; scheduling full rebuild"
-                );
-                conn.execute(
-                    "UPDATE messages SET needs_index = 1 WHERE is_deleted = 0",
-                    [],
-                )?;
-            }
-        }
+impl AppState {
+    pub fn sync(&self) -> AppResult<&SyncManager> {
+        self.sync
+            .as_ref()
+            .map_err(|reason| AppError::Network(reason.clone()))
     }
+}
 
-    Ok(AppState {
-        db,
-        search,
-        mutation_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
-    })
+fn open_storage(data_dir: &Path) -> AppResult<(Database, SearchEngine)> {
+    security::create_private_dir(data_dir)?;
+    let db = Database::open(&data_dir.join("acutis.db"))?;
+    let search = SearchEngine::open(&data_dir.join("tantivy_index"))?;
+
+    // Reconcile if Tantivy index directory was recreated/empty while SQLite holds indexed mail
+    let conn = db.conn()?;
+    let indexed_in_sqlite: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM messages WHERE is_deleted = 0 AND needs_index = 0",
+        [],
+        |r| r.get(0),
+    )?;
+    if indexed_in_sqlite > 0 && search.reader.searcher().num_docs() == 0 {
+        info!(
+            indexed_in_sqlite,
+            "Tantivy index is empty while SQLite has acknowledged rows; scheduling full rebuild"
+        );
+        conn.execute(
+            "UPDATE messages SET needs_index = 1 WHERE is_deleted = 0",
+            [],
+        )?;
+    }
+    drop(conn);
+    Ok((db, search))
+}
+
+fn start_sync(
+    app: tauri::AppHandle,
+    db: &Database,
+    search: &SearchEngine,
+) -> AppResult<SyncManager> {
+    let events: EventSink = Arc::new(move |event| {
+        let result = match event {
+            SyncEvent::Status(status) => app.emit("sync-status", status),
+            SyncEvent::MailChanged { account_id } => app.emit("mail-changed", account_id),
+        };
+        if let Err(e) = result {
+            warn!(error = %e, "could not notify the window");
+        }
+    });
+    let manager = SyncManager::new(
+        db.clone(),
+        search.clone(),
+        Arc::new(KeychainStore),
+        sync::net::tls_config(&[])?,
+        events,
+    );
+    manager.start_all()?;
+    Ok(manager)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -84,11 +103,20 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| PathBuf::from(".acutis-data"));
 
-            let state = init_app_state(data_dir)?;
-            spawn_indexer_worker(state.db.clone(), state.search.clone());
-            state.search.notify_indexer();
+            let (db, search) = open_storage(&data_dir)?;
+            spawn_indexer_worker(db.clone(), search.clone());
+            search.notify_indexer();
 
-            app.manage(state);
+            let sync = start_sync(app.handle().clone(), &db, &search).map_err(|e| {
+                warn!(error = %e, "live mail is unavailable");
+                e.to_string()
+            });
+            app.manage(AppState {
+                db,
+                search,
+                mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+                sync,
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -110,6 +138,15 @@ pub fn run() {
             commands::drafts::delete_draft,
             commands::drafts::autocomplete_addresses,
             commands::security::open_external_url,
+            commands::sync::suggest_server_settings,
+            commands::sync::add_account,
+            commands::sync::update_account_password,
+            commands::sync::remove_account,
+            commands::sync::remove_demo_data,
+            commands::sync::sync_now,
+            commands::sync::get_sync_statuses,
+            commands::sync::load_full_message,
+            commands::sync::save_attachment,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Acutis Mail");
@@ -118,7 +155,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::queries;
+    use crate::db::{queries, seed};
     use crate::models::{MessageListQuery, SearchQueryRequest, SortColumn, SortDirection, SortKey};
     use crate::search::indexer::drain_all_pending;
     use crate::search::query::execute_search;
