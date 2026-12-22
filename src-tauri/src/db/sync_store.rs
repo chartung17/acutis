@@ -784,6 +784,15 @@ pub(crate) mod tests {
         (dir, db, account_id, folder_id)
     }
 
+    #[test]
+    fn accounts_sharing_a_keychain_entry_are_refused() {
+        let (_dir, db, _, _) = setup();
+        let conn = db.conn().unwrap();
+        assert!(insert_account(&conn, &account("Me@Example.com")).is_err());
+        insert_account(&conn, &account("jos\u{e9}@example.com")).unwrap();
+        assert!(insert_account(&conn, &account("JOS\u{c9}@example.com")).is_err());
+    }
+
     fn message(uid: u32, id: &str, references: &[&str], reply_to: Option<&str>) -> IncomingMessage {
         IncomingMessage {
             uid,
