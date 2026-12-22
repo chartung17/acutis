@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
+  AttachmentInfo,
   Account,
   AccountSyncStatus,
   AddressSuggestion,
@@ -102,8 +103,12 @@ export const api = {
     invoke<MessageDetail>("load_full_message", { messageId }),
 
   /** Resolves to the saved file's path. */
-  saveAttachment: (attachmentId: number) =>
-    invoke<string>("save_attachment", { attachmentId }),
+  saveAttachment: (att: AttachmentInfo) =>
+    invoke<string>("save_attachment", {
+      messageId: att.messageId,
+      attachmentId: att.id,
+      filename: att.filename,
+    }),
 
   onSyncStatus: (handler: (status: AccountSyncStatus) => void) =>
     listen<AccountSyncStatus>("sync-status", (e) => handler(e.payload)),

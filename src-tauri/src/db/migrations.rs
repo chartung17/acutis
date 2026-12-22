@@ -30,6 +30,10 @@ const MIGRATIONS: &[&str] = &[
         ON messages(remote_folder_id, imap_uid)
         WHERE remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL;
 
+    -- Finds replies that were downloaded before the message they answer.
+    CREATE INDEX idx_messages_in_reply_to ON messages(account_id, in_reply_to)
+        WHERE in_reply_to IS NOT NULL;
+
     ALTER TABLE attachments ADD COLUMN part_index INTEGER;
 
     -- Message ids are never reused, so an open tab can't end up pointing at a different message.

@@ -169,13 +169,14 @@ pub fn apply_flags(
     Ok(changed)
 }
 
-/// Records that the folder fully matches the server as of this state.
+/// Records that the folder matches the server as of this state. `remote_exists` is `None` if some
+/// messages could not be downloaded, so the next sync looks for them again.
 pub fn save_folder_state(
     conn: &Connection,
     folder_id: i64,
     highest_modseq: Option<u64>,
     last_uid: u32,
-    remote_exists: u32,
+    remote_exists: Option<u32>,
 ) -> AppResult<()> {
     conn.execute(
         "UPDATE folders SET highest_modseq = ?2, last_uid = ?3, remote_exists_count = ?4,
@@ -227,7 +228,7 @@ pub fn insert_messages(
             folder_id,
             m.uid,
             p.message_id,
-            p.in_reply_to,
+            p.in_reply_to.as_ref().or(p.references.last()),
             (!p.references.is_empty()).then(|| p.references.join(" ")),
             thread_id,
             p.from_name,
@@ -307,10 +308,6 @@ fn resolve_thread(
         Some(mid) => format!("ref:{mid}"),
         None => format!("msg:{id}"),
     };
-    if parents.is_empty() {
-        return Ok(own);
-    }
-
     let mut known = None;
     let mut stmt = tx.prepare_cached(
         "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2 LIMIT 1",
@@ -324,12 +321,24 @@ fn resolve_thread(
             break;
         }
     }
-    let thread = known.unwrap_or_else(|| format!("ref:{}", parents[0]));
+    let thread = known.unwrap_or_else(|| match parents.first() {
+        Some(oldest) => format!("ref:{oldest}"),
+        None => own.clone(),
+    });
     if thread != own {
         tx.prepare_cached(
             "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND thread_id = ?2",
         )?
         .execute(params![account_id, own, thread])?;
+    }
+    // Replies that arrived earlier may know ancestors this message doesn't mention.
+    if let Some(mid) = &p.message_id {
+        tx.prepare_cached(
+            "UPDATE messages SET thread_id = ?3
+             WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
+                (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+        )?
+        .execute(params![account_id, mid, thread])?;
     }
     Ok(thread)
 }
@@ -376,15 +385,22 @@ pub fn remote_location(conn: &Connection, message_id: i64) -> AppResult<RemoteLo
     .ok_or_else(|| AppError::NotFound("This message is not available on a mail server".to_string()))
 }
 
-/// Returns the message id, position within the message, and original filename.
-pub fn attachment_source(conn: &Connection, attachment_id: i64) -> AppResult<(i64, i64, String)> {
+/// Returns the position within the message, and original filename. Attachment ids can be reused
+/// after a sync, so the message and the (sanitized) name the user saw must match too.
+pub fn attachment_source(
+    conn: &Connection,
+    attachment_id: i64,
+    message_id: i64,
+    shown_name: &str,
+) -> AppResult<(i64, String)> {
     conn.query_row(
-        "SELECT message_id, part_index, filename FROM attachments
-         WHERE id = ?1 AND part_index IS NOT NULL",
-        [attachment_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        "SELECT part_index, filename FROM attachments
+         WHERE id = ?1 AND message_id = ?2 AND part_index IS NOT NULL",
+        [attachment_id, message_id],
+        |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
     )
     .optional()?
+    .filter(|(_, name)| crate::security::sanitize_attachment_filename(name) == shown_name)
     .ok_or_else(|| AppError::NotFound("This attachment has no downloadable content".to_string()))
 }
 
@@ -475,6 +491,42 @@ pub(crate) mod tests {
             }
             assert_eq!(thread_count(&conn), 1, "order {order:?}");
         }
+    }
+
+    #[test]
+    fn a_late_parent_joins_replies_that_know_older_ancestors() {
+        for order in [[0, 1], [1, 0]] {
+            let (_dir, db, account_id, folder_id) = setup();
+            let mut conn = db.conn().unwrap();
+            for idx in order {
+                let mut both = vec![
+                    message(1, "<c>", &["<b>"], None),
+                    message(2, "<d>", &["<a>", "<b>", "<c>"], None),
+                ];
+                let m = both.swap_remove(idx);
+                insert_messages(&mut conn, account_id, folder_id, &[m]).unwrap();
+            }
+            assert_eq!(thread_count(&conn), 1, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn attachments_are_found_only_as_shown() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn
+            .query_row("SELECT id FROM messages", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes,
+                is_inline, part_index) VALUES (5, ?1, 'a.pdf', 'application/pdf', 1, 0, 2)",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(attachment_source(&conn, 5, id, "a.pdf").unwrap().0, 2);
+        assert!(attachment_source(&conn, 5, id + 1, "a.pdf").is_err());
+        assert!(attachment_source(&conn, 5, id, "b.pdf").is_err());
     }
 
     #[test]

@@ -17,6 +17,7 @@ struct PendingRow {
     from: String,
     to: String,
     body: String,
+    is_partial: bool,
 }
 
 /// Purges documents of messages that no longer exist, so deleted mail leaves the disk.
@@ -73,7 +74,7 @@ pub fn index_pending_batch(
         let mut stmt = conn.prepare_cached(
             "SELECT id, account_id, date, subject,
                     TRIM(from_name || ' ' || from_addr) AS from_full,
-                    to_addrs, body_text
+                    to_addrs, body_text, is_partial
              FROM messages
              WHERE needs_index = 1
              ORDER BY id ASC
@@ -89,6 +90,7 @@ pub fn index_pending_batch(
                     from: r.get(4)?,
                     to: r.get(5)?,
                     body: r.get(6)?,
+                    is_partial: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -133,9 +135,12 @@ pub fn index_pending_batch(
         let tx = conn.transaction()?;
         {
             let mut stmt =
-                tx.prepare_cached("UPDATE messages SET needs_index = 0 WHERE id = ?1")?;
+                // A message completed since it was read has a longer body still to be indexed.
+                tx.prepare_cached(
+                    "UPDATE messages SET needs_index = 0 WHERE id = ?1 AND is_partial = ?2",
+                )?;
             for row in &rows {
-                stmt.execute([row.id])?;
+                stmt.execute(rusqlite::params![row.id, row.is_partial])?;
             }
         }
         tx.commit()?;

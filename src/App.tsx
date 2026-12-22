@@ -97,7 +97,10 @@ export function App() {
         api.listFolders(null),
         api.getIndexStatus(),
       ]);
-      setAccounts(accs);
+      // A new array would restart the message list from its first page.
+      setAccounts((prev) =>
+        JSON.stringify(prev) === JSON.stringify(accs) ? prev : accs
+      );
       setAccountsLoaded(true);
       setFolders(flds);
       setIndexStatus(status);
@@ -258,8 +261,10 @@ export function App() {
 
   // Background sync: refresh what's on screen when mail changes. Bursts (a first download
   // reports every batch) are coalesced into at most one refresh per second.
+  const [syncTick, setSyncTick] = useState(0);
   const refreshFromSyncRef = useRef(() => {});
   refreshFromSyncRef.current = () => {
+    setSyncTick((n) => n + 1);
     refreshMetadata();
     fetchMessages(0, Math.max(PAGE_SIZE, items.length));
   };
@@ -901,6 +906,7 @@ export function App() {
                       accountId={selectedItem.accountId}
                       threadId={selectedItem.threadId}
                       threaded={threaded}
+                      refreshKey={syncTick}
                       globalTheme={theme}
                       themeOverride={previewThemeOverride}
                       onChangeThemeOverride={setPreviewThemeOverride}
@@ -935,6 +941,7 @@ export function App() {
             accountId={activeTab.accountId}
             threadId={activeTab.threadId}
             threaded={threaded}
+            refreshKey={syncTick}
             globalTheme={theme}
             themeOverride={activeTab.themeOverride}
             onChangeThemeOverride={(override) =>
