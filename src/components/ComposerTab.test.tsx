@@ -197,6 +197,36 @@ describe("ComposerTab", () => {
     await act(async () => expect(await close!()).toBe(true));
   });
 
+  it("waits for a file added while closing", async () => {
+    let save: () => void = () => {};
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      (input) =>
+        new Promise((resolve) => {
+          save = () => resolve({ ...input, id: 7, attachments: [], updatedAt: 0 });
+        })
+    );
+    let finish: (result: DraftAttachment[]) => void = () => {};
+    vi.spyOn(api, "addDraftAttachment").mockReturnValue(
+      new Promise((resolve) => (finish = resolve))
+    );
+    let close: (() => Promise<boolean>) | null = null;
+    renderComposer({ registerCloseGuard: (guard) => (close = guard) });
+    const closed = vi.fn();
+    const closing = close!().then(closed);
+    await waitFor(() => expect(api.saveDraft).toHaveBeenCalled());
+    fireEvent.change(screen.getByLabelText("Attach files"), {
+      target: { files: [new File(["a"], "a.txt")] },
+    });
+    await act(async () => save());
+    await waitFor(() => expect(api.addDraftAttachment).toHaveBeenCalled());
+    expect(closed).not.toHaveBeenCalled();
+    await act(async () => {
+      finish([{ id: 1, filename: "a.txt", sizeBytes: 1 }]);
+      await closing;
+    });
+    expect(closed).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it("carries the original's files along when forwarding", async () => {
     const attach = vi
       .spyOn(api, "attachFromMessage")
