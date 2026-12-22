@@ -16,6 +16,10 @@ reviews:
   auto_review:
     enabled: true
     drafts: false
+    # Also review stacked pull requests, whose base is another feature branch rather than main.
+    base_branches:
+      - "claude/.*"
+      - "feat/.*"
   tools:
     gitleaks:
       enabled: true
