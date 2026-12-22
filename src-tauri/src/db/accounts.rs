@@ -63,6 +63,13 @@ pub fn live_account_ids(conn: &Connection) -> AppResult<Vec<i64>> {
     Ok(ids)
 }
 
+/// The lowest id a new account or folder may get. Work still running for a deleted one must never
+/// match its replacement, but SQLite reuses the ids of deleted rows. Time in microseconds doesn't
+/// repeat, and fits in a JavaScript number.
+pub fn min_new_id() -> i64 {
+    chrono::Utc::now().timestamp_micros()
+}
+
 /// Inserts an account and returns its id. `account.id` is ignored.
 pub fn insert_account(conn: &Connection, account: &AccountConfig) -> AppResult<i64> {
     let now = chrono::Utc::now().timestamp();
@@ -80,8 +87,9 @@ pub fn insert_account(conn: &Connection, account: &AccountConfig) -> AppResult<i
         "INSERT INTO accounts (
             email, display_name, provider, username, imap_host, imap_port, imap_security,
             smtp_host, smtp_port, smtp_security, auth_type, is_enabled, is_demo,
-            created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12, ?12)",
+            created_at, updated_at, id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, 0, ?12, ?12,
+            MAX(?13, (SELECT COALESCE(MAX(id), 0) + 1 FROM accounts)))",
         params![
             account.email,
             account.display_name,
@@ -94,7 +102,8 @@ pub fn insert_account(conn: &Connection, account: &AccountConfig) -> AppResult<i
             account.smtp_port,
             account.smtp_security,
             account.auth_type,
-            now
+            now,
+            min_new_id()
         ],
     )?;
     Ok(conn.last_insert_rowid())

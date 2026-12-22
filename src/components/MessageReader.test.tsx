@@ -99,7 +99,7 @@ describe("MessageReader", () => {
     expect(onChangeThemeOverride).toHaveBeenCalledWith("light");
   });
 
-  const reader = (refreshKey = 0) => (
+  const reader = (refreshKey = 0, onToggleStar: () => void | Promise<void> = vi.fn()) => (
       <MessageReader
         refreshKey={refreshKey}
         messageId={7}
@@ -111,12 +111,51 @@ describe("MessageReader", () => {
         onChangeThemeOverride={vi.fn()}
         onReply={vi.fn()}
         onToggleRead={vi.fn()}
-        onToggleStar={vi.fn()}
+        onToggleStar={onToggleStar}
         onArchive={vi.fn()}
         onDelete={vi.fn()}
       />
   );
   const renderReader = () => render(reader());
+
+  it("keeps a star that is still being saved when a refresh reads the old value", async () => {
+    const msg = { ...sampleMessage, bodyHtml: null, bodyText: "Before" };
+    vi.spyOn(api, "getMessageDetail")
+      .mockResolvedValueOnce(msg)
+      .mockResolvedValueOnce({ ...msg, bodyText: "Read too early" })
+      .mockResolvedValueOnce({ ...msg, bodyText: "Unstarred elsewhere" });
+    let saved: () => void = () => {};
+    const save = () => new Promise<void>((resolve) => (saved = resolve));
+
+    const view = render(reader(0, save));
+    fireEvent.click(await screen.findByTitle("Star"));
+    view.rerender(reader(1, save));
+    expect(await screen.findByText("Read too early")).toBeInTheDocument();
+    expect(screen.getByTitle("Unstar")).toBeInTheDocument();
+
+    // Once saved, changes made elsewhere are shown again.
+    saved();
+    await new Promise((resolve) => setTimeout(resolve));
+    view.rerender(reader(2, save));
+    expect(await screen.findByText("Unstarred elsewhere")).toBeInTheDocument();
+    expect(screen.getByTitle("Star")).toBeInTheDocument();
+  });
+
+  it("completes a message even if mail is synced during the first load", async () => {
+    const partial = { ...sampleMessage, bodyHtml: null, bodyText: "Start", isPartial: true };
+    const full = { ...partial, bodyText: "The whole text", isPartial: false };
+    let load: (m: MessageDetail) => void = () => {};
+    vi.spyOn(api, "getMessageDetail")
+      .mockReturnValueOnce(new Promise((resolve) => (load = resolve)))
+      .mockResolvedValue(partial);
+    vi.spyOn(api, "loadFullMessage").mockResolvedValue(full);
+
+    const view = render(reader(0));
+    view.rerender(reader(1));
+    await new Promise((resolve) => setTimeout(resolve));
+    load(partial);
+    expect(await screen.findByText("The whole text")).toBeInTheDocument();
+  });
 
   it("shows mail synced while it is open and keeps a flag changed during a download", async () => {
     const partial = { ...sampleMessage, bodyHtml: null, bodyText: "Start", isPartial: true };

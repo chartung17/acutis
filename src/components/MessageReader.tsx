@@ -38,8 +38,9 @@ interface MessageReaderProps {
   themeOverride: TabThemeOverride;
   onChangeThemeOverride: (override: TabThemeOverride) => void;
   onReply: (msg: MessageDetail, mode: "reply" | "reply_all" | "forward") => void;
-  onToggleRead: (msg: MessageDetail) => void;
-  onToggleStar: (msg: MessageDetail) => void;
+  /** Flag changes are saved when these settle. */
+  onToggleRead: (msg: MessageDetail) => void | Promise<void>;
+  onToggleStar: (msg: MessageDetail) => void | Promise<void>;
   onArchive: (msgId: number) => void;
   onDelete: (msgId: number, folderId: number) => void;
   /** Changes whenever synced mail may have changed. */
@@ -283,13 +284,28 @@ export function MessageReader({
 
   // Messages whose remainder has been requested, so a refresh doesn't ask again.
   const requestedRef = useRef(new Set<number>());
-  // Counts flag changes, to recognize data that was read before one.
+  // Flag changes being saved, and a count of all starts and finishes. Together they recognize
+  // data that may have been read before a change was saved.
+  const pendingFlagsRef = useRef(0);
   const flagChangesRef = useRef(0);
+  const saveFlag = (saved: void | Promise<void>) => {
+    flagChangesRef.current += 1;
+    pendingFlagsRef.current += 1;
+    void Promise.resolve(saved).finally(() => {
+      flagChangesRef.current += 1;
+      pendingFlagsRef.current -= 1;
+    });
+  };
+  const refreshKeyRef = useRef(refreshKey);
+  refreshKeyRef.current = refreshKey;
+  // The refresh that the messages on screen already include.
+  const shownKeyRef = useRef(refreshKey);
   const completeRef = useRef<(loaded: MessageDetail[]) => void>(() => {});
 
   useEffect(() => {
     let cancelled = false;
     requestedRef.current = new Set();
+    shownKeyRef.current = refreshKeyRef.current;
     setLoading(true);
     setError(null);
     setWarningAttachment(null);
@@ -361,7 +377,8 @@ export function MessageReader({
 
   // Pick up new replies and changes made elsewhere, without disturbing what is on screen.
   useEffect(() => {
-    if (refreshKey === 0) return;
+    // A refresh during the first load waits for it, as its result could be older.
+    if (loading || error || refreshKey === shownKeyRef.current) return;
     let cancelled = false;
     const flagChanges = flagChangesRef.current;
     const load = threaded
@@ -370,25 +387,26 @@ export function MessageReader({
     load
       .then((latest) => {
         // A message deleted elsewhere stays readable until the reader is closed.
-        if (cancelled || latest.length === 0) return;
-        setMessages((prev) => {
-          if (prev.length === 0) return prev;
-          return latest.map((next) => {
+        if (cancelled) return;
+        shownKeyRef.current = refreshKey;
+        if (latest.length === 0) return;
+        const flagsSaved =
+          pendingFlagsRef.current === 0 && flagChanges === flagChangesRef.current;
+        setMessages((prev) =>
+          latest.map((next) => {
             const current = prev.find((m) => m.id === next.id);
             if (!current) return next;
             if (next.isPartial && !current.isPartial) return current;
-            return flagChanges === flagChangesRef.current
-              ? next
-              : withContentOf(current, next);
-          });
-        });
+            return flagsSaved ? next : withContentOf(current, next);
+          })
+        );
         completeRef.current(latest);
       })
       .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, [refreshKey, messageId, accountId, threadId, threaded]);
+  }, [refreshKey, loading, error, messageId, accountId, threadId, threaded]);
 
   const effectiveTheme: ThemeMode =
     themeOverride === "inherit" ? globalTheme : themeOverride;
@@ -475,8 +493,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
-              flagChangesRef.current += 1;
-              onToggleRead(primaryMsg);
+              saveFlag(onToggleRead(primaryMsg));
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === primaryMsg.id ? { ...m, isRead: !m.isRead } : m
@@ -495,8 +512,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
-              flagChangesRef.current += 1;
-              onToggleStar(primaryMsg);
+              saveFlag(onToggleStar(primaryMsg));
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === primaryMsg.id ? { ...m, isStarred: !m.isStarred } : m

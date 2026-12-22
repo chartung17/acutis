@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::db::accounts::min_new_id;
 use crate::error::{AppError, AppResult};
 use crate::sync::folders::FolderPlan;
 use crate::sync::imap::MessageFlags;
@@ -67,11 +68,19 @@ pub fn reconcile_folders(
     }
     for plan in plans {
         tx.execute(
-            "INSERT INTO folders (account_id, name, imap_path, role, exists_remote)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO folders (account_id, name, imap_path, role, exists_remote, id)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                MAX(?6, (SELECT COALESCE(MAX(id), 0) + 1 FROM folders)))
              ON CONFLICT(account_id, imap_path) DO UPDATE SET
                 name = excluded.name, role = excluded.role, exists_remote = excluded.exists_remote",
-            params![account_id, plan.name, plan.path, plan.role, plan.exists_remote],
+            params![
+                account_id,
+                plan.name,
+                plan.path,
+                plan.role,
+                plan.exists_remote,
+                min_new_id()
+            ],
         )?;
     }
     tx.commit()?;
@@ -491,6 +500,23 @@ pub(crate) mod tests {
             }
             assert_eq!(thread_count(&conn), 1, "order {order:?}");
         }
+    }
+
+    #[test]
+    fn late_work_for_a_removed_account_cannot_reach_its_replacement() {
+        let (_dir, db, old_account, old_folder) = setup();
+        let mut conn = db.conn().unwrap();
+        crate::db::accounts::delete_account(&conn, old_account).unwrap();
+        let new_account = insert_account(&conn, &account("me@example.com")).unwrap();
+        reconcile_folders(&mut conn, new_account, &[plan("INBOX", "inbox")]).unwrap();
+        let new_folder = syncable_folders(&conn, new_account).unwrap()[0].id;
+        assert_ne!(old_account, new_account);
+        assert_ne!(old_folder, new_folder);
+
+        let late = [message(1, "<a>", &[], None)];
+        assert!(insert_messages(&mut conn, old_account, old_folder, &late).is_err());
+        assert!(reconcile_folders(&mut conn, old_account, &[plan("X", "custom")]).is_err());
+        assert!(local_uids(&conn, new_folder).unwrap().is_empty());
     }
 
     #[test]
