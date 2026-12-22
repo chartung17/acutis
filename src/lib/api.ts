@@ -81,7 +81,9 @@ export const api = {
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
 
-  sendDraft: (draftId: number) => invoke<void>("send_draft", { draftId }),
+  /** Fails if the draft was not sent. "unknown" means it may have been, now or earlier. */
+  sendDraft: (draftId: number, resend = false) =>
+    invoke<"sent" | "unknown">("send_draft", { draftId, resend }),
 
   /** Attaches a file and resolves to all of the draft's attachments. */
   addDraftAttachment: async (draftId: number, file: File) =>

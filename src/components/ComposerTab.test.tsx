@@ -52,14 +52,14 @@ describe("ComposerTab", () => {
   });
 
   it("saves the latest text before sending, then closes without saving again", async () => {
-    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue();
+    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue("sent");
     renderComposer({ initialBcc: "hidden@example.com" });
     fireEvent.change(screen.getByPlaceholderText("Write your message..."), {
       target: { value: "Last words" },
     });
     send();
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    expect(sendDraft).toHaveBeenCalledExactlyOnceWith(7);
+    expect(sendDraft).toHaveBeenCalledExactlyOnceWith(7, false);
     expect(saved.at(-1)).toMatchObject({
       bodyText: "Last words",
       bccAddrs: "hidden@example.com",
@@ -82,7 +82,7 @@ describe("ComposerTab", () => {
 
   it("does not send when the draft can't be saved", async () => {
     vi.spyOn(api, "saveDraft").mockRejectedValue("disk full");
-    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue();
+    const sendDraft = vi.spyOn(api, "sendDraft").mockResolvedValue("sent");
     renderComposer();
     send();
     expect(await screen.findByRole("alert")).toHaveTextContent("Not sent");
@@ -110,6 +110,51 @@ describe("ComposerTab", () => {
       expect(screen.queryByText("a.txt (2 KB)")).not.toBeInTheDocument()
     );
     expect(remove).toHaveBeenCalledWith(3);
+  });
+
+  it("waits for a removal before sending", async () => {
+    let removed: () => void = () => {};
+    vi.spyOn(api, "removeDraftAttachment").mockReturnValue(
+      new Promise((resolve) => (removed = resolve))
+    );
+    renderComposer({
+      initialDraftId: 7,
+      initialAttachments: [{ id: 1, filename: "secret.txt", sizeBytes: 1 }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Remove secret.txt" }));
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await act(async () => removed());
+    expect(screen.queryByText(/secret\.txt/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+  });
+
+  it("sends a message that may have been sent only when asked again", async () => {
+    const sendDraft = vi
+      .spyOn(api, "sendDraft")
+      .mockResolvedValueOnce("unknown")
+      .mockResolvedValueOnce("sent");
+    renderComposer();
+    send();
+    expect(await screen.findByText(/may already have been sent/)).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(sendDraft.mock.calls).toEqual([
+      [7, false],
+      [7, true],
+    ]);
+  });
+
+  it("doesn't forward without the original files unless told to", async () => {
+    const attach = vi.spyOn(api, "attachFromMessage").mockRejectedValue("offline");
+    renderComposer({ mode: "forward", forwardFilesFrom: 55 });
+    expect(await screen.findByText(/files are not attached/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/files are not attached/)).toBeInTheDocument();
+    expect(attach).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole("button", { name: "Leave them out" }));
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
   });
 
   it("carries the original's files along when forwarding", async () => {

@@ -72,7 +72,8 @@ pub fn enqueue(conn: &Connection, message_id: i64, change: Change) -> AppResult<
 
 pub fn accounts_with_changes(conn: &Connection) -> AppResult<Vec<i64>> {
     let mut stmt = conn.prepare(
-        "SELECT account_id FROM pending_changes UNION SELECT account_id FROM pending_appends",
+        "SELECT account_id FROM pending_changes UNION SELECT account_id FROM pending_appends
+         UNION SELECT f.account_id FROM pending_expunges e JOIN folders f ON f.id = e.folder_id",
     )?;
     let ids = stmt
         .query_map([], |r| r.get(0))?
@@ -156,13 +157,16 @@ fn finish_in(conn: &Connection, changes: &[PendingChange]) -> AppResult<()> {
 }
 
 /// Records where moved messages now live. `new_uids` pairs old UIDs with new ones; messages
-/// missing from it are matched by Message-ID when the target folder is next synced.
+/// missing from it are matched by Message-ID when the target folder is next synced. With
+/// `was_copied`, the originals still have to be deleted; recording that separately means a failed
+/// deletion doesn't copy the messages again.
 pub fn finish_move(
     conn: &mut Connection,
     changes: &[PendingChange],
     target_folder: i64,
     uid_validity: Option<u32>,
     new_uids: &[(u32, u32)],
+    was_copied: bool,
 ) -> AppResult<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if uid_validity.is_some() {
@@ -187,6 +191,12 @@ pub fn finish_move(
             "UPDATE messages SET remote_folder_id = ?2, imap_uid = ?3 WHERE id = ?1",
         )?
         .execute(params![c.message_id, target_folder, new_uids.get(&c.uid)])?;
+        if was_copied {
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid) VALUES (?1, ?2)",
+            )?
+            .execute(params![c.source_folder, c.uid])?;
+        }
     }
     finish_in(&tx, changes)?;
     tx.commit()?;
@@ -231,6 +241,76 @@ pub fn refuse(conn: &mut Connection, changes: &[PendingChange]) -> AppResult<usi
     }
     tx.commit()?;
     Ok(undone)
+}
+
+/// Originals of copied messages that still have to be deleted, as folder and UID.
+pub fn expunges(
+    conn: &Connection,
+    account_id: i64,
+    include_refused: bool,
+) -> AppResult<Vec<(i64, u32)>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.folder_id, e.imap_uid
+         FROM pending_expunges e JOIN folders f ON f.id = e.folder_id
+         WHERE f.account_id = ?1 AND (?2 OR e.attempts = 0)
+         ORDER BY e.folder_id, e.imap_uid",
+    )?;
+    let rows = stmt
+        .query_map(params![account_id, include_refused], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+pub fn finish_expunges(conn: &mut Connection, folder_id: i64, uids: &[u32]) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for uid in uids {
+        tx.prepare_cached("DELETE FROM pending_expunges WHERE folder_id = ?1 AND imap_uid = ?2")?
+            .execute(params![folder_id, uid])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Counts a refusal. After too many, the originals are shown again next to their copies.
+pub fn refuse_expunges(conn: &mut Connection, folder_id: i64, uids: &[u32]) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for uid in uids {
+        tx.prepare_cached(
+            "UPDATE pending_expunges SET attempts = attempts + 1
+             WHERE folder_id = ?1 AND imap_uid = ?2",
+        )?
+        .execute(params![folder_id, uid])?;
+    }
+    let given_up = tx.execute(
+        "DELETE FROM pending_expunges WHERE folder_id = ?1 AND attempts >= ?2",
+        params![folder_id, MAX_ATTEMPTS],
+    )?;
+    if given_up > 0 {
+        // Without the count, the next sync compares the whole folder.
+        tx.execute(
+            "UPDATE folders SET remote_exists_count = NULL WHERE id = ?1",
+            [folder_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn send_attempted(conn: &Connection, draft_id: i64) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT send_attempted FROM drafts WHERE id = ?1",
+        [draft_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Set while a draft may have been sent without that being known, to prevent sending it twice.
+pub fn set_send_attempted(conn: &Connection, draft_id: i64, attempted: bool) -> AppResult<()> {
+    conn.execute(
+        "UPDATE drafts SET send_attempted = ?2 WHERE id = ?1",
+        params![draft_id, attempted],
+    )?;
+    Ok(())
 }
 
 /// Deletes a sent draft and queues its copy for the server's Sent folder, if one is wanted.

@@ -71,14 +71,15 @@ pub async fn test(transport: &Transport) -> AppResult<()> {
     }
 }
 
-pub async fn send(transport: &Transport, message: Message) -> AppResult<()> {
+/// Returns whether the server confirmed the message. An error means it was not sent; `false`
+/// means the connection failed at a point where it may have been.
+pub async fn send(transport: &Transport, message: Message) -> AppResult<bool> {
     match transport.send(message).await {
-        Ok(_) => Ok(()),
-        Err(e) if e.is_timeout() => Err(AppError::Network(
-            "the outgoing server stopped responding. The message may already have been sent, so \
-             check before sending it again"
-                .to_string(),
-        )),
-        Err(e) => Err(error(e)),
+        Ok(_) => Ok(true),
+        Err(e) if e.status().is_some() || e.is_client() || e.is_tls() => Err(error(e)),
+        Err(e) => {
+            tracing::warn!(error = %with_cause(&e), "lost the outgoing server while sending");
+            Ok(false)
+        }
     }
 }

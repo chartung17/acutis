@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 
+use crate::db::accounts::min_new_id;
 use crate::db::draft_files;
 use crate::db::pending::{enqueue, Change};
 use crate::error::{AppError, AppResult};
@@ -951,8 +952,10 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         conn.execute(
             "INSERT INTO drafts (
                 account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                subject, body_html, body_text, updated_at, id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                -- Never reused, so finishing a send can't delete a newer draft.
+                MAX(?11, (SELECT COALESCE(MAX(id), 0) + 1 FROM drafts)))",
             params![
                 input.account_id,
                 input.reply_to_message_id,
@@ -963,7 +966,8 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
                 input.subject,
                 input.body_html,
                 input.body_text,
-                now
+                now,
+                min_new_id()
             ],
         )?;
         conn.last_insert_rowid()

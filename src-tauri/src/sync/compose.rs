@@ -307,10 +307,14 @@ fn span<'a>(text: &'a str, mark: &str) -> Option<(&'a str, &'a str)> {
     valid.then_some((inner, after))
 }
 
-/// Matches `[label](url)` at the start.
+/// Matches `[label](url)` at the start. Neither part may contain another `[`, so text with many
+/// of them is still read only once.
 fn link(text: &str) -> Option<(&str, &str, &str)> {
-    let (label, rest) = text.strip_prefix('[')?.split_once("](")?;
-    let (url, after) = rest.split_once(')')?;
+    let text = text.strip_prefix('[')?;
+    let (label, rest) = text.split_at(text.find(['[', ']'])?);
+    let rest = rest.strip_prefix("](")?;
+    let (url, rest) = rest.split_at(rest.find(['[', ')'])?);
+    let after = rest.strip_prefix(')')?;
     let lower = url.to_ascii_lowercase();
     let safe = ["https://", "http://", "mailto:"]
         .iter()
@@ -411,5 +415,10 @@ mod tests {
         assert_eq!(html.matches("<blockquote").count(), 2);
         assert_eq!(render_html("[x](javascript:alert(1))"), None);
         render_html(&format!("**b** \n{} deep", ">".repeat(50_000))).unwrap();
+        for unmatched in ["[", "[](", "[a]", "_a ", "**"] {
+            let started = std::time::Instant::now();
+            render_html(&unmatched.repeat(200_000));
+            assert!(started.elapsed().as_secs() < 5, "{unmatched} is slow");
+        }
     }
 }

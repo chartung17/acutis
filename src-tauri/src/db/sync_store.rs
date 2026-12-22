@@ -122,7 +122,15 @@ pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<Syn
 /// The server renumbered the folder, so every stored UID is meaningless: start over.
 pub fn reset_folder(conn: &mut Connection, folder_id: i64, uid_validity: Option<u32>) -> AppResult<()> {
     let tx = immediate(conn)?;
-    // Messages just moved here have no UID yet and are matched by Message-ID instead.
+    // Messages without a UID, such as those just moved here, are matched by Message-ID instead.
+    // Do the same for ones with local changes, so the changes aren't lost.
+    tx.execute(
+        "UPDATE messages SET imap_uid = NULL
+         WHERE remote_folder_id = ?1 AND message_id_header IS NOT NULL
+           AND id IN (SELECT message_id FROM pending_changes)",
+        [folder_id],
+    )?;
+    tx.execute("DELETE FROM pending_expunges WHERE folder_id = ?1", [folder_id])?;
     tx.execute(
         "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NOT NULL",
         [folder_id],
@@ -147,6 +155,15 @@ pub fn local_uids(conn: &Connection, folder_id: i64) -> AppResult<HashSet<u32>> 
     Ok(uids)
 }
 
+/// UIDs of messages that were moved elsewhere by copying, and still have to be deleted here.
+pub fn hidden_uids(conn: &Connection, folder_id: i64) -> AppResult<HashSet<u32>> {
+    let mut stmt = conn.prepare("SELECT imap_uid FROM pending_expunges WHERE folder_id = ?1")?;
+    let uids = stmt
+        .query_map([folder_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(uids)
+}
+
 pub fn delete_uids(conn: &mut Connection, folder_id: i64, uids: &[u32]) -> AppResult<usize> {
     let mut deleted = 0;
     for chunk in uids.chunks(1000) {
@@ -164,7 +181,7 @@ pub fn delete_uids(conn: &mut Connection, folder_id: i64, uids: &[u32]) -> AppRe
     Ok(deleted)
 }
 
-/// Applies server flags. Returns how many messages actually changed.
+/// Applies server flags, except where a local change is waiting to be pushed. Returns how many messages actually changed.
 pub fn apply_flags(
     conn: &mut Connection,
     folder_id: i64,
@@ -175,11 +192,13 @@ pub fn apply_flags(
         let tx = immediate(conn)?;
         {
             let mut stmt = tx.prepare_cached(
-                "UPDATE messages SET is_read = ?3, is_starred = ?4
+                "UPDATE messages SET
+                    is_read = IIF(id IN (SELECT message_id FROM pending_changes WHERE read_changed),
+                                  is_read, ?3),
+                    is_starred = IIF(id IN (SELECT message_id FROM pending_changes WHERE star_changed),
+                                     is_starred, ?4)
                  WHERE remote_folder_id = ?1 AND imap_uid = ?2
-                   AND (is_read <> ?3 OR is_starred <> ?4)
-                   -- Local changes win; pushing them makes the server report these again.
-                   AND NOT EXISTS (SELECT 1 FROM pending_changes p WHERE p.message_id = messages.id)",
+                   AND (is_read <> ?3 OR is_starred <> ?4)",
             )?;
             for (uid, flags) in chunk {
                 changed += stmt.execute(params![folder_id, uid, flags.seen, flags.flagged])?;
@@ -200,12 +219,13 @@ pub fn save_folder_state(
     remote_exists: Option<u32>,
 ) -> AppResult<()> {
     let tx = immediate(conn)?;
-    // Moved here without learning the new UID, and not found by Message-ID either: the server's
-    // copy, if any, has been downloaded as a new message.
-    tx.execute(
-        "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NULL",
-        [folder_id],
-    )?;
+    if remote_exists.is_some() {
+        // No downloaded message matched these: the server's copy, if any, is a new message.
+        tx.execute(
+            "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NULL",
+            [folder_id],
+        )?;
+    }
     tx.execute(
         "UPDATE folders SET highest_modseq = ?2, last_uid = ?3, remote_exists_count = ?4,
                 synced_at = ?5
@@ -240,16 +260,30 @@ pub fn insert_messages(
             continue;
         }
         let p = &m.parsed;
-        // A message moved here from another folder keeps its identity.
+        // A message moved here from another folder keeps its identity. Different messages can
+        // share a Message-ID, so the sender and subject must match too.
         let moved = tx
             .prepare_cached(
-                "UPDATE messages SET imap_uid = ?3
+                "UPDATE messages SET
+                    imap_uid = ?3,
+                    is_read = IIF(id IN (SELECT message_id FROM pending_changes WHERE read_changed),
+                                  is_read, ?4),
+                    is_starred = IIF(id IN (SELECT message_id FROM pending_changes WHERE star_changed),
+                                     is_starred, ?5)
                  WHERE id = (SELECT id FROM messages
                              WHERE remote_folder_id = ?1 AND imap_uid IS NULL
-                               AND message_id_header = ?2
+                               AND message_id_header = ?2 AND from_addr = ?6 AND subject = ?7
                              LIMIT 1)",
             )?
-            .execute(params![folder_id, p.message_id, m.uid])?;
+            .execute(params![
+                folder_id,
+                p.message_id,
+                m.uid,
+                m.flags.seen,
+                m.flags.flagged,
+                p.from_addr,
+                p.subject
+            ])?;
         if moved > 0 {
             inserted += 1;
             continue;
@@ -452,7 +486,7 @@ pub fn attachment_source(
 pub(crate) mod tests {
     use super::*;
     use crate::db::accounts::{insert_account, AccountConfig};
-    use crate::db::Database;
+    use crate::db::{queries, Database};
     use tempfile::TempDir;
 
     pub(crate) fn account(email: &str) -> AccountConfig {
@@ -569,6 +603,94 @@ pub(crate) mod tests {
             }
             assert_eq!(thread_count(&conn), 1, "order {order:?}");
         }
+    }
+
+    fn folder_by_path(conn: &Connection, path: &str) -> i64 {
+        conn.query_row("SELECT id FROM folders WHERE imap_path = ?1", [path], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn row(conn: &Connection, id: i64) -> Option<(Option<u32>, bool, bool)> {
+        conn.query_row(
+            "SELECT imap_uid, is_read, is_starred FROM messages WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn messages_without_a_uid_wait_for_a_matching_download() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0)).unwrap();
+        queries::set_messages_read(&mut conn, &[id], true).unwrap();
+
+        // Renumbering keeps messages with local changes, even if a download fails.
+        reset_folder(&mut conn, folder_id, Some(2)).unwrap();
+        save_folder_state(&mut conn, folder_id, None, 9, None).unwrap();
+        assert_eq!(row(&conn, id), Some((None, true, false)));
+
+        // Another message with the same Message-ID is not it.
+        let mut other = message(7, "<a>", &[], None);
+        other.parsed.subject = "other".to_string();
+        let mut same = message(8, "<a>", &[], None);
+        same.flags.flagged = true;
+        insert_messages(&mut conn, account_id, folder_id, &[other, same]).unwrap();
+        // The server's star arrives; the local read change stays queued and wins.
+        assert_eq!(row(&conn, id), Some((Some(8), true, true)));
+        apply_flags(&mut conn, folder_id, &[(8, MessageFlags::default())]).unwrap();
+        assert_eq!(row(&conn, id), Some((Some(8), true, false)));
+
+        // One that isn't on the server is removed once everything has been downloaded.
+        reset_folder(&mut conn, folder_id, Some(3)).unwrap();
+        save_folder_state(&mut conn, folder_id, None, 9, Some(0)).unwrap();
+        assert_eq!(row(&conn, id), None);
+    }
+
+    #[test]
+    fn looking_up_moved_messages_uses_an_index() {
+        let (_dir, db, ..) = setup();
+        let plan: String = db
+            .conn()
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages
+                 WHERE remote_folder_id = ?1 AND imap_uid IS NULL AND message_id_header = ?2
+                   AND from_addr = ?3 AND subject = ?4 LIMIT 1",
+                params![1, "a", "b", "c"],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("idx_messages_unassigned_uid"), "{plan}");
+    }
+
+    #[test]
+    fn copied_originals_are_hidden_until_deleted() {
+        use crate::db::pending;
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Archive", "archive")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, archive) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Archive"));
+        insert_messages(&mut conn, account_id, inbox, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0)).unwrap();
+        queries::archive_messages(&mut conn, &[id]).unwrap();
+        let changes = pending::load(&conn, account_id, true).unwrap();
+        pending::finish_move(&mut conn, &changes, archive, None, &[], true).unwrap();
+
+        // The copy is never repeated; only deleting the original is.
+        assert!(pending::load(&conn, account_id, true).unwrap().is_empty());
+        assert_eq!(pending::accounts_with_changes(&conn).unwrap(), [account_id]);
+        for _ in 0..pending::MAX_ATTEMPTS {
+            assert_eq!(pending::expunges(&conn, account_id, true).unwrap(), [(inbox, 1)]);
+            assert!(hidden_uids(&conn, inbox).unwrap().contains(&1));
+            pending::refuse_expunges(&mut conn, inbox, &[1]).unwrap();
+        }
+        // After too many refusals the original is shown again.
+        assert!(hidden_uids(&conn, inbox).unwrap().is_empty());
     }
 
     #[test]
