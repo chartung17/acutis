@@ -2,6 +2,7 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::credentials::password_key;
 use crate::error::{AppError, AppResult};
 
 /// Everything needed to connect, except the secret, which lives in the keychain.
@@ -73,11 +74,13 @@ pub fn min_new_id() -> i64 {
 /// Inserts an account and returns its id. `account.id` is ignored.
 pub fn insert_account(conn: &Connection, account: &AccountConfig) -> AppResult<i64> {
     let now = chrono::Utc::now().timestamp();
-    // Keychain entries ignore case, so addresses must be unique ignoring case too.
-    let taken = conn
-        .prepare("SELECT 1 FROM accounts WHERE LOWER(email) = LOWER(?1)")?
-        .exists([&account.email])?;
-    if taken {
+    // Accounts must not share a keychain entry. SQLite's LOWER only knows ASCII.
+    let key = password_key(&account.email);
+    let emails = conn
+        .prepare("SELECT email FROM accounts")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    if emails.iter().any(|email| password_key(email) == key) {
         return Err(AppError::InvalidInput(format!(
             "{} has already been added",
             account.email
