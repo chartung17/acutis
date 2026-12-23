@@ -86,7 +86,8 @@ pub fn accounts_with_changes(conn: &Connection) -> AppResult<Vec<i64>> {
 
 /// Changes that can be pushed, grouped by source folder. Messages whose UID is still unknown
 /// after a move wait until the target folder has been synced. Changes the server has refused
-/// before are only included on request.
+/// before are only included on request. A message that other copies are about to be combined with
+/// (see `merge_copies`) stays where it is until then.
 pub fn load(
     conn: &Connection,
     account_id: i64,
@@ -104,6 +105,15 @@ pub fn load(
          JOIN folders f ON f.id = m.folder_id
          WHERE p.account_id = ?1 AND m.imap_uid IS NOT NULL AND m.remote_folder_id IS NOT NULL
            AND (?2 OR p.attempts = 0)
+           AND NOT ((m.is_deleted OR (f.is_synced AND m.folder_id <> m.remote_folder_id))
+                AND EXISTS (SELECT 1 FROM messages copy
+                            JOIN pending_changes waiting ON waiting.message_id = copy.id
+                            WHERE copy.remote_folder_id = m.remote_folder_id
+                              AND copy.imap_uid IS NULL
+                              AND copy.message_id_header = m.message_id_header
+                              AND copy.from_addr = m.from_addr AND copy.subject = m.subject)
+                AND EXISTS (SELECT 1 FROM folders v
+                            WHERE v.account_id = m.account_id AND v.is_synced = 0))
          ORDER BY m.remote_folder_id, m.imap_uid",
     )?;
     let rows = stmt

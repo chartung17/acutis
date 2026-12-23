@@ -14,7 +14,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use super::imap::{ImapConnection, MailAuth};
 use super::net::{Security, ServerConfig, TlsSettings};
 use super::oauth::tests::{approving_browser, fake_google, tokens};
-use super::test_server::{eventually, mail, make_certificate, sync, tls_acceptor, Env, FakeSmtp};
+use super::test_server::{
+    eventually, mail, make_certificate, sync, sync_with_budget, tls_acceptor, Env, FakeSmtp,
+};
 use super::*;
 use crate::credentials::MemoryStore;
 use crate::db::sync_store::tests::account;
@@ -665,6 +667,13 @@ async fn local_changes_survive_switching_between_folders_and_labels() {
 
 #[tokio::test]
 async fn changes_to_copies_in_several_folders_are_combined() {
+    combine_copies(1000, 1000).await;
+    // Even if only one copy has been found when the next changes are sent.
+    combine_copies(1, 0).await;
+}
+
+/// `trashed` is added to the id of the copy to delete.
+async fn combine_copies(budget: usize, trashed: i64) {
     let server = mailbox().await;
     server.state.lock().unwrap().deliver("trash-me", 6, &["\\Inbox", "Work"], &[]);
     let env = server.env();
@@ -695,10 +704,11 @@ async fn changes_to_copies_in_several_folders_are_combined() {
     env.db.conn().unwrap().execute_batch(&sql).unwrap();
     env.mutate(|c| queries::set_messages_read(c, &[ids[0]], true));
     env.mutate(|c| queries::set_messages_starred(c, &[ids[0] + 1000], true));
-    env.mutate(|c| queries::set_messages_starred(c, &[ids[1]], true));
-    env.mutate(|c| queries::delete_messages(c, &[ids[1] + 1000], false));
+    env.mutate(|c| queries::set_messages_starred(c, &[ids[1] + 1000 - trashed], true));
+    env.mutate(|c| queries::delete_messages(c, &[ids[1] + trashed], false));
     assert_eq!(env.pending(), "4");
 
+    sync_with_budget(&mut conn, &env, budget).await;
     sync(&mut conn, &env).await;
     sync(&mut conn, &env).await;
     assert_eq!(env.pending(), "0");
@@ -826,6 +836,10 @@ async fn background_sync_renews_tokens_and_reports_a_lost_sign_in() {
 
 #[tokio::test]
 async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
+    let servers = providers::ServerSettings {
+        imap_host: "localhost".to_string(),
+        ..providers::gmail()
+    };
     let server = FakeGmail::start().await;
     let env = server.env();
     let (google, _) = fake_google(|_| {
@@ -839,14 +853,14 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
         .sign_in_with_google(
             Some(env.account_id),
             String::new(),
-            providers::gmail(),
+            servers.clone(),
             approving_browser,
         )
         .await;
     let error = result.unwrap_err().to_string();
     assert!(error.contains("different Google account"), "{error}");
 
-    let waiting = m.manager.sign_in_with_google(None, String::new(), providers::gmail(), |_| Ok(()));
+    let waiting = m.manager.sign_in_with_google(None, String::new(), servers.clone(), |_| Ok(()));
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         m.manager.cancel_google_sign_in();
@@ -858,7 +872,7 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
     let waiting = m.manager.sign_in_with_google(
         Some(env.account_id),
         String::new(),
-        providers::gmail(),
+        servers.clone(),
         |_| Ok(()),
     );
     let cancel = async { m.manager.cancel_google_sign_in() };
@@ -999,16 +1013,33 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     // An account that used an app password so far keeps its id and mail.
     env.db.conn().unwrap().execute("UPDATE accounts SET auth_type = 'password'", []).unwrap();
     m.secrets.set(&password_key(USER), "app password").unwrap();
-    let save = async |token: &str| {
+    let current = || accounts::get_live_account(&env.db.conn().unwrap(), env.account_id).unwrap();
+    let save_as = async |expected: Option<AccountConfig>, token: &str| {
         let signed_in = sign_in(token);
         let account = m
             .manager
             .test_google_account(&signed_in, "Me", servers.clone())
             .await?;
-        m.manager.save_google_account(None, account, signed_in).await
+        m.manager.save_google_account(expected, account, signed_in).await
     };
+    let save = async |token: &str| save_as(current(), token).await;
     assert!(matches!(save("wrong").await, Err(AppError::Auth(_))));
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
+    // Adding an account never changes one that exists.
+    let error = save_as(None, "access-1").await.unwrap_err().to_string();
+    assert!(error.contains("already been added"), "{error}");
+    assert_eq!(current().unwrap().auth_type, "password");
+    assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
+    assert_eq!(m.secrets.get(&password_key(USER)).unwrap().unwrap(), "app password");
+    // Nor does an account move to another server, with changes meant for the old one.
+    let error = m
+        .manager
+        .sign_in_with_google(Some(env.account_id), String::new(), providers::gmail(), |_| {
+            panic!("opened the browser")
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("different mail server"), "{error}");
     // If the account can't be changed, it keeps its working sign-in.
     let fail_updates = |fail: bool| {
         let sql = match fail {
@@ -1063,7 +1094,7 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     m.manager.remove_account(env.account_id).await.unwrap();
 
     // Signing in again creates the account.
-    assert!(save("access-1").await.unwrap() > 0);
+    assert!(save_as(None, "access-1").await.unwrap() > 0);
     assert_eq!(env.text("SELECT display_name FROM accounts"), "Me");
     m.manager.stop(env.account_id);
 }
