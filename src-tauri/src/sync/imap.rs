@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_imap::imap_proto::{
-    rfc4315::UidSetMember, AttributeValue, MailboxDatum, NameAttribute, RequestId, Response,
-    ResponseCode, Status,
+    rfc4315::UidSetMember, AttributeValue, MailboxDatum, MessageSection, NameAttribute, RequestId,
+    Response, ResponseCode, SectionPath, Status,
 };
 use async_imap::types::Mailbox;
 use async_imap::{Authenticator, Client};
@@ -69,6 +69,7 @@ pub struct FetchedMessage {
     pub flags: Option<MessageFlags>,
     pub internal_date: Option<i64>,
     pub body: Option<Vec<u8>>,
+    pub headers: Option<Vec<u8>>,
     pub gmail_thread_id: Option<u64>,
     pub gmail_labels: Option<Vec<String>>,
 }
@@ -458,14 +459,25 @@ impl ImapConnection {
         }
     }
 
-    /// Whether the selected folder has a message with this Message-ID.
-    pub async fn contains_message(&mut self, message_id: &str) -> AppResult<bool> {
-        let criteria = format!("HEADER Message-ID {}", quote(message_id)?);
-        Ok(!self.uid_search(&criteria).await?.is_empty())
+    /// UID of the message with this Message-ID in the selected folder.
+    pub async fn find_message(&mut self, message_id: &str) -> AppResult<Option<u32>> {
+        Ok(self.find_messages(message_id).await?.into_iter().max())
     }
 
-    /// Stores a message in a folder.
-    pub async fn append(&mut self, path: &str, flags: &str, message: &[u8]) -> AppResult<()> {
+    /// UIDs of all messages with this Message-ID in the selected folder.
+    pub async fn find_messages(&mut self, message_id: &str) -> AppResult<Vec<u32>> {
+        let criteria = format!("HEADER Message-ID {}", quote(message_id)?);
+        self.uid_search(&criteria).await
+    }
+
+    /// Stores a message in a folder. Returns the folder's UIDVALIDITY and the message's UID, if
+    /// the server tells.
+    pub async fn append(
+        &mut self,
+        path: &str,
+        flags: &str,
+        message: &[u8],
+    ) -> AppResult<Option<(u32, u32)>> {
         let command = format!("APPEND {} {flags} {{{}}}", quote(path)?, message.len());
         let session = self.session()?;
         let id = session.run_command(&command).await?;
@@ -490,7 +502,16 @@ impl ImapConnection {
         stream.write_all(message).await.map_err(network)?;
         stream.write_all(b"\r\n").await.map_err(network)?;
         stream.flush().await.map_err(network)?;
-        Self::finish_command(session, &id, |_| {}).await
+        let mut stored = None;
+        Self::finish_command(session, &id, |r| {
+            if let Response::Done { outcome, .. } = r {
+                if let Some(ResponseCode::AppendUid(validity, uids)) = &outcome.code {
+                    stored = expand(uids).first().map(|uid| (*validity, *uid));
+                }
+            }
+        })
+        .await?;
+        Ok(stored)
     }
 
     /// Selects a folder without affecting its state, for one-off reads.
@@ -538,6 +559,11 @@ fn read_fetch(attrs: &[AttributeValue<'_>]) -> Option<FetchedMessage> {
                 data: Some(data),
                 ..
             } => message.body = Some(data.to_vec()),
+            AttributeValue::BodySection {
+                section: Some(SectionPath::Full(MessageSection::Header)),
+                data: Some(data),
+                ..
+            } => message.headers = Some(data.to_vec()),
             AttributeValue::GmailThrId(id) => message.gmail_thread_id = Some(*id),
             AttributeValue::GmailLabels(labels) => {
                 message.gmail_labels = Some(labels.iter().map(|l| unescape(l)).collect());

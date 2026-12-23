@@ -1100,10 +1100,10 @@ async fn nothing_is_sent_while_the_app_closes() {
     let h = manager(&server, &env);
     let draft = env.draft("sam@example.com", "hi", None);
     // A message on its way carries on.
-    h.manager.inner.sending.lock().unwrap().drafts.insert(-1);
+    h.manager.inner.in_use.lock().unwrap().sending.insert(-1);
     let block = h.manager.block_sending().unwrap();
     assert_eq!(h.manager.sending(), HashSet::from([-1]));
-    h.manager.inner.sending.lock().unwrap().drafts.clear();
+    h.manager.inner.in_use.lock().unwrap().sending.clear();
     // Quitting and installing an update can't both hold it, or one could end it for the other.
     assert!(h.manager.block_sending().is_none());
     assert!(!block.was_needed());
@@ -1153,4 +1153,409 @@ async fn failed_sends_keep_the_draft() {
     // Fixing the problem is enough to try again.
     assert_eq!(env.text("SELECT CAST(SUM(send_attempted) AS TEXT) FROM drafts"), "0");
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_appends"), "0");
+}
+
+impl Env {
+    /// Drafts as "subject: body", with "*" for each file and "!" if not in sync.
+    pub fn drafts(&self) -> String {
+        self.text(
+            "SELECT group_concat(d, ',') FROM (
+                SELECT subject || ': ' || body_text ||
+                    substr('***', 1, (SELECT COUNT(*) FROM draft_attachments WHERE draft_id = d.id))
+                    || CASE WHEN imap_uid IS NULL OR synced_revision IS NOT revision
+                       THEN '!' ELSE '' END AS d
+                FROM drafts d ORDER BY 1)",
+        )
+    }
+
+    /// Writes a draft, or changes the one with this subject.
+    pub fn write_draft(&self, subject: &str, body: &str) -> i64 {
+        let conn = self.db.conn().unwrap();
+        let known = queries::list_drafts(&conn, None).unwrap();
+        let id = known.iter().find(|d| d.subject == subject).map(|d| d.id);
+        let input = DraftInput {
+            id,
+            account_id: self.account_id,
+            reply_to_message_id: None,
+            mode: "new".to_string(),
+            to_addrs: "Sam <sam@example.com>, unfin".to_string(),
+            cc_addrs: String::new(),
+            bcc_addrs: "secret@example.com".to_string(),
+            subject: subject.to_string(),
+            body_html: String::new(),
+            body_text: body.to_string(),
+            forward_files_from: None,
+        };
+        let id = queries::save_draft(&conn, &input).unwrap().id;
+        self.let_drafts_rest();
+        id
+    }
+
+    /// As if nothing had been changed for a while.
+    pub fn let_drafts_rest(&self) {
+        self.db.conn().unwrap().execute("UPDATE drafts SET changed_at = 0", []).unwrap();
+    }
+
+    pub fn discard_draft(&self, id: i64) {
+        queries::delete_draft(&self.db.conn().unwrap(), id).unwrap();
+    }
+}
+
+/// Keeps some drafts open.
+struct Editing(Arc<Mutex<DraftUse>>);
+
+impl Progress for Editing {
+    fn mail_changed(&self, _remaining: usize) {}
+    fn drafts_in_use(&self) -> Arc<Mutex<DraftUse>> {
+        self.0.clone()
+    }
+}
+
+async fn round(conn: &mut ImapConnection, env: &Env, editing: &[i64]) {
+    let open = editing.iter().copied().collect();
+    let editing = Editing(Arc::new(Mutex::new(DraftUse { open, ..Default::default() })));
+    while engine::sync_round(conn, &env.db, env.account_id, 2, &editing).await.unwrap() {}
+}
+
+#[tokio::test]
+async fn drafts_sync_between_two_computers() {
+    // Also on servers that don't report UIDs, or can't delete single messages.
+    let no_uidplus = "imap_capability = IMAP4rev1 SASL-IR LITERAL+ IDLE LIST-EXTENDED SPECIAL-USE";
+    for config in ["", no_uidplus] {
+        let Some(server) = Dovecot::start(config) else { return };
+        let (one, two) = (env(&server), env(&server));
+        let (mut a, mut b) = (server.connect().await, server.connect().await);
+        server.deliver("INBOX", &mail("q", "question", "", "x"));
+        sync(&mut a, &one).await;
+        sync(&mut b, &two).await;
+
+        // A new draft with a file, replying to a message.
+        let id = one.write_draft("plan", "first");
+        one.db.conn().unwrap().execute(
+            "UPDATE drafts SET reply_to_message_id = (SELECT id FROM messages), mode = 'reply'", [],
+        ).unwrap();
+        let file = DraftFile {
+            filename: "notes.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            data: b"file".to_vec(),
+        };
+        draft_files::add(&mut one.db.conn().unwrap(), id, &[file]).unwrap();
+        assert_eq!(one.drafts(), "plan: first*!");
+        // Not uploaded while it's still being changed.
+        sync(&mut a, &one).await;
+        assert_eq!(one.drafts(), "plan: first*!");
+        one.let_drafts_rest();
+        sync(&mut a, &one).await;
+        assert_eq!(one.drafts(), "plan: first*");
+        sync(&mut b, &two).await;
+        assert_eq!(two.drafts(), "plan: first*");
+        assert_eq!(
+            two.text("SELECT to_addrs || '|' || bcc_addrs || '|' || mode || '|' ||
+                (reply_to_message_id = (SELECT id FROM messages)) || '|' || loses_formatting
+                FROM drafts"),
+            "Sam <sam@example.com>|secret@example.com|reply|1|0"
+        );
+        let flags = server.on_server("Drafts");
+        assert!(flags.contains("\\Draft") && flags.contains("\\Seen"), "{flags}");
+
+        // A change there replaces the draft here. No old version stays behind.
+        two.write_draft("plan", "second\n");
+        sync(&mut b, &two).await;
+        sync(&mut a, &one).await;
+        assert_eq!(one.drafts(), "plan: second\n*");
+        sync(&mut a, &one).await;
+        assert_eq!(one.drafts(), "plan: second\n*");
+        if config.is_empty() {
+            assert_eq!(server.on_server("Drafts").split(',').count(), 1);
+        }
+
+        // Changed on both: both versions are kept.
+        one.write_draft("plan", "mine");
+        two.write_draft("plan", "theirs");
+        sync(&mut b, &two).await;
+        sync(&mut a, &one).await;
+        sync(&mut b, &two).await;
+        assert_eq!(one.drafts(), "plan: mine*,plan: theirs*");
+        assert_eq!(two.drafts(), one.drafts());
+
+        // Discarding reaches the other computer.
+        for id in [one.write_draft("plan", "mine"), two.write_draft("plan", "mine")] {
+            one.discard_draft(id);
+        }
+        let left = queries::list_drafts(&one.db.conn().unwrap(), None).unwrap();
+        for draft in left {
+            one.discard_draft(draft.id);
+        }
+        two.db.conn().unwrap().execute("UPDATE drafts SET synced_revision = revision", []).unwrap();
+        sync(&mut a, &one).await;
+        sync(&mut b, &two).await;
+        assert_eq!((one.drafts().as_str(), two.drafts().as_str()), ("", ""));
+    }
+}
+
+#[tokio::test]
+async fn an_open_draft_is_not_removed() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let mut conn = server.connect().await;
+    let id = env.write_draft("open", "text");
+    sync(&mut conn, &env).await;
+    server.admin(&["expunge"], &["mailbox", "Drafts", "ALL"]);
+    round(&mut conn, &env, &[id]).await;
+    round(&mut conn, &env, &[id]).await;
+    assert_eq!(env.drafts(), "open: text");
+    // Closed without changes.
+    round(&mut conn, &env, &[]).await;
+    assert_eq!(env.drafts(), "");
+
+    // Changed since: it's stored again.
+    let id = env.write_draft("open", "text");
+    sync(&mut conn, &env).await;
+    server.admin(&["expunge"], &["mailbox", "Drafts", "ALL"]);
+    round(&mut conn, &env, &[id]).await;
+    env.write_draft("open", "more");
+    round(&mut conn, &env, &[id]).await;
+    assert_eq!(env.drafts(), "open: more");
+    assert_eq!(server.on_server("Drafts").split(',').count(), 1);
+}
+
+#[tokio::test]
+async fn a_draft_opened_while_syncing_is_not_removed() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let mut conn = server.connect().await;
+    let id = env.write_draft("open", "text");
+    sync(&mut conn, &env).await;
+    let in_use = Arc::new(Mutex::new(DraftUse::default()));
+    let folder = draft_sync::drafts_folder(&env.db.conn().unwrap(), env.account_id);
+    let folder = folder.unwrap().unwrap().id;
+    let mut opening = in_use.lock().unwrap();
+    let removal = {
+        let (db, in_use) = (env.db.clone(), in_use.clone());
+        std::thread::spawn(move || {
+            draft_sync::remove_gone(&mut db.conn().unwrap(), folder, &[(1, id)], &in_use).unwrap()
+        })
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    opening.open.insert(id);
+    drop(opening);
+    assert!(!removal.join().unwrap());
+    assert_eq!(env.drafts(), "open: text");
+    // Closed again.
+    let gone = [(1, id)];
+    in_use.lock().unwrap().open.clear();
+    let conn = &mut *env.db.conn().unwrap();
+    // The same UID in another folder is another copy, such as in an account it moved to.
+    assert!(draft_sync::remove_gone(conn, folder + 1, &gone, &in_use).unwrap());
+    assert_eq!(env.drafts(), "open: text");
+    assert!(draft_sync::remove_gone(conn, folder, &gone, &in_use).unwrap());
+    assert_eq!(env.drafts(), "");
+}
+
+#[tokio::test]
+async fn an_upload_is_checked_again_before_it_starts() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let id = env.write_draft("d", "one");
+    let mut conn = env.db.conn().unwrap();
+    assert_eq!(draft_sync::ready(&conn, env.account_id, false).unwrap(), [id]);
+    // Changed again just now.
+    conn.execute("UPDATE drafts SET body_text = 'two', upload_attempts = 5", []).unwrap();
+    assert!(draft_sync::begin_upload(&mut conn, env.account_id, id).unwrap().is_none());
+    env.let_drafts_rest();
+    assert!(draft_sync::begin_upload(&mut conn, env.account_id, id).unwrap().is_some());
+
+    // Moved to another account, which starts from zero.
+    conn.execute("UPDATE drafts SET upload_attempts = 5", []).unwrap();
+    conn.execute(
+        "INSERT INTO accounts (id, email, display_name, imap_host, imap_port, smtp_host, smtp_port,
+                               is_demo, created_at, updated_at)
+         SELECT 99, 'other@example.com', 'Other', imap_host, imap_port, smtp_host, smtp_port, 0, 0, 0
+         FROM accounts WHERE id = ?1",
+        [env.account_id],
+    )
+    .unwrap();
+    let draft = queries::get_draft(&conn, id).unwrap();
+    let input = DraftInput {
+        id: Some(id),
+        account_id: 99,
+        reply_to_message_id: None,
+        mode: draft.mode,
+        to_addrs: draft.to_addrs,
+        cc_addrs: draft.cc_addrs,
+        bcc_addrs: draft.bcc_addrs,
+        subject: draft.subject,
+        body_html: draft.body_html,
+        body_text: draft.body_text,
+        forward_files_from: None,
+    };
+    queries::save_draft(&conn, &input).unwrap();
+    env.let_drafts_rest();
+    assert!(draft_sync::begin_upload(&mut conn, env.account_id, id).unwrap().is_none());
+    assert_eq!(draft_sync::ready(&conn, 99, false).unwrap(), [id]);
+}
+
+#[tokio::test]
+async fn drafts_changed_just_before_quitting_are_uploaded_after_starting() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    h.manager.set_password(USER, PASSWORD.to_string()).await.unwrap();
+    env.write_draft("late", "text");
+    env.db.conn().unwrap()
+        .execute("UPDATE drafts SET changed_at = unixepoch() - 4", [])
+        .unwrap();
+    h.manager.start_all().unwrap();
+    // The first sync normally comes too early for it, and the next would only be minutes later.
+    eventually("the upload", Duration::from_secs(20), || server.on_server("Drafts").contains("late")).await;
+}
+
+#[tokio::test]
+async fn interrupted_uploads_leave_no_copies() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let mut conn = server.connect().await;
+    env.write_draft("other", "x");
+    sync(&mut conn, &env).await;
+
+    // The connection breaks after the server stored the draft: nothing is recorded.
+    async fn upload_unrecorded(conn: &mut ImapConnection, env: &Env, id: i64) {
+        let upload = draft_sync::begin_upload(&mut env.db.conn().unwrap(), env.account_id, id).unwrap().unwrap();
+        let raw = compose::build_draft(
+            "", USER, &upload.draft, Vec::new(), None, &upload.message_id,
+        ).unwrap();
+        assert!(conn.append("Drafts", "(\\Draft)", &raw).await.unwrap().is_some());
+    }
+    let count = || server.on_server("Drafts").split(',').count();
+
+    let id = env.write_draft("d", "one");
+    upload_unrecorded(&mut conn, &env, id).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("d: one,other: x", 2));
+
+    // Uploading again finds it, even if the folder hasn't been synced since.
+    env.write_draft("d", "again");
+    upload_unrecorded(&mut conn, &env, id).await;
+    let before = count();
+    drafts::push(&mut conn, &env.db, env.account_id, false).await.unwrap();
+    assert_eq!(count(), before);
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("d: again,other: x", 2));
+
+    // Changed again before the next attempt.
+    env.write_draft("d", "two");
+    upload_unrecorded(&mut conn, &env, id).await;
+    env.write_draft("d", "three");
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("d: three,other: x", 2));
+
+    // Discarded before the next attempt.
+    env.write_draft("d", "four");
+    upload_unrecorded(&mut conn, &env, id).await;
+    env.discard_draft(id);
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("other: x", 1));
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM discarded_uploads"), "0");
+
+    // Discarded while the upload is running.
+    let id = env.write_draft("e", "x");
+    let upload = draft_sync::begin_upload(&mut env.db.conn().unwrap(), env.account_id, id).unwrap().unwrap();
+    let raw = compose::build_draft("", USER, &upload.draft, Vec::new(), None, &upload.message_id).unwrap();
+    let (_, uid) = conn.append("Drafts", "(\\Draft)", &raw).await.unwrap().unwrap();
+    env.discard_draft(id);
+    let folder = draft_sync::drafts_folder(&env.db.conn().unwrap(), env.account_id).unwrap().unwrap();
+    draft_sync::finish_upload(&mut env.db.conn().unwrap(), &upload, folder.id, Some(uid)).unwrap();
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("other: x", 1));
+
+    // The server finishes storing it only after a sync that didn't find it.
+    let id = env.write_draft("late", "x");
+    let upload = draft_sync::begin_upload(&mut env.db.conn().unwrap(), env.account_id, id).unwrap().unwrap();
+    let raw = compose::build_draft("", USER, &upload.draft, Vec::new(), None, &upload.message_id).unwrap();
+    env.discard_draft(id);
+    env.write_draft("other", "y");
+    sync(&mut conn, &env).await;
+    conn.append("Drafts", "(\\Draft)", &raw).await.unwrap();
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("other: y", 1));
+
+    // Another app replaced the upload with its own version, which has the same Message-ID. That
+    // isn't the upload, so both are kept.
+    async fn replace_elsewhere(conn: &mut ImapConnection, env: &Env, id: i64, text: &str) {
+        let mut db = env.db.conn().unwrap();
+        let upload = draft_sync::begin_upload(&mut db, env.account_id, id).unwrap().unwrap();
+        let raw = format!(
+            "From: {USER}\r\nSubject: f\r\nMessage-ID: {}\r\n\r\n{text}\r\n",
+            upload.message_id
+        );
+        conn.append("Drafts", "(\\Draft)", raw.as_bytes()).await.unwrap();
+    }
+    let id = env.write_draft("f", "here");
+    replace_elsewhere(&mut conn, &env, id, "there").await;
+    // Uploading comes first here, and must not take the other version for its own.
+    drafts::push(&mut conn, &env.db, env.account_id, false).await.unwrap();
+    assert_eq!(count(), 3);
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("f: here,f: there,other: y", 3));
+
+    // The same if the draft was discarded here.
+    let id = env.write_draft("g", "here");
+    replace_elsewhere(&mut conn, &env, id, "elsewhere").await;
+    env.discard_draft(id);
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!(
+        (env.drafts().as_str(), count()),
+        ("f: elsewhere,f: here,f: there,other: y", 4)
+    );
+}
+
+#[tokio::test]
+async fn drafts_survive_a_renumbered_folder() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let mut conn = server.connect().await;
+    env.write_draft("kept", "x");
+    env.write_draft("changed", "x");
+    sync(&mut conn, &env).await;
+    env.write_draft("changed", "y");
+    server.admin(&["mailbox", "update"], &["--uid-validity", "4242", "Drafts"]);
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    // The server's version of the changed draft can't be told apart from someone else's change.
+    assert_eq!(env.drafts(), "changed: x,changed: y,kept: x");
+    sync(&mut conn, &env).await;
+    assert_eq!(env.drafts(), "changed: x,changed: y,kept: x");
+}
+
+#[tokio::test]
+async fn background_sync_uploads_drafts_and_removes_sent_ones() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    h.manager.set_password(USER, PASSWORD.to_string()).await.unwrap();
+    h.manager.start(env.account_id);
+    let limit = Duration::from_secs(15);
+    eventually("first sync", limit, || {
+        h.manager.statuses().iter().any(|s| s.state == SyncState::Idle)
+    })
+    .await;
+    let smtp = FakeSmtp::start(server.dir.path(), true).await;
+    env.use_smtp(smtp.port, "tls");
+
+    let id = env.draft("sam@example.com", "hello", None);
+    env.db.conn().unwrap()
+        .execute("UPDATE drafts SET changed_at = unixepoch() - 8", [])
+        .unwrap();
+    h.manager.drafts_changed();
+    eventually("the upload", limit, || server.on_server("Drafts").contains("hello")).await;
+    eventually("its record", limit, || !env.drafts().ends_with('!')).await;
+    assert_eq!(h.manager.send_draft(id, false).await.unwrap(), SendOutcome::Sent);
+    eventually("the sent draft to disappear", limit, || server.on_server("Drafts").is_empty()).await;
+    eventually("the sent copy", limit, || env.subjects("Sent Items") == "hello").await;
+    assert_eq!(env.drafts(), "");
 }

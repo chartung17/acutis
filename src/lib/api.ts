@@ -78,6 +78,10 @@ export const api = {
 
   deleteDraft: (draftId: number) => invoke<void>("delete_draft", { draftId }),
 
+  /** Syncing doesn't remove open drafts, even if they are deleted on another device. */
+  setOpenDrafts: (draftIds: number[]) =>
+    invoke<void>("set_open_drafts", { draftIds }),
+
   autocompleteAddresses: (prefix: string, limit = 8) =>
     invoke<AddressSuggestion[]>("autocomplete_addresses", { prefix, limit }),
 

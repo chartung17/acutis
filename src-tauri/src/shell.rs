@@ -323,10 +323,11 @@ async fn prepare_to_quit(app: &AppHandle, accepted: &Accepted) -> Result<QuitLoc
         // The window may not have heard yet when they are sent. Only these: anything else the
         // window wants to send isn't saved yet.
         ignored_sends = sync.sending();
+        let sending: HashSet<i64> =
+            ignored_sends.difference(&accepted.sending).copied().collect();
         let left = || -> HashSet<i64> {
             sync.sending().difference(&accepted.sending).copied().collect()
         };
-        let sending = left();
         if !sending.is_empty() {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 let _ = window.hide();

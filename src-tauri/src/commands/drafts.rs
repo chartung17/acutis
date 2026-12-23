@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use tauri::ipc::{InvokeBody, Request};
 use tauri::State;
 
@@ -18,6 +20,30 @@ pub async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> AppRes
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))?
+    .inspect(|_| drafts_changed(&state))
+}
+
+fn drafts_changed(state: &AppState) {
+    if let Ok(sync) = state.sync() {
+        sync.drafts_changed();
+    }
+}
+
+/// Tells the backend which drafts are open, so that syncing doesn't remove them. A draft must be
+/// included before it is loaded for editing.
+#[tauri::command]
+pub async fn set_open_drafts(state: State<'_, AppState>, draft_ids: HashSet<i64>) -> AppResult<()> {
+    // Without syncing, nothing would remove them.
+    if let Ok(sync) = state.sync() {
+        let sync = sync.clone();
+        // This may have to wait for the database.
+        blocking(move || {
+            sync.set_open_drafts(draft_ids);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -43,7 +69,14 @@ pub async fn delete_draft(state: State<'_, AppState>, draft_id: i64) -> AppResul
         queries::delete_draft(&conn, draft_id)
     })
     .await
-    .map_err(|e| AppError::InvalidInput(e.to_string()))?
+    .map_err(|e| AppError::InvalidInput(e.to_string()))??;
+    // It stays queued for the next sync if this fails.
+    if let Ok(sync) = state.sync() {
+        if let Err(e) = sync.push_changes().await {
+            tracing::warn!(error = %e, "could not start deleting a draft from the server");
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -100,7 +133,9 @@ pub async fn add_draft_attachment(
         },
     };
     let db = state.db.clone();
-    blocking(move || draft_files::add(&mut *db.conn()?, draft_id, &[file])).await
+    blocking(move || draft_files::add(&mut *db.conn()?, draft_id, &[file]))
+        .await
+        .inspect(|_| drafts_changed(&state))
 }
 
 #[tauri::command]
@@ -109,7 +144,9 @@ pub async fn remove_draft_attachment(
     attachment_id: i64,
 ) -> AppResult<()> {
     let db = state.db.clone();
-    blocking(move || draft_files::remove(&*db.conn()?, attachment_id)).await
+    blocking(move || draft_files::remove(&*db.conn()?, attachment_id))
+        .await
+        .inspect(|_| drafts_changed(&state))
 }
 
 /// Attaches the files of a message being forwarded.
@@ -122,17 +159,11 @@ pub async fn attach_from_message(
     let raw = state.sync()?.fetch_raw(message_id).await?;
     let db = state.db.clone();
     blocking(move || {
-        let files: Vec<DraftFile> = mime::attached_files(&raw)
-            .into_iter()
-            .map(|(info, data)| DraftFile {
-                filename: info.filename,
-                content_type: info.content_type,
-                data,
-            })
-            .collect();
+        let files = mime::attached_files(&raw);
         draft_files::add_forwarded(&mut *db.conn()?, draft_id, message_id, &files)
     })
     .await
+    .inspect(|_| drafts_changed(&state))
 }
 
 fn percent_decode(raw: &str) -> String {

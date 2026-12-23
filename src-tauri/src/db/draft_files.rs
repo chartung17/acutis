@@ -60,7 +60,7 @@ fn check_exists(tx: &Transaction<'_>, draft_id: i64) -> AppResult<()> {
     }
 }
 
-fn insert(tx: &Transaction<'_>, draft_id: i64, files: &[DraftFile]) -> AppResult<()> {
+pub fn insert(tx: &Transaction<'_>, draft_id: i64, files: &[DraftFile]) -> AppResult<()> {
     let existing: i64 = tx.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM draft_attachments WHERE draft_id = ?1",
         [draft_id],

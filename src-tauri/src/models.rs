@@ -188,6 +188,8 @@ pub struct Draft {
     pub attachments: Vec<DraftAttachment>,
     /// The message whose files must still be attached to this forward.
     pub forward_files_from: Option<i64>,
+    /// Written in another app with formatting that is lost when it's changed or sent here.
+    pub loses_formatting: bool,
     pub updated_at: i64,
 }
 

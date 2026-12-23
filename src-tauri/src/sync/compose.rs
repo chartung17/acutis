@@ -1,7 +1,8 @@
 //! Builds outgoing messages from drafts.
 
-use lettre::message::header::ContentType;
-use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::address::Envelope;
+use lettre::message::header::{ContentType, HeaderName, HeaderValue};
+use lettre::message::{Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart};
 use lettre::Message;
 
 use crate::db::draft_files::DraftFile;
@@ -10,6 +11,11 @@ use crate::models::Draft;
 
 /// Nested quotes deeper than this are shown flat.
 const MAX_QUOTE_DEPTH: usize = 20;
+
+/// Marks a draft as uploaded from here, with its Message-ID as the value. Other apps may keep the
+/// Message-ID when they change a draft, but not headers they don't know. So this tells whether a
+/// draft on the server is still the uploaded version.
+pub const UPLOAD_HEADER: &str = "X-Acutis-Upload";
 
 /// The message being replied to.
 #[derive(Debug, Default, Clone)]
@@ -78,6 +84,7 @@ fn parse_recipients(field: &str) -> AppResult<Vec<Mailbox>> {
         .collect()
 }
 
+/// Builds a message to send.
 pub fn build(
     from_name: &str,
     from_email: &str,
@@ -85,28 +92,79 @@ pub fn build(
     files: Vec<DraftFile>,
     reply: Option<&ReplyContext>,
 ) -> AppResult<Outgoing> {
-    let invalid = |e: &dyn std::fmt::Display| AppError::InvalidInput(e.to_string());
-
-    let address: lettre::Address = from_email.parse().map_err(|e| invalid(&e))?;
+    let address = parse_sender(from_email)?;
     // The domain of the sender's address, rather than lettre's default of this computer's name.
     let message_id = format!("<{}@{}>", uuid::Uuid::new_v4(), address.domain());
-    let name = from_name.trim();
-    let from = Mailbox::new((!name.is_empty()).then(|| name.to_string()), address);
-
     let to = parse_recipients(&draft.to_addrs)?;
     let cc = parse_recipients(&draft.cc_addrs)?;
     let bcc = parse_recipients(&draft.bcc_addrs)?;
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err(AppError::InvalidInput("add at least one recipient".to_string()));
     }
+    let bcc_addresses = bcc.iter().map(|m| m.email.to_string()).collect();
+    let builder = headers(from_name, address, draft, reply, &message_id, [to, cc, bcc]);
+    Ok(Outgoing {
+        message: add_body(builder, draft, files)?,
+        message_id,
+        bcc: bcc_addresses,
+    })
+}
 
+/// Builds the copy of a draft that is kept on the server. Recipients that aren't complete yet are
+/// left out, as other apps couldn't read them.
+pub fn build_draft(
+    from_name: &str,
+    from_email: &str,
+    draft: &Draft,
+    files: Vec<DraftFile>,
+    reply: Option<&ReplyContext>,
+    message_id: &str,
+) -> AppResult<Vec<u8>> {
+    let address = parse_sender(from_email)?;
+    // Never used for sending, but lettre insists on a recipient.
+    let envelope = Envelope::new(None, vec![address.clone()])
+        .map_err(|e| AppError::InvalidInput(e.to_string()))?;
+    let recipients = [&draft.to_addrs, &draft.cc_addrs, &draft.bcc_addrs].map(|field| {
+        split_addresses(field)
+            .iter()
+            .filter_map(|part| part.parse::<Mailbox>().ok())
+            .collect()
+    });
+    let builder = headers(from_name, address, draft, reply, message_id, recipients)
+        .keep_bcc()
+        .envelope(envelope);
+    let mut message = add_body(builder, draft, files)?;
+    message.headers_mut().insert_raw(HeaderValue::dangerous_new_pre_encoded(
+        HeaderName::new_from_ascii_str(UPLOAD_HEADER),
+        message_id.to_string(),
+        message_id.to_string(),
+    ));
+    Ok(message.formatted())
+}
+
+fn parse_sender(email: &str) -> AppResult<lettre::Address> {
+    email
+        .parse()
+        .map_err(|e: lettre::address::AddressError| AppError::InvalidInput(e.to_string()))
+}
+
+fn headers(
+    from_name: &str,
+    address: lettre::Address,
+    draft: &Draft,
+    reply: Option<&ReplyContext>,
+    message_id: &str,
+    [to, cc, bcc]: [Vec<Mailbox>; 3],
+) -> MessageBuilder {
+    let name = from_name.trim();
+    let from = Mailbox::new((!name.is_empty()).then(|| name.to_string()), address);
     let subject: String = draft
         .subject
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let mut builder = Message::builder()
-        .message_id(Some(message_id.clone()))
+        .message_id(Some(message_id.to_string()))
         .date_now()
         .from(from)
         .subject(subject.trim());
@@ -116,7 +174,6 @@ pub fn build(
     for m in cc {
         builder = builder.cc(m);
     }
-    let bcc_addresses = bcc.iter().map(|m| m.email.to_string()).collect();
     for m in bcc {
         builder = builder.bcc(m);
     }
@@ -125,9 +182,12 @@ pub fn build(
             .in_reply_to(reply.message_id.clone())
             .references(references(reply));
     }
+    builder
+}
 
+fn add_body(builder: MessageBuilder, draft: &Draft, files: Vec<DraftFile>) -> AppResult<Message> {
     let html = render_html(&draft.body_text);
-    let message = if files.is_empty() {
+    if files.is_empty() {
         match html {
             Some(html) => {
                 builder.multipart(MultiPart::alternative_plain_html(draft.body_text.clone(), html))
@@ -147,13 +207,7 @@ pub fn build(
         }
         builder.multipart(parts)
     }
-    .map_err(|e| invalid(&e))?;
-
-    Ok(Outgoing {
-        message,
-        message_id,
-        bcc: bcc_addresses,
-    })
+    .map_err(|e| AppError::InvalidInput(e.to_string()))
 }
 
 fn attachment(file: DraftFile) -> SinglePart {
@@ -325,7 +379,7 @@ fn link(text: &str) -> Option<(&str, &str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::mime::{attached_files, format_mailbox, parse_message};
+    use crate::sync::mime::{attached_files, format_mailbox, parse_draft, parse_message};
 
     fn draft(to: &str, body: &str) -> Draft {
         Draft {
@@ -341,6 +395,7 @@ mod tests {
             body_text: body.to_string(),
             attachments: Vec::new(),
             forward_files_from: None,
+            loses_formatting: false,
             updated_at: 0,
         }
     }
@@ -388,10 +443,46 @@ mod tests {
             assert!(html.contains("<strong>bold</strong> &amp; &lt;b&gt;"), "{html}");
             let files = attached_files(&raw);
             assert_eq!(files.len(), 1);
-            assert_eq!(files[0].0.filename, "résumé.pdf");
-            assert_eq!(files[0].1, [0, 159, 146, 150]);
+            assert_eq!(files[0].filename, "résumé.pdf");
+            assert_eq!(files[0].data, [0, 159, 146, 150]);
         }
         assert!(out.message_id.ends_with("@example.com>"));
+    }
+
+    #[test]
+    fn a_draft_reads_back_as_written() {
+        for body in ["", "one line", "Grüße\n\n**bold** & <b>\n", "a  \n\n\n", "\n.\nFrom x\n- item"] {
+            let mut d = draft("Jo Ünal <jo@example.com>, unfinis", body);
+            d.cc_addrs = "nobody".to_string();
+            d.bcc_addrs = "Al <al@example.com>".to_string();
+            d.subject = "Größe".to_string();
+            let files = || {
+                vec![DraftFile {
+                    filename: "a.txt".to_string(),
+                    content_type: "text/plain".to_string(),
+                    data: b"file\n".to_vec(),
+                }]
+            };
+            for files in [Vec::new(), files()] {
+                let count = files.len();
+                let id = "<x@example.com>";
+                let raw = build_draft("Me", "me@example.com", &d, files, None, id).unwrap();
+                let parsed = parse_draft(&raw, None);
+                assert_eq!(parsed.body_text, body);
+                assert_eq!(parsed.to_addrs, "Jo Ünal <jo@example.com>");
+                assert_eq!(parsed.cc_addrs, "");
+                assert_eq!(parsed.bcc_addrs, "Al <al@example.com>");
+                assert_eq!(parsed.subject, "Größe");
+                assert_eq!(parsed.upload_id.as_deref(), Some(id));
+                assert_eq!(parsed.in_reply_to, None);
+                assert!(!parsed.loses_formatting);
+                assert_eq!(parsed.files.len(), count);
+                assert!(parsed.files.iter().all(|f| f.data == b"file\n"));
+            }
+        }
+        // Nothing filled in yet.
+        let empty = draft("", "");
+        build_draft("", "me@example.com", &empty, Vec::new(), None, "<y@example.com>").unwrap();
     }
 
     #[test]

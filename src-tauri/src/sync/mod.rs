@@ -7,6 +7,7 @@
 //! - New rows are stored with `needs_index = 1`, handing them to the Tantivy indexer.
 
 pub mod compose;
+pub mod drafts;
 pub mod engine;
 pub mod folders;
 pub mod imap;
@@ -32,9 +33,10 @@ use tokio::sync::Notify;
 
 use crate::credentials::{oauth_key, password_key, SecretStore};
 use crate::db::accounts::{self, AccountConfig};
-use crate::db::{draft_files, pending, queries, sync_store, Database};
+use crate::db::{draft_files, draft_sync, pending, queries, sync_store, Database};
 use crate::error::{blocking, AppError, AppResult};
 use crate::search::SearchEngine;
+use drafts::DraftUse;
 use engine::Progress;
 use imap::{ImapConnection, MailAuth};
 use net::{Security, ServerConfig, TlsSettings};
@@ -119,29 +121,19 @@ impl Wake {
     }
 }
 
-#[derive(Default)]
-struct Sending {
-    /// Drafts being sent right now, so none can be sent twice.
-    drafts: HashSet<i64>,
-    /// The app is about to close.
-    is_blocked: bool,
-    /// The user tried to send something since then.
-    was_refused: bool,
-}
-
 /// Keeps messages from being sent until it is dropped.
 pub struct SendingBlock(Arc<Inner>);
 
 impl SendingBlock {
     /// Whether it has kept a message from being sent.
     pub fn was_needed(&self) -> bool {
-        self.0.sending.lock().unwrap().was_refused
+        self.0.in_use.lock().unwrap().was_refused
     }
 }
 
 impl Drop for SendingBlock {
     fn drop(&mut self) {
-        self.0.sending.lock().unwrap().is_blocked = false;
+        self.0.in_use.lock().unwrap().is_blocked = false;
     }
 }
 
@@ -167,7 +159,9 @@ struct Inner {
     events: EventSink,
     /// Serializes sign-ins made outside the background tasks.
     foreground: tokio::sync::Mutex<()>,
-    sending: Mutex<Sending>,
+    in_use: Arc<Mutex<DraftUse>>,
+    /// Uploads drafts once they haven't been changed for a while.
+    draft_timer: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     runners: Mutex<HashMap<i64, Runner>>,
     statuses: Mutex<HashMap<i64, AccountSyncStatus>>,
 }
@@ -197,7 +191,8 @@ impl SyncManager {
                 access_tokens: Default::default(),
                 cancel_sign_in: Notify::new(),
                 events,
-                sending: Default::default(),
+                in_use: Default::default(),
+                draft_timer: Mutex::new(None),
                 foreground: tokio::sync::Mutex::new(()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -211,6 +206,8 @@ impl SyncManager {
         for id in ids {
             self.start(id);
         }
+        // Drafts changed shortly before the app was closed aren't due yet.
+        self.drafts_changed();
         Ok(())
     }
 
@@ -262,14 +259,60 @@ impl SyncManager {
     /// Sends local changes to their servers soon.
     pub async fn push_changes(&self) -> AppResult<()> {
         let db = self.inner.db.clone();
-        let ids = blocking(move || pending::accounts_with_changes(&*db.conn()?)).await?;
+        let ids = blocking(move || {
+            let conn = db.conn()?;
+            let mut ids: HashSet<i64> = pending::accounts_with_changes(&conn)?.into_iter().collect();
+            ids.extend(draft_sync::accounts_with_uploads(&conn)?);
+            Ok(ids)
+        })
+        .await?;
+        self.wake(ids);
+        Ok(())
+    }
+
+    fn wake(&self, account_ids: impl IntoIterator<Item = i64>) {
         let runners = self.inner.runners.lock().unwrap();
-        for id in ids {
+        for id in account_ids {
             if let Some(runner) = runners.get(&id) {
                 runner.wake.notify.notify_one();
             }
         }
-        Ok(())
+    }
+
+    /// Call when drafts were changed. They are uploaded once they are left alone for a while.
+    pub fn drafts_changed(&self) {
+        let mut timer = self.inner.draft_timer.lock().unwrap();
+        if let Some(running) = timer.take() {
+            running.abort();
+        }
+        let manager = self.clone();
+        *timer = Some(tauri::async_runtime::spawn(async move {
+            if let Err(e) = manager.upload_when_due().await {
+                // The next sync uploads them.
+                tracing::warn!(error = %e, "could not schedule uploading drafts");
+            }
+        }));
+    }
+
+    async fn upload_when_due(&self) -> AppResult<()> {
+        loop {
+            let db = self.inner.db.clone();
+            let (due, next) = blocking(move || {
+                let conn = db.conn()?;
+                // In this order, a draft that becomes due in between is in both, not in neither.
+                let next = draft_sync::next_due(&conn)?;
+                Ok((draft_sync::accounts_with_uploads(&conn)?, next))
+            })
+            .await?;
+            // First, as the timer this one replaced may not have got to it.
+            self.wake(due);
+            let Some(wait) = next else { return Ok(()) };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    pub fn set_open_drafts(&self, ids: HashSet<i64>) {
+        self.inner.in_use.lock().unwrap().open = ids;
     }
 
     pub fn statuses(&self) -> Vec<AccountSyncStatus> {
@@ -525,18 +568,18 @@ impl SyncManager {
 
     /// Drafts being sent right now.
     pub fn sending(&self) -> HashSet<i64> {
-        self.inner.sending.lock().unwrap().drafts.clone()
+        self.inner.in_use.lock().unwrap().sending.clone()
     }
 
     /// For quitting and installing an update. Messages that are being sent already carry on, see
     /// `sending`. `None` if sending is blocked already.
     pub fn block_sending(&self) -> Option<SendingBlock> {
-        let mut sending = self.inner.sending.lock().unwrap();
-        if sending.is_blocked {
+        let mut in_use = self.inner.in_use.lock().unwrap();
+        if in_use.is_blocked {
             return None;
         }
-        sending.is_blocked = true;
-        sending.was_refused = false;
+        in_use.is_blocked = true;
+        in_use.was_refused = false;
         Some(SendingBlock(self.inner.clone()))
     }
 
@@ -545,19 +588,19 @@ impl SyncManager {
     /// again with `resend`.
     pub async fn send_draft(&self, draft_id: i64, resend: bool) -> AppResult<SendOutcome> {
         {
-            let mut sending = self.inner.sending.lock().unwrap();
-            if sending.is_blocked {
-                sending.was_refused = true;
+            let mut in_use = self.inner.in_use.lock().unwrap();
+            if in_use.is_blocked {
+                in_use.was_refused = true;
                 return Err(AppError::App("Acutis Mail is closing".to_string()));
             }
-            if !sending.drafts.insert(draft_id) {
+            if !in_use.sending.insert(draft_id) {
                 return Err(AppError::InvalidInput(
                     "this message is already being sent".to_string(),
                 ));
             }
         }
         let result = self.send_draft_once(draft_id, resend).await;
-        self.inner.sending.lock().unwrap().drafts.remove(&draft_id);
+        self.inner.in_use.lock().unwrap().sending.remove(&draft_id);
         result
     }
 
@@ -571,10 +614,7 @@ impl SyncManager {
             }
             let account = accounts::get_live_account(&conn, draft.account_id)?
                 .ok_or_else(|| AppError::InvalidInput("sample accounts can't send mail".into()))?;
-            let reply = match draft.reply_to_message_id {
-                Some(id) if draft.mode != "forward" => queries::reply_context(&conn, id)?,
-                _ => None,
-            };
+            let reply = queries::reply_context(&conn, draft_id)?;
             let files = draft_files::load(&conn, draft_id)?;
             let outgoing = compose::build(
                 &account.display_name,
@@ -912,6 +952,10 @@ impl Progress for AccountProgress<'_> {
         });
     }
 
+    fn drafts_in_use(&self) -> Arc<Mutex<DraftUse>> {
+        self.inner.in_use.clone()
+    }
+
     fn mail_arrived(&self, message_ids: Vec<i64>) {
         (self.inner.events)(SyncEvent::MailArrived { message_ids });
     }
@@ -1013,11 +1057,7 @@ async fn run_session(
                 }
                 // The user changed something: push it and only refresh the folders involved.
                 Wait::Requested => {
-                    let touched = push::push_changes(&mut conn, &inner.db, account_id, false).await?;
-                    engine::sync_only(
-                        &mut conn, &inner.db, account_id, &touched, BUDGET, &progress,
-                    )
-                    .await?;
+                    engine::push_local(&mut conn, &inner.db, account_id, BUDGET, &progress).await?;
                     // Finishing a folder can remove messages without reporting progress.
                     (inner.events)(SyncEvent::MailChanged { account_id });
                 }

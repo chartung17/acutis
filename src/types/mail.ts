@@ -199,6 +199,8 @@ export interface Draft {
   attachments: DraftAttachment[];
   /** The message whose files must still be attached to this forward. */
   forwardFilesFrom: number | null;
+  /** Written in another app with formatting that is lost when it's changed or sent here. */
+  losesFormatting: boolean;
   updatedAt: number;
 }
 
@@ -268,6 +270,7 @@ export type OpenTab =
       initialAttachments: DraftAttachment[];
       /** Message whose files should be attached once the draft exists. */
       forwardFilesFrom: number | null;
+      losesFormatting: boolean;
       initialSubject: string;
       initialBody: string;
     };

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use super::imap::{uid_set, ImapConnection};
 use crate::db::pending::{self, FolderRef, PendingAppend, PendingChange};
-use crate::db::Database;
+use crate::db::{draft_sync, Database};
 use crate::error::{blocking, AppError, AppResult};
 
 const UIDS_PER_COMMAND: usize = 500;
@@ -44,7 +44,8 @@ pub async fn push_changes(
     Ok(touched)
 }
 
-/// Deletes the originals of messages that were moved by copying.
+/// Deletes the originals of messages that were moved by copying, and drafts that were replaced,
+/// sent or discarded.
 async fn push_expunges(
     conn: &mut ImapConnection,
     db: &Database,
@@ -68,21 +69,76 @@ async fn push_expunges(
             // The stored UIDs no longer mean anything. Syncing the folder starts it over.
             continue;
         }
+        let gmail_drafts = conn.caps.gmail && mailbox.is_some() && {
+            let db = db.clone();
+            let drafts = blocking(move || draft_sync::drafts_folder(&*db.conn()?, account_id));
+            drafts.await?.is_some_and(|f| f.id == folder_id)
+        };
+        if gmail_drafts {
+            let trash = {
+                let db = db.clone();
+                blocking(move || draft_sync::gmail_trash(&*db.conn()?, account_id)).await?
+            };
+            // Without MOVE, drafts would only be copied to the trash.
+            let Some(trash) = trash.filter(|_| conn.caps.uid_move) else {
+                // Deleted once the trash is available.
+                continue;
+            };
+            touched.insert(trash.id);
+            let deleted = delete_through_trash(conn, &uids, &trash).await;
+            let deleted = unless_refused(deleted, "delete drafts")?.is_some();
+            finish_expunges(db, folder_id, uids, deleted).await?;
+            continue;
+        }
         for chunk in uids.chunks(UIDS_PER_COMMAND) {
             let deleted = mailbox.is_some()
                 && unless_refused(conn.uid_delete(&uid_set(chunk)).await, "delete messages")?
                     .is_some();
-            let (db, chunk) = (db.clone(), chunk.to_vec());
-            blocking(move || {
-                let mut conn = db.conn()?;
-                if deleted {
-                    pending::finish_expunges(&mut conn, folder_id, &chunk)
-                } else {
-                    pending::refuse_expunges(&mut conn, folder_id, &chunk)
-                }
-            })
-            .await?;
+            finish_expunges(db, folder_id, chunk.to_vec(), deleted).await?;
         }
+    }
+    Ok(())
+}
+
+async fn finish_expunges(
+    db: &Database,
+    folder_id: i64,
+    uids: Vec<u32>,
+    deleted: bool,
+) -> AppResult<()> {
+    let db = db.clone();
+    blocking(move || {
+        let mut conn = db.conn()?;
+        if deleted {
+            pending::finish_expunges(&mut conn, folder_id, &uids)
+        } else {
+            pending::refuse_expunges(&mut conn, folder_id, &uids)
+        }
+    })
+    .await
+}
+
+/// Moves drafts from the selected folder to the trash and deletes them there. If the server doesn't
+/// tell where they went, or the connection breaks in between, they stay in the trash, which Gmail
+/// empties: finding them by Message-ID could delete another version for good, as apps may reuse it.
+async fn delete_through_trash(
+    conn: &mut ImapConnection,
+    uids: &[u32],
+    trash: &FolderRef,
+) -> AppResult<()> {
+    let mut moved = Vec::new();
+    for chunk in uids.chunks(UIDS_PER_COMMAND) {
+        moved.push(conn.uid_move(&uid_set(chunk), &trash.path).await?);
+    }
+    let uid_validity = conn.select(&trash.path).await?.uid_validity;
+    let trashed: Vec<u32> = moved
+        .into_iter()
+        .filter(|m| m.uid_validity.is_some() && m.uid_validity == uid_validity)
+        .flat_map(|m| m.uids)
+        .map(|(_, new_uid)| new_uid)
+        .collect();
+    for chunk in trashed.chunks(UIDS_PER_COMMAND) {
+        conn.uid_delete(&uid_set(chunk)).await?;
     }
     Ok(())
 }
@@ -93,7 +149,7 @@ async fn load_folder(db: &Database, folder_id: i64) -> AppResult<FolderRef> {
 }
 
 /// Passes through connection errors; logs a refusal and returns `None`.
-fn unless_refused<T>(result: AppResult<T>, what: &str) -> AppResult<Option<T>> {
+pub fn unless_refused<T>(result: AppResult<T>, what: &str) -> AppResult<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(AppError::Protocol(e)) => {
@@ -218,7 +274,7 @@ async fn push_folder(
 
 /// Creates a folder the server doesn't have yet. Refusals are ignored: if the folder really is
 /// missing, the command that needs it fails with a clearer reason.
-async fn ensure_exists(conn: &mut ImapConnection, folder: &FolderRef) -> AppResult<()> {
+pub async fn ensure_exists(conn: &mut ImapConnection, folder: &FolderRef) -> AppResult<()> {
     if !folder.exists_remote {
         unless_refused(conn.create_folder(&folder.path).await, "create a folder")?;
     }
@@ -231,7 +287,7 @@ async fn store_sent_copy(
     copy: &PendingAppend,
 ) -> AppResult<()> {
     conn.select(path).await?;
-    if !conn.contains_message(&copy.message_id_header).await? {
+    if conn.find_message(&copy.message_id_header).await?.is_none() {
         conn.append(path, "(\\Seen)", &copy.raw).await?;
     }
     Ok(())

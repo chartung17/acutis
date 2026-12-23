@@ -47,7 +47,7 @@ describe("ComposerTab", () => {
     vi.spyOn(api, "autocompleteAddresses").mockResolvedValue([]);
     vi.spyOn(api, "saveDraft").mockImplementation(async (input) => {
       saved.push(input);
-      return { ...input, id: 7, attachments: [], updatedAt: 0 };
+      return { ...input, id: 7, attachments: [], losesFormatting: false, updatedAt: 0 };
     });
   });
 
@@ -207,7 +207,7 @@ describe("ComposerTab", () => {
     saveDraft.mockImplementationOnce(
       (input) =>
         new Promise((resolve) => {
-          save = () => resolve({ ...input, id: 7, attachments: [], updatedAt: 0 });
+          save = () => resolve({ ...input, id: 7, attachments: [], losesFormatting: false, updatedAt: 0 });
         })
     );
     let finish: (result: DraftAttachment[]) => void = () => {};
@@ -237,7 +237,7 @@ describe("ComposerTab", () => {
     vi.mocked(api.saveDraft).mockImplementationOnce(
       (input) =>
         new Promise((resolve) => {
-          save = () => resolve({ ...input, id: 7, attachments: [], updatedAt: 0 });
+          save = () => resolve({ ...input, id: 7, attachments: [], losesFormatting: false, updatedAt: 0 });
         })
     );
     let sent: (outcome: "sent") => void = () => {};
@@ -313,5 +313,10 @@ describe("ComposerTab", () => {
     renderComposer({ mode: "forward", forwardFilesFrom: 55 });
     expect(await screen.findByText("plan.pdf (10 B)")).toBeInTheDocument();
     expect(attach).toHaveBeenCalledExactlyOnceWith(7, 55);
+  });
+
+  it("warns that a draft from another app loses its formatting", () => {
+    renderComposer({ initialDraftId: 7, losesFormatting: true });
+    expect(screen.getByRole("note")).toHaveTextContent("not the formatting");
   });
 });

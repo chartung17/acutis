@@ -385,6 +385,24 @@ export function App() {
     });
   };
 
+  /** Drafts that are being loaded into a new tab. */
+  const openingDraftsRef = useRef(new Set<number>());
+  const reportRef = useRef(Promise.resolve());
+  /**
+   * Tells the backend which drafts are open. Reports are sent one by one, so that an older one
+   * can't arrive last.
+   */
+  const reportOpenDrafts = useCallback(() => {
+    const report = reportRef.current.then(() => {
+      const open = tabsRef.current.flatMap((t) =>
+        t.kind === "compose" && t.draftId !== null ? [t.draftId] : []
+      );
+      return api.setOpenDrafts([...openingDraftsRef.current, ...open]);
+    });
+    reportRef.current = report.catch((err) => setBackendError(String(err)));
+    return report;
+  }, []);
+
   const openMessageInTab = useCallback(
     (item: MessageListItem) => {
       // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
@@ -397,45 +415,57 @@ export function App() {
           if (open) setActiveTabId(open.id);
           return open !== undefined;
         };
-        if (focusOpenEditor()) return;
-        const tabId = `compose-draft-${item.id}`;
+        if (focusOpenEditor() || openingDraftsRef.current.has(item.id)) return;
+        // Not just the draft's id: "Save as new draft" can leave a tab that shows another draft.
+        const tabId = `compose-draft-${item.id}-${Date.now()}`;
+        // From here on, syncing doesn't remove the draft.
+        openingDraftsRef.current.add(item.id);
+        const giveUp = () => {
+          openingDraftsRef.current.delete(item.id);
+          reportOpenDrafts();
+        };
         // Always load the stored draft: the list can be older, and sending would then include
         // files that the editor doesn't show.
-        api
-          .listDrafts(item.accountId)
+        reportOpenDrafts()
+          .then(() => api.listDrafts(item.accountId))
           .then((freshDrafts) => {
             const draft = freshDrafts.find((d) => d.id === item.id);
             if (!draft) {
               setDraftsReloadTick((t) => t + 1);
+              giveUp();
               return;
             }
             // Another editor may have saved this draft for the first time meanwhile.
-            if (focusOpenEditor()) return;
-            setTabs((prev) => {
-              if (prev.some((t) => t.id === tabId)) return prev;
-              return [
-                ...prev,
-                {
-                  id: tabId,
-                  kind: "compose",
-                  title: draft.subject || "Draft",
-                  draftId: draft.id,
-                  accountId: draft.accountId,
-                  mode: draft.mode,
-                  replyToMessageId: draft.replyToMessageId,
-                  initialTo: draft.toAddrs,
-                  initialCc: draft.ccAddrs,
-                  initialBcc: draft.bccAddrs,
-                  initialAttachments: draft.attachments,
-                  forwardFilesFrom: draft.forwardFilesFrom,
-                  initialSubject: draft.subject,
-                  initialBody: draft.bodyText,
-                },
-              ];
-            });
+            if (focusOpenEditor()) {
+              giveUp();
+              return;
+            }
+            setTabs((prev) => [
+              ...prev,
+              {
+                id: tabId,
+                kind: "compose",
+                title: draft.subject || "Draft",
+                draftId: draft.id,
+                accountId: draft.accountId,
+                mode: draft.mode,
+                replyToMessageId: draft.replyToMessageId,
+                initialTo: draft.toAddrs,
+                initialCc: draft.ccAddrs,
+                initialBcc: draft.bccAddrs,
+                initialAttachments: draft.attachments,
+                forwardFilesFrom: draft.forwardFilesFrom,
+                losesFormatting: draft.losesFormatting,
+                initialSubject: draft.subject,
+                initialBody: draft.bodyText,
+              },
+            ]);
             setActiveTabId(tabId);
           })
-          .catch((err) => setBackendError(`Couldn't open the draft: ${err}`));
+          .catch((err) => {
+            giveUp();
+            setBackendError(`Couldn't open the draft: ${err}`);
+          });
         return;
       }
 
@@ -492,6 +522,7 @@ export function App() {
       items.length,
       total,
       fetchMessages,
+      reportOpenDrafts,
     ]
   );
 
@@ -553,6 +584,7 @@ export function App() {
             mode === "forward" && sourceMsg?.hasAttachments && !isDemo
               ? sourceMsg.id
               : null,
+          losesFormatting: false,
           initialSubject,
           initialBody,
         },
@@ -593,6 +625,15 @@ export function App() {
       return next;
     });
   }, []);
+
+  const openDrafts = tabs
+    .flatMap((t) => (t.kind === "compose" && t.draftId !== null ? [t.draftId] : []))
+    .sort((a, b) => a - b)
+    .join(",");
+  useEffect(() => {
+    for (const id of openDrafts.split(",")) openingDraftsRef.current.delete(Number(id));
+    reportOpenDrafts();
+  }, [openDrafts, reportOpenDrafts]);
 
   // While the app is closing, nothing can be edited any more.
   const [isLocked, setIsLocked] = useState(false);
@@ -829,7 +870,8 @@ export function App() {
       const gen = viewGenRef.current;
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
-        closeTab(`compose-draft-${id}`, true);
+        const editor = tabsRef.current.find((t) => t.kind === "compose" && t.draftId === id);
+        if (editor) closeTab(editor.id, true);
         if (gen !== viewGenRef.current) {
           // Reconcile via state tick so the effect checks *current* mailbox/query state
           // rather than this async handler's potentially stale closure.
@@ -1164,6 +1206,7 @@ export function App() {
                 initialBcc={tab.initialBcc}
                 initialAttachments={tab.initialAttachments}
                 forwardFilesFrom={tab.forwardFilesFrom}
+                losesFormatting={tab.losesFormatting}
                 initialSubject={tab.initialSubject}
                 initialBody={tab.initialBody}
                 onDraftChange={(patch) =>

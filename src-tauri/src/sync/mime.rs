@@ -6,6 +6,9 @@ use mail_parser::{
     Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
 };
 
+use super::compose::{render_html, UPLOAD_HEADER};
+use crate::db::draft_files::DraftFile;
+
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
 
@@ -98,8 +101,208 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
     }
 }
 
+/// A message from the drafts folder, as the composer shows it.
+#[derive(Default)]
+pub struct ParsedDraft {
+    /// Set if this is exactly what Acutis uploaded, see `UPLOAD_HEADER`.
+    pub upload_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub bcc_addrs: String,
+    pub subject: String,
+    pub body_text: String,
+    pub date: i64,
+    /// Includes images from the text, which the composer can't show in place.
+    pub files: Vec<DraftFile>,
+    /// The text has formatting that the composer can't show.
+    pub loses_formatting: bool,
+}
+
+pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
+    let parsed = parse_message(raw, internal_date);
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return ParsedDraft {
+            subject: parsed.subject,
+            date: parsed.date,
+            ..ParsedDraft::default()
+        };
+    };
+    // Every part, as some apps put text after an attachment.
+    let mut body_text = (0..msg.text_body_count())
+        .filter_map(|i| msg.body_text(i))
+        .map(|t| t.replace("\r\n", "\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A message ends with a line break that isn't part of its text, unless a boundary follows.
+    if msg.parts.len() == 1 && body_text.ends_with('\n') {
+        body_text.pop();
+    }
+    let loses_formatting = parsed.body_html.is_some_and(|html| {
+        let ours = render_html(&body_text).unwrap_or_default();
+        html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
+    });
+    let files = attachments(&msg)
+        .into_iter()
+        .zip(msg.attachments())
+        .map(|(info, part)| draft_file(&msg, info, part))
+        .collect();
+    ParsedDraft {
+        upload_id: upload_id(&msg),
+        in_reply_to: parsed.in_reply_to,
+        references: parsed.references,
+        to_addrs: parsed.to_addrs,
+        cc_addrs: parsed.cc_addrs,
+        bcc_addrs: format_addresses(msg.bcc()),
+        subject: parsed.subject,
+        body_text,
+        date: parsed.date,
+        files,
+        loses_formatting,
+    }
+}
+
+/// The Message-ID of an upload from here, see `UPLOAD_HEADER`.
+fn upload_id(msg: &Message<'_>) -> Option<String> {
+    let id = msg.message_id().and_then(normalize_id)?;
+    let marker = msg.header_raw(UPLOAD_HEADER)?;
+    (marker.trim() == id).then_some(id)
+}
+
+/// Whether these are the headers of the upload with this Message-ID.
+pub fn is_upload(headers: &[u8], message_id: &str) -> bool {
+    MessageParser::default()
+        .parse(headers)
+        .is_some_and(|msg| upload_id(&msg).as_deref() == Some(message_id))
+}
+
+/// Whether HTML has more than plain paragraphs and line breaks. Anything unknown counts as
+/// formatting, as an unneeded warning is better than a missing one.
+fn has_formatting(html: &str) -> bool {
+    const PLAIN_TAGS: &[&str] = &[
+        "html", "head", "meta", "title", "style", "body", "div", "p", "span", "br", "wbr",
+    ];
+    const PLAIN_ATTRIBUTES: &[&str] = &[
+        "class", "id", "dir", "lang", "name", "content", "http-equiv", "charset", "xmlns",
+    ];
+    let mut rest = html;
+    while let Some((_, tag)) = rest.split_once('<') {
+        if let Some(comment) = tag.strip_prefix("!--") {
+            match comment.split_once("-->") {
+                // Browsers let `<!-->`, `<!--->` and `--!>` end a comment too.
+                Some((text, after))
+                    if !comment.starts_with('>')
+                        && !comment.starts_with("->")
+                        && !text.contains("--!>") =>
+                {
+                    rest = after;
+                    continue;
+                }
+                _ => return true,
+            }
+        }
+        if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            // The end of an element, a doctype or just a character.
+            rest = tag;
+            continue;
+        }
+        let end = tag
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+            .unwrap_or(tag.len());
+        let name = tag[..end].to_ascii_lowercase();
+        let (attributes, after) = read_attributes(&tag[end..]);
+        rest = after;
+        if !PLAIN_TAGS.contains(&name.as_str()) {
+            return true;
+        }
+        if name == "style" {
+            let (css, after) = after.split_once("</").unwrap_or((after, ""));
+            if css.split(['{', '}', ';']).any(changes_look) {
+                return true;
+            }
+            rest = after;
+        }
+        let is_formatted = attributes.iter().any(|(name, value)| match name.as_str() {
+            "style" => value.split(';').any(changes_look),
+            name => !PLAIN_ATTRIBUTES.contains(&name) && !name.starts_with("data-"),
+        });
+        if is_formatted {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads the attributes after a tag's name. Returns lowercase names with their values, and what
+/// follows the tag.
+fn read_attributes(tag: &str) -> (Vec<(String, &str)>, &str) {
+    let mut attributes = Vec::new();
+    let mut rest = tag;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        if let Some(after) = rest.strip_prefix('>') {
+            return (attributes, after);
+        }
+        if rest.is_empty() {
+            return (attributes, rest);
+        }
+        let end = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '='))
+            .map_or(rest.len(), |(i, _)| i);
+        let name = rest[..end].to_ascii_lowercase();
+        rest = rest[end..].trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            (value, rest) = match after.chars().next() {
+                Some(quote @ ('"' | '\'')) => after[1..].split_once(quote).unwrap_or((&after[1..], "")),
+                _ => after.split_at(
+                    after
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(after.len()),
+                ),
+            };
+        }
+        attributes.push((name, value));
+    }
+}
+
+/// Whether a CSS declaration changes how text looks. Only what some apps add to all text, such as
+/// rules for breaking lines, is known not to.
+fn changes_look(declaration: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "line-break", "word-break", "word-wrap", "overflow-wrap", "white-space", "direction",
+        "-webkit-line-break", "-webkit-nbsp-mode",
+    ];
+    let Some((property, value)) = declaration.split_once(':') else {
+        return false;
+    };
+    let property = property.trim().to_ascii_lowercase();
+    let is_spacing = property.starts_with("margin") || property.starts_with("padding");
+    let is_zero = value
+        .split_ascii_whitespace()
+        .all(|v| v == "!important" || v.trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0");
+    !(PLAIN.contains(&property.as_str()) || is_spacing && is_zero)
+}
+
+fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
+    let mut content_type = info.content_type;
+    let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
+    if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
+        content_type = format!("{content_type}; charset={charset}");
+    }
+    DraftFile {
+        filename: info.filename,
+        content_type,
+        data: original_bytes(msg, part),
+    }
+}
+
 /// Returns every file attached to a message, with its contents. Inline images are left out.
-pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
+pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Vec::new();
     };
@@ -107,13 +310,7 @@ pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
-        .map(|(mut info, part)| {
-            let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
-            if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
-                info.content_type = format!("{}; charset={charset}", info.content_type);
-            }
-            (info, original_bytes(&msg, part))
-        })
+        .map(|(info, part)| draft_file(&msg, info, part))
         .collect()
 }
 
@@ -310,9 +507,55 @@ mod tests {
             part("base64", b"Y2Fm6TsxDQp4"),
         ] {
             let files = attached_files(&raw);
-            assert_eq!(files[0].1, b"caf\xe9;1\r\nx");
-            assert_eq!(files[0].0.content_type, "text/csv; charset=iso-8859-1");
+            assert_eq!(files[0].data, b"caf\xe9;1\r\nx");
+            assert_eq!(files[0].content_type, "text/csv; charset=iso-8859-1");
             assert_eq!(attachment_bytes(&raw, 0).unwrap(), b"caf\xe9;1\r\nx");
+        }
+    }
+
+    #[test]
+    fn a_draft_from_another_app_keeps_its_files_and_warns_about_formatting() {
+        let d = parse_draft(MULTIPART.as_bytes(), None);
+        assert!(d.loses_formatting);
+        assert_eq!(d.files.len(), parse_message(MULTIPART.as_bytes(), None).attachments.len());
+
+        let html = |body: &str| {
+            let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}\r\n");
+            parse_draft(raw.as_bytes(), None)
+        };
+        let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
+        assert!(!plain.loses_formatting);
+        assert!(plain.body_text.contains("hello") && plain.body_text.contains("there"));
+        for plain in [
+            "<body style=\"overflow-wrap: break-word; -webkit-nbsp-mode: space; \
+             line-break: after-white-space;\">hi</body>",
+            "<style>p { margin: 0 }</style><p style='margin:0px; padding: 0'>hi</p>",
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>x</title></head>\
+             <body><!-- <b> --><p class=a data-x='>'>1 &lt; 2 < 3<br/></p></body></html>",
+        ] {
+            assert!(!html(plain).loses_formatting, "{plain}");
+        }
+        for formatted in [
+            "<div>an <B>important</B> word</div>",
+            "<div STYLE=\"font-weight:bold\">important</div>",
+            "<div style = \"font-weight:bold\">important</div>",
+            "<style>p { color: red }</style><p>important</p>",
+            "<div style='letter-spacing:0.2em'>hello</div>",
+            "<div style=color:red>hello</div>",
+            "<div style=\"margin: 0 0 0 40px\">hello</div>",
+            "<div style=\"-webkit-text-fill-color:red\">hello</div>",
+            "<div data-style=\"\" style=\"font-weight:bold\">hello</div>",
+            "<div style=\"font-weight:bold\" data-style=\"\">hello</div>",
+            "<div title=\">\" style=\"font-weight:bold\">hello</div>",
+            "<section>hello</section>",
+            "<div><!--><b>important</b></div>",
+            "<div><!---><b>important</b></div>",
+            "<div><!-- x --!><b>important</b><!-- --></div>",
+            "<div><!-- <b>important</b></div>",
+            "<p\nalign =\n\"center\">hello</p>",
+            "<p align=\"center\">hello</p>",
+        ] {
+            assert!(html(formatted).loses_formatting, "{formatted}");
         }
     }
 
