@@ -138,6 +138,8 @@
         var ua = navigator.userAgent;
         var os = null;
         if (/Android|iPhone|iPad/.test(ua)) return;
+        // An iPad can claim to be a Mac, but Macs have no touch screen.
+        if (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) return;
         if (/Windows/.test(ua)) os = "windows";
         else if (/Macintosh/.test(ua)) os = "mac";
         else if (/Linux|X11/.test(ua)) os = "linux";

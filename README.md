@@ -42,7 +42,7 @@ npm run build
 
 ## Website
 
-The website is plain HTML in `docs/`, published by GitHub Pages (Settings → Pages → Deploy from a branch → `main`, `/docs`). Its download buttons link to fixed file names in the latest GitHub release. Update `docs/privacy.html` whenever a change affects what the app stores or sends.
+The website is plain HTML in `docs/`, published by GitHub Pages (Settings → Pages → Deploy from a branch → `main`, `/docs`). Its download buttons link to fixed file names in the latest GitHub release, and its pages describe that release (Google sign-in included), so turn Pages on only after publishing it. Update `docs/privacy.html` whenever a change affects what the app stores or sends.
 
 ## Roadmap
 
