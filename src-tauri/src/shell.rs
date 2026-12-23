@@ -2,20 +2,20 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuEvent, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, OwnedMutexGuard};
 use tracing::warn;
 
 use crate::db::queries;
 use crate::db::settings::{self, Setting, Settings};
 use crate::error::{blocking, AppResult};
 use crate::sync::SendingBlock;
-use crate::{notifier, updates, AppState};
+use crate::{notifier, AppState};
 
 const MAIN_WINDOW: &str = "main";
 /// Passed when the app starts at login, so that it starts hidden.
@@ -36,6 +36,8 @@ pub struct Shell {
     /// Without a tray icon the app couldn't be reached once its window is hidden.
     has_tray: bool,
     is_quitting: AtomicBool,
+    /// Held while quitting or installing an update, so that one doesn't interrupt the other.
+    leaving: Arc<tokio::sync::Mutex<()>>,
     last_request: AtomicU64,
     /// Waits for the window to say whether every draft is saved, in answer to this request.
     saved: Mutex<Option<(u64, oneshot::Sender<bool>)>>,
@@ -65,6 +67,7 @@ impl Shell {
             settings: Mutex::new(settings),
             has_tray,
             is_quitting: AtomicBool::new(false),
+            leaving: Default::default(),
             last_request: AtomicU64::new(0),
             saved: Mutex::new(None),
             refused: Mutex::new(None),
@@ -91,6 +94,11 @@ impl Shell {
 
     pub fn has_tray(&self) -> bool {
         self.has_tray
+    }
+
+    /// `None` if the app is already quitting or installing an update.
+    pub fn leave(&self) -> Option<OwnedMutexGuard<()>> {
+        self.leaving.clone().try_lock_owned().ok()
     }
 
     /// Asks for an answer to a new request.
@@ -228,9 +236,14 @@ async fn first_time_hidden(app: &AppHandle) -> AppResult<bool> {
 pub fn request_quit(app: &AppHandle) {
     let shell = app.state::<Shell>();
     let refused = shell.refused.lock().unwrap().take();
-    if refused.is_some_and(|r| r.can_force(&drafts_being_sent(app), updates::is_installing(app))) {
-        app.exit(0);
-        return;
+    if let Some(refused) = refused {
+        let leaving = shell.leave();
+        if refused.can_force(&drafts_being_sent(app), leaving.is_none()) {
+            // No update may be installed any more.
+            std::mem::forget(leaving);
+            app.exit(0);
+            return;
+        }
     }
     if shell.is_quitting.swap(true, Ordering::SeqCst) {
         return;
@@ -238,9 +251,9 @@ pub fn request_quit(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         match prepare_to_quit(&app).await {
-            Ok(block) => {
-                // Nothing may be sent any more.
-                std::mem::forget(block);
+            Ok(locks) => {
+                // Nothing may be sent or installed any more.
+                std::mem::forget(locks);
                 app.exit(0);
             }
             Err(problem) => {
@@ -249,7 +262,7 @@ pub fn request_quit(app: &AppHandle) {
                 *shell.refused.lock().unwrap() = Some(Refused {
                     at: Instant::now(),
                     sending: drafts_being_sent(&app),
-                    installing: updates::is_installing(&app),
+                    installing: shell.leave().is_none(),
                 });
                 shell.is_quitting.store(false, Ordering::SeqCst);
                 show_window(&app);
@@ -265,7 +278,20 @@ fn drafts_being_sent(app: &AppHandle) -> HashSet<i64> {
     state.sync().map(|sync| sync.sending()).unwrap_or_default()
 }
 
-async fn prepare_to_quit(app: &AppHandle) -> Result<Option<SendingBlock>, &'static str> {
+type QuitLocks = (OwnedMutexGuard<()>, Option<SendingBlock>);
+
+async fn prepare_to_quit(app: &AppHandle) -> Result<QuitLocks, &'static str> {
+    let started = Instant::now();
+    // An update being installed restarts the app.
+    let leaving = loop {
+        if let Some(leaving) = app.state::<Shell>().leave() {
+            break leaving;
+        }
+        if started.elapsed() > SEND_TIMEOUT {
+            return Err("An update is being installed.");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     let mut block = None;
     if let Ok(sync) = app.state::<AppState>().sync() {
         let sending = sync.sending();
@@ -274,11 +300,9 @@ async fn prepare_to_quit(app: &AppHandle) -> Result<Option<SendingBlock>, &'stat
                 let _ = window.hide();
             }
         }
-        let started = Instant::now();
-        // Also waits for an update being installed, which restarts the app.
         while block.is_none() {
             if started.elapsed() > SEND_TIMEOUT {
-                return Err("A message is still being sent, or an update is being installed.");
+                return Err("A message is still being sent.");
             }
             block = sync.block_sending();
             if block.is_none() {
@@ -295,7 +319,7 @@ async fn prepare_to_quit(app: &AppHandle) -> Result<Option<SendingBlock>, &'stat
     let (request, answer) = app.state::<Shell>().expect_answer();
     if app.emit(QUIT_REQUESTED, request).is_ok() {
         if let Ok(Ok(true)) = tokio::time::timeout(SAVE_TIMEOUT, answer).await {
-            return Ok(block);
+            return Ok((leaving, block));
         }
     }
     // The window can be used again, even if it is still saving.
@@ -329,6 +353,16 @@ mod tests {
         assert!(answer.try_recv().is_err());
         assert!(shell.drafts_saved(second, true));
         assert!(answer.try_recv().unwrap());
+    }
+
+    #[test]
+    fn quitting_and_installing_exclude_each_other() {
+        let shell = shell();
+        let leaving = shell.leave();
+        assert!(leaving.is_some());
+        assert!(shell.leave().is_none());
+        drop(leaving);
+        assert!(shell.leave().is_some());
     }
 
     #[test]

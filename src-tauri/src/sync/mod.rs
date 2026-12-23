@@ -562,7 +562,7 @@ impl SyncManager {
     }
 
     /// For quitting and installing an update. `None` if a message is being sent right now, or if
-    /// the other of the two is already going on.
+    /// sending is blocked already.
     pub fn block_sending(&self) -> Option<SendingBlock> {
         let mut sending = self.inner.sending.lock().unwrap();
         if sending.is_blocked || !sending.drafts.is_empty() {

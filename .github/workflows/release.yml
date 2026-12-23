@@ -169,8 +169,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
+          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy minisign
           assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
           wanted=(
             Acutis_windows_x64-setup.exe
@@ -191,10 +194,25 @@ jobs:
           [ "$missing" -eq 0 ]
           id=$(jq -r '.[] | select(.name == "latest.json") | .id' <<<"$assets")
           gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > latest.json
+          base64 -d <<<"$PUBLIC_KEY" > updater.pub
           # The build jobs add to this file one after another.
           for platform in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64 linux-x86_64-deb linux-x86_64-rpm; do
             if ! jq -e --arg p "$platform" '.platforms[$p] | .url and .signature' latest.json >/dev/null; then
               echo "::error::latest.json has no update for $platform. Run the failed jobs again"
+              missing=1
+              continue
+            fi
+            # Installed copies download this file and check it the same way.
+            url=$(jq -r --arg p "$platform" '.platforms[$p].url' latest.json)
+            if ! jq -e --arg url "$url" 'any(.[]; .url == $url)' <<<"$assets" >/dev/null; then
+              echo "::error::The update for $platform is not a file of this release: $url"
+              missing=1
+              continue
+            fi
+            gh api -H "Accept: application/octet-stream" "$url" > update
+            jq -r --arg p "$platform" '.platforms[$p].signature' latest.json | base64 -d > update.minisig
+            if ! minisign -V -q -p updater.pub -m update -x update.minisig; then
+              echo "::error::The update for $platform has a wrong signature"
               missing=1
             fi
           done
