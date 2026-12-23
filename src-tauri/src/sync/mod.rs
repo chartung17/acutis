@@ -128,6 +128,15 @@ struct Sending {
     is_blocked: bool,
 }
 
+/// Keeps messages from being sent until it is dropped.
+pub struct SendingBlock(Arc<Inner>);
+
+impl Drop for SendingBlock {
+    fn drop(&mut self) {
+        self.0.sending.lock().unwrap().is_blocked = false;
+    }
+}
+
 struct Runner {
     wake: Arc<Wake>,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -530,16 +539,15 @@ impl SyncManager {
         self.inner.sending.lock().unwrap().drafts.clone()
     }
 
-    /// Keeps messages from being sent, because the app is about to close. Returns `false` if one
-    /// is being sent right now.
-    pub fn block_sending(&self) -> bool {
+    /// For quitting and installing an update. `None` if a message is being sent right now, or if
+    /// the other of the two is already going on.
+    pub fn block_sending(&self) -> Option<SendingBlock> {
         let mut sending = self.inner.sending.lock().unwrap();
-        sending.is_blocked = sending.drafts.is_empty();
-        sending.is_blocked
-    }
-
-    pub fn allow_sending(&self) {
-        self.inner.sending.lock().unwrap().is_blocked = false;
+        if sending.is_blocked || !sending.drafts.is_empty() {
+            return None;
+        }
+        sending.is_blocked = true;
+        Some(SendingBlock(self.inner.clone()))
     }
 
     /// Sends a draft. If it was sent, the draft is gone and a copy is on its way to the Sent

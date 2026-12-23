@@ -607,11 +607,13 @@ export function App() {
 
   // While the app is closing, nothing can be edited any more.
   const [isLocked, setIsLocked] = useState(false);
-  const isLockedRef = useRef(false);
+  // Quitting and updating can overlap, so each takes back only its own lock.
+  const locksRef = useRef(0);
   const focusedRef = useRef<HTMLElement | null>(null);
   const lock = useCallback((on: boolean) => {
-    if (on === isLockedRef.current) return;
-    isLockedRef.current = on;
+    const wasLocked = locksRef.current > 0;
+    locksRef.current += on ? 1 : -1;
+    if (wasLocked === locksRef.current > 0) return;
     if (on) {
       // Otherwise keys that were just pressed still reach the field.
       focusedRef.current = document.activeElement as HTMLElement | null;
@@ -635,8 +637,12 @@ export function App() {
   const installUpdate = useCallback(async () => {
     try {
       await api.downloadUpdate();
-      // Nothing may change between saving and restarting.
-      lock(true);
+    } catch {
+      return; // Part of the update status.
+    }
+    // Nothing may change between saving and restarting.
+    lock(true);
+    try {
       const unsaved = await saveOpenDrafts();
       if (unsaved !== null) {
         setIsSettingsOpen(false);
@@ -881,7 +887,7 @@ export function App() {
   // Gmail-style keyboard shortcuts: j/k, Enter, e (archive), # (delete), / (search), c (compose)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isLockedRef.current) return;
+      if (locksRef.current > 0) return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target &&

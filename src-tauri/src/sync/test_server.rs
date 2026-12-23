@@ -1095,10 +1095,12 @@ async fn nothing_is_sent_while_the_app_closes() {
     let env = env(&server);
     let h = manager(&server, &env);
     let draft = env.draft("sam@example.com", "hi", None);
-    assert!(h.manager.block_sending());
+    let block = h.manager.block_sending().unwrap();
+    // Quitting and installing an update can't both hold it, or one could end it for the other.
+    assert!(h.manager.block_sending().is_none());
     let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
     assert!(error.contains("closing"), "{error}");
-    h.manager.allow_sending();
+    drop(block);
     // Fails for lack of a password, not because sending is blocked.
     let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
     assert!(!error.contains("closing"), "{error}");

@@ -13,6 +13,7 @@ use tracing::warn;
 use crate::db::queries;
 use crate::db::settings::{self, Settings};
 use crate::error::{blocking, AppResult};
+use crate::sync::SendingBlock;
 use crate::{notifier, AppState};
 
 const MAIN_WINDOW: &str = "main";
@@ -178,25 +179,27 @@ pub fn request_quit(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let result = prepare_to_quit(&app).await;
-        if let Err(problem) = result {
-            warn!(problem, "did not quit");
-            if let Ok(sync) = app.state::<AppState>().sync() {
-                sync.allow_sending();
+        match prepare_to_quit(&app).await {
+            Ok(block) => {
+                // Nothing may be sent any more.
+                std::mem::forget(block);
+                app.exit(0);
             }
-            let shell = app.state::<Shell>();
-            *shell.refused_at.lock().unwrap() = Some(Instant::now());
-            shell.is_quitting.store(false, Ordering::SeqCst);
-            show_window(&app);
-            let body = format!("{problem} To quit anyway, choose Quit again within a minute.");
-            notifier::show(&app, "Acutis Mail is still open", &body, None);
-            return;
+            Err(problem) => {
+                warn!(problem, "did not quit");
+                let shell = app.state::<Shell>();
+                *shell.refused_at.lock().unwrap() = Some(Instant::now());
+                shell.is_quitting.store(false, Ordering::SeqCst);
+                show_window(&app);
+                let body = format!("{problem} To quit anyway, choose Quit again within a minute.");
+                notifier::show(&app, "Acutis Mail is still open", &body, None);
+            }
         }
-        app.exit(0);
     });
 }
 
-async fn prepare_to_quit(app: &AppHandle) -> Result<(), &'static str> {
+async fn prepare_to_quit(app: &AppHandle) -> Result<Option<SendingBlock>, &'static str> {
+    let mut block = None;
     if let Ok(sync) = app.state::<AppState>().sync() {
         let sending = sync.sending();
         if !sending.is_empty() {
@@ -205,11 +208,15 @@ async fn prepare_to_quit(app: &AppHandle) -> Result<(), &'static str> {
             }
         }
         let started = Instant::now();
-        while !sync.block_sending() {
+        // Also waits for an update being installed, which restarts the app.
+        while block.is_none() {
             if started.elapsed() > SEND_TIMEOUT {
-                return Err("A message is still being sent.");
+                return Err("A message is still being sent, or an update is being installed.");
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            block = sync.block_sending();
+            if block.is_none() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
         let db = app.state::<AppState>().db.clone();
         let is_left = blocking(move || queries::any_draft_exists(&*db.conn()?, &sending)).await;
@@ -224,7 +231,7 @@ async fn prepare_to_quit(app: &AppHandle) -> Result<(), &'static str> {
         return Err("Open drafts couldn't be saved.");
     }
     match tokio::time::timeout(SAVE_TIMEOUT, answer).await {
-        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(true)) => Ok(block),
         _ => Err("Open drafts couldn't be saved."),
     }
 }
