@@ -10,6 +10,7 @@ import { TabBar } from "./components/TabBar";
 import { TopBar } from "./components/TopBar";
 import { Welcome } from "./components/Welcome";
 import { api } from "./lib/api";
+import { replyRecipients } from "./lib/compose";
 import type {
   Account,
   AccountSyncStatus,
@@ -187,7 +188,7 @@ export function App() {
               isRead: true,
               isStarred: false,
               hasAttachments:
-                d.attachmentsJson !== "[]" && d.attachmentsJson.length > 2,
+                d.attachments.length > 0,
             };
           });
           setDraftsById(map);
@@ -375,6 +376,12 @@ export function App() {
     (item: MessageListItem) => {
       // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
       if (isDraftView) {
+        // Two editors for one draft would overwrite each other's changes.
+        const open = tabs.find((t) => t.kind === "compose" && t.draftId === item.id);
+        if (open) {
+          setActiveTabId(open.id);
+          return;
+        }
         const tabId = `compose-draft-${item.id}`;
         // Fetch the authoritative persisted draft from SQLite instead of trusting the list cache
         api
@@ -399,6 +406,9 @@ export function App() {
                   replyToMessageId: draft.replyToMessageId,
                   initialTo: draft.toAddrs,
                   initialCc: draft.ccAddrs,
+                  initialBcc: draft.bccAddrs,
+                  initialAttachments: draft.attachments,
+                  forwardFilesFrom: draft.forwardFilesFrom,
                   initialSubject: draft.subject,
                   initialBody: draft.bodyText,
                 },
@@ -423,6 +433,9 @@ export function App() {
                   replyToMessageId: draft.replyToMessageId,
                   initialTo: draft.toAddrs,
                   initialCc: draft.ccAddrs,
+                  initialBcc: draft.bccAddrs,
+                  initialAttachments: draft.attachments,
+                  forwardFilesFrom: draft.forwardFilesFrom,
                   initialSubject: draft.subject,
                   initialBody: draft.bodyText,
                 },
@@ -479,6 +492,7 @@ export function App() {
     [
       isDraftView,
       draftsById,
+      tabs,
       threaded,
       debouncedQuery,
       activeMailbox.folderId,
@@ -498,6 +512,8 @@ export function App() {
       const defaultAccId =
         sourceMsg?.accountId ?? activeMailbox.accountId ?? accounts[0]?.id ?? 1;
       const tabId = `compose-${Date.now()}`;
+      const ownAddresses = accounts.map((a) => a.email);
+      const isDemo = accounts.find((a) => a.id === defaultAccId)?.isDemo;
       let initialTo = "";
       let initialCc = "";
       let initialSubject = "";
@@ -505,14 +521,17 @@ export function App() {
 
       if (sourceMsg) {
         if (mode === "reply") {
-          initialTo = sourceMsg.fromAddr;
+          initialTo = replyRecipients(sourceMsg, ownAddresses, false).to;
           initialSubject = sourceMsg.subject.startsWith("Re:")
             ? sourceMsg.subject
             : `Re: ${sourceMsg.subject}`;
           initialBody = `\n\nOn ${new Date(sourceMsg.date * 1000).toLocaleString()}, ${sourceMsg.fromName || sourceMsg.fromAddr} wrote:\n> ${sourceMsg.bodyText.replace(/\n/g, "\n> ")}`;
         } else if (mode === "reply_all") {
-          initialTo = sourceMsg.fromAddr;
-          initialCc = sourceMsg.ccAddrs;
+          ({ to: initialTo, cc: initialCc } = replyRecipients(
+            sourceMsg,
+            ownAddresses,
+            true
+          ));
           initialSubject = sourceMsg.subject.startsWith("Re:")
             ? sourceMsg.subject
             : `Re: ${sourceMsg.subject}`;
@@ -537,6 +556,12 @@ export function App() {
           replyToMessageId: sourceMsg?.id ?? null,
           initialTo,
           initialCc,
+          initialBcc: "",
+          initialAttachments: [],
+          forwardFilesFrom:
+            mode === "forward" && sourceMsg?.hasAttachments && !isDemo
+              ? sourceMsg.id
+              : null,
           initialSubject,
           initialBody,
         },
@@ -983,6 +1008,9 @@ export function App() {
                 replyToMessageId={tab.replyToMessageId}
                 initialTo={tab.initialTo}
                 initialCc={tab.initialCc}
+                initialBcc={tab.initialBcc}
+                initialAttachments={tab.initialAttachments}
+                forwardFilesFrom={tab.forwardFilesFrom}
                 initialSubject={tab.initialSubject}
                 initialBody={tab.initialBody}
                 onDraftChange={(patch) =>

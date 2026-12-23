@@ -160,6 +160,8 @@ export interface MessageDetail {
   hasAttachments: boolean;
   /** Only the beginning of this large message has been downloaded so far. */
   isPartial: boolean;
+  /** Where replies should go, if different from the sender. */
+  replyTo: string;
   attachments: AttachmentInfo[];
 }
 
@@ -174,7 +176,13 @@ export interface DraftInput {
   subject: string;
   bodyHtml: string;
   bodyText: string;
-  attachmentsJson: string;
+  forwardFilesFrom: number | null;
+}
+
+export interface DraftAttachment {
+  id: number;
+  filename: string;
+  sizeBytes: number;
 }
 
 export interface Draft {
@@ -188,7 +196,9 @@ export interface Draft {
   subject: string;
   bodyHtml: string;
   bodyText: string;
-  attachmentsJson: string;
+  attachments: DraftAttachment[];
+  /** The message whose files must still be attached to this forward. */
+  forwardFilesFrom: number | null;
   updatedAt: number;
 }
 
@@ -232,6 +242,10 @@ export type OpenTab =
       replyToMessageId: number | null;
       initialTo: string;
       initialCc: string;
+      initialBcc: string;
+      initialAttachments: DraftAttachment[];
+      /** Message whose files should be attached once the draft exists. */
+      forwardFilesFrom: number | null;
       initialSubject: string;
       initialBody: string;
     };

@@ -80,7 +80,7 @@ fn start_sync(
         db.clone(),
         search.clone(),
         Arc::new(KeychainStore),
-        sync::net::tls_config(&[])?,
+        sync::net::TlsSettings::new(Vec::new())?,
         events,
     );
     manager.start_all()?;
@@ -138,6 +138,10 @@ pub fn run() {
             commands::drafts::save_draft,
             commands::drafts::list_drafts,
             commands::drafts::delete_draft,
+            commands::drafts::send_draft,
+            commands::drafts::add_draft_attachment,
+            commands::drafts::remove_draft_attachment,
+            commands::drafts::attach_from_message,
             commands::drafts::autocomplete_addresses,
             commands::security::open_external_url,
             commands::sync::suggest_server_settings,
@@ -157,7 +161,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{queries, seed};
+    use crate::db::draft_files::DraftFile;
+    use crate::db::{draft_files, queries, seed};
     use crate::models::{MessageListQuery, SearchQueryRequest, SortColumn, SortDirection, SortKey};
     use crate::search::indexer::drain_all_pending;
     use crate::search::query::execute_search;
@@ -547,7 +552,7 @@ mod tests {
         assert!(!scoped.items.is_empty());
         assert!(scoped.items.iter().all(|m| m.account_id == 1));
 
-        let conn = db.conn().unwrap();
+        let mut conn = db.conn().unwrap();
 
         // Drafts insert -> update -> list -> delete
         let created = queries::save_draft(
@@ -563,33 +568,57 @@ mod tests {
                 subject: "Draft v1".to_string(),
                 body_html: "<p>Hello</p>".to_string(),
                 body_text: "Hello".to_string(),
-                attachments_json: "[]".to_string(),
+                forward_files_from: Some(5),
             },
         )
         .unwrap();
 
-        let updated = queries::save_draft(
-            &conn,
-            &DraftInput {
-                id: Some(created.id),
-                account_id: 1,
-                reply_to_message_id: None,
-                mode: "new".to_string(),
-                to_addrs: "elena.rostova@linear.app".to_string(),
-                cc_addrs: "team@acutis.dev".to_string(),
-                bcc_addrs: "".to_string(),
-                subject: "Draft v2".to_string(),
-                body_html: "<p>Updated</p>".to_string(),
-                body_text: "Updated".to_string(),
-                attachments_json: "[]".to_string(),
-            },
-        )
-        .unwrap();
+        let edited = DraftInput {
+            id: Some(created.id),
+            account_id: 1,
+            reply_to_message_id: None,
+            mode: "new".to_string(),
+            to_addrs: "elena.rostova@linear.app".to_string(),
+            cc_addrs: "team@acutis.dev".to_string(),
+            bcc_addrs: "".to_string(),
+            subject: "Draft v2".to_string(),
+            body_html: "<p>Updated</p>".to_string(),
+            body_text: "Updated".to_string(),
+            forward_files_from: Some(5),
+        };
+        let updated = queries::save_draft(&conn, &edited).unwrap();
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.subject, "Draft v2");
 
         let drafts = queries::list_drafts(&conn, Some(1)).unwrap();
         assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].forward_files_from, Some(5));
+
+        // Once the original's files are attached, they are not attached again, even if an older
+        // edit is saved after that. Another message's files are never attached.
+        let file = DraftFile {
+            filename: "a.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            data: b"a".to_vec(),
+        };
+        let files = [file];
+        let mut forward = |from| draft_files::add_forwarded(&mut conn, created.id, from, &files);
+        assert!(forward(6).unwrap().is_empty());
+        let first = forward(5).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(forward(5).unwrap().len(), 1);
+        let missing = draft_files::add_forwarded(&mut conn, created.id + 1, 5, &files);
+        assert!(missing.is_err());
+        let saved = queries::save_draft(&conn, &edited).unwrap();
+        assert_eq!(saved.forward_files_from, None);
+        let draft = queries::get_draft(&conn, created.id).unwrap();
+        assert_eq!(draft.forward_files_from, None);
+        assert_eq!(draft.attachments.len(), 1);
+
+        // Attachment ids aren't reused.
+        draft_files::remove(&conn, first[0].id).unwrap();
+        let second = draft_files::add(&mut conn, created.id, &files).unwrap();
+        assert!(second[0].id > first[0].id);
 
         queries::delete_draft(&conn, created.id).unwrap();
         assert!(queries::list_drafts(&conn, Some(1)).unwrap().is_empty());

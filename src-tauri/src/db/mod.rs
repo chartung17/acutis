@@ -1,5 +1,7 @@
 pub mod accounts;
+pub mod draft_files;
 pub mod migrations;
+pub mod pending;
 pub mod queries;
 pub mod seed;
 pub mod sync_store;

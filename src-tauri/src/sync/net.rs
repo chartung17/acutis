@@ -47,6 +47,23 @@ pub struct ServerConfig {
     pub security: Security,
 }
 
+/// Trust settings shared by every connection.
+#[derive(Clone)]
+pub struct TlsSettings {
+    pub config: Arc<ClientConfig>,
+    /// Certificate authorities trusted besides the system's. Only tests use this.
+    pub extra_roots: Vec<CertificateDer<'static>>,
+}
+
+impl TlsSettings {
+    pub fn new(extra_roots: Vec<CertificateDer<'static>>) -> AppResult<Self> {
+        Ok(Self {
+            config: tls_config(&extra_roots)?,
+            extra_roots,
+        })
+    }
+}
+
 /// Builds a verifying TLS configuration from the operating system's trusted roots.
 /// `extra_roots` adds private CAs; verification itself can never be turned off.
 pub fn tls_config(extra_roots: &[CertificateDer<'static>]) -> AppResult<Arc<ClientConfig>> {

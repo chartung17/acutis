@@ -47,6 +47,58 @@ const MIGRATIONS: &[&str] = &[
         INSERT OR IGNORE INTO index_deletions(message_id) VALUES (OLD.id);
     END;
     ",
+    // 2: sending mail and pushing local changes to the server
+    "
+    ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';
+
+    CREATE TABLE pending_changes (
+        message_id   INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        read_changed INTEGER NOT NULL DEFAULT 0,
+        star_changed INTEGER NOT NULL DEFAULT 0,
+        revision     INTEGER NOT NULL DEFAULT 0,
+        attempts     INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Copies of sent messages still to be stored in the server's Sent folder.
+    CREATE TABLE pending_appends (
+        id                INTEGER PRIMARY KEY,
+        account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        raw               BLOB NOT NULL,
+        attempts          INTEGER NOT NULL DEFAULT 0
+    );
+
+    -- Originals of messages moved by copying, on servers without MOVE. They are hidden here until
+    -- they have been deleted.
+    CREATE TABLE pending_expunges (
+        folder_id  INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        imap_uid   INTEGER NOT NULL,
+        attempts   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (folder_id, imap_uid)
+    ) WITHOUT ROWID;
+
+    -- Finds the local copy of a message whose UID isn't known after a move.
+    CREATE INDEX idx_messages_unassigned_uid ON messages(remote_folder_id, message_id_header)
+        WHERE remote_folder_id IS NOT NULL AND imap_uid IS NULL;
+
+    -- 1 = handed to the mail server without learning whether it was accepted.
+    ALTER TABLE drafts ADD COLUMN send_attempted INTEGER NOT NULL DEFAULT 0;
+
+    -- The message whose files must still be attached to this forward.
+    ALTER TABLE drafts ADD COLUMN forward_files_from INTEGER;
+
+    -- Ids are never reused, so removing a file twice can't remove another draft's file.
+    CREATE TABLE draft_attachments (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        draft_id     INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+        filename     TEXT NOT NULL,
+        content_type TEXT NOT NULL,
+        size_bytes   INTEGER NOT NULL,
+        data         BLOB NOT NULL
+    );
+    CREATE INDEX idx_draft_attachments_draft ON draft_attachments(draft_id);
+    ",
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use super::folders::plan_folders;
 use super::imap::{uid_set, FetchedMessage, ImapConnection};
 use super::mime::parse_message;
+use super::push::push_changes;
 use crate::db::sync_store::{self, IncomingMessage, SyncFolder};
 use crate::db::Database;
 use crate::error::{blocking, AppError, AppResult};
@@ -50,8 +51,8 @@ pub async fn sync_folder_list(
     .await
 }
 
-/// Syncs every folder, downloading at most `budget` new messages from each.
-/// Returns `true` if there is more to download.
+/// Syncs every folder, downloading at most `budget` new messages from each. Local changes made
+/// meanwhile are sent between folders. Returns `true` if there is more to download.
 pub async fn sync_round(
     conn: &mut ImapConnection,
     db: &Database,
@@ -59,22 +60,62 @@ pub async fn sync_round(
     budget: usize,
     progress: &dyn Progress,
 ) -> AppResult<bool> {
-    let folders = {
-        let db = db.clone();
-        blocking(move || sync_store::syncable_folders(&*db.conn()?, account_id)).await?
-    };
     let mut more = false;
-    for folder in folders {
-        match sync_folder(conn, db, account_id, &folder, budget, progress).await {
-            Ok(folder_has_more) => more |= folder_has_more,
-            // One broken or forbidden folder must not block the others.
-            Err(AppError::Protocol(e)) if folder.role != "inbox" => {
-                tracing::warn!(folder_id = folder.id, error = %e, "skipping folder");
-            }
-            Err(e) => return Err(e),
+    let mut changed = push_changes(conn, db, account_id, true).await?;
+    for folder in load_folders(db, account_id).await? {
+        changed.extend(push_changes(conn, db, account_id, false).await?);
+        // Loads the folder again, as pushing may have updated it.
+        let only = HashSet::from([folder.id]);
+        more |= sync_only(conn, db, account_id, &only, budget, progress).await?;
+        changed.remove(&folder.id);
+    }
+    changed.extend(push_changes(conn, db, account_id, false).await?);
+    more |= sync_only(conn, db, account_id, &changed, budget, progress).await?;
+    Ok(more)
+}
+
+/// Like `sync_round`, but only for the given folders.
+pub async fn sync_only(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    folder_ids: &HashSet<i64>,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<bool> {
+    let mut more = false;
+    if folder_ids.is_empty() {
+        return Ok(more);
+    }
+    for folder in load_folders(db, account_id).await? {
+        if folder_ids.contains(&folder.id) {
+            more |= sync_or_skip(conn, db, account_id, &folder, budget, progress).await?;
         }
     }
     Ok(more)
+}
+
+async fn load_folders(db: &Database, account_id: i64) -> AppResult<Vec<SyncFolder>> {
+    let db = db.clone();
+    blocking(move || sync_store::syncable_folders(&*db.conn()?, account_id)).await
+}
+
+/// One broken or forbidden folder must not block the others.
+async fn sync_or_skip(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    folder: &SyncFolder,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<bool> {
+        match sync_folder(conn, db, account_id, folder, budget, progress).await {
+            Err(AppError::Protocol(e)) if folder.role != "inbox" => {
+                tracing::warn!(folder_id = folder.id, error = %e, "skipping folder");
+                Ok(false)
+            }
+            other => other,
+        }
 }
 
 async fn sync_folder(
@@ -112,15 +153,23 @@ async fn sync_folder(
         return Ok(false);
     }
 
-    let remote: HashSet<u32> = if mailbox.exists == 0 {
+    let mut remote: HashSet<u32> = if mailbox.exists == 0 {
         HashSet::new()
     } else {
         conn.live_uids().await?.into_iter().collect()
     };
-    let local = {
+    let (local, hidden) = {
         let db = db.clone();
-        blocking(move || sync_store::local_uids(&*db.conn()?, folder_id)).await?
+        blocking(move || {
+            let conn = db.conn()?;
+            Ok((
+                sync_store::local_uids(&conn, folder_id)?,
+                sync_store::hidden_uids(&conn, folder_id)?,
+            ))
+        })
+        .await?
     };
+    remote.retain(|uid| !hidden.contains(uid));
 
     let gone: Vec<u32> = local.difference(&remote).copied().collect();
     if !gone.is_empty() {
@@ -171,7 +220,7 @@ async fn sync_folder(
     // Without the count the folder never looks unchanged, so failed messages are tried again.
     let exists = (failed == 0).then_some(mailbox.exists);
     blocking(move || {
-        sync_store::save_folder_state(&*db.conn()?, folder_id, modseq, last_uid, exists)
+        sync_store::save_folder_state(&mut *db.conn()?, folder_id, modseq, last_uid, exists)
     })
     .await?;
     Ok(false)
