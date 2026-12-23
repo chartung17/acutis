@@ -49,15 +49,11 @@ struct Refused {
     at: Instant,
     /// Drafts that were being sent. Sending others isn't interrupted.
     sending: HashSet<i64>,
-    /// Whether an update was being installed. One started later isn't interrupted.
-    installing: bool,
 }
 
 impl Refused {
-    fn can_force(&self, sending: &HashSet<i64>, installing: bool) -> bool {
-        self.at.elapsed() < FORCE_PERIOD
-            && sending.is_subset(&self.sending)
-            && (self.installing || !installing)
+    fn can_force(&self, sending: &HashSet<i64>) -> bool {
+        self.at.elapsed() < FORCE_PERIOD && sending.is_subset(&self.sending)
     }
 }
 
@@ -232,14 +228,13 @@ async fn first_time_hidden(app: &AppHandle) -> AppResult<bool> {
 }
 
 /// Quits once messages being sent are gone and open drafts are saved. If that fails, the window is
-/// shown again, and quitting once more soon quits anyway.
+/// shown again, and quitting once more soon quits anyway, unless an update is being installed.
 pub fn request_quit(app: &AppHandle) {
     let shell = app.state::<Shell>();
     let refused = shell.refused.lock().unwrap().take();
-    if let Some(refused) = refused {
-        let leaving = shell.leave();
-        if refused.can_force(&drafts_being_sent(app), leaving.is_none()) {
-            // No update may be installed any more.
+    if refused.is_some_and(|r| r.can_force(&drafts_being_sent(app))) {
+        // An update being installed is never interrupted.
+        if let Some(leaving) = shell.leave() {
             std::mem::forget(leaving);
             app.exit(0);
             return;
@@ -262,11 +257,15 @@ pub fn request_quit(app: &AppHandle) {
                 *shell.refused.lock().unwrap() = Some(Refused {
                     at: Instant::now(),
                     sending: drafts_being_sent(&app),
-                    installing: shell.leave().is_none(),
                 });
                 shell.is_quitting.store(false, Ordering::SeqCst);
                 show_window(&app);
-                let body = format!("{problem} To quit anyway, choose Quit again within a minute.");
+                let hint = if shell.leave().is_some() {
+                    " To quit anyway, choose Quit again within a minute."
+                } else {
+                    ""
+                };
+                let body = format!("{problem}{hint}");
                 notifier::show(&app, "Acutis Mail is still open", &body, None);
             }
         }
@@ -366,20 +365,16 @@ mod tests {
     }
 
     #[test]
-    fn quitting_is_not_forced_once_something_else_is_sent_or_installed() {
+    fn quitting_is_not_forced_while_something_else_is_sent() {
         let mut refused = Refused {
             at: Instant::now(),
             sending: HashSet::from([1]),
-            installing: false,
         };
-        assert!(refused.can_force(&HashSet::new(), false));
-        assert!(refused.can_force(&HashSet::from([1]), false));
-        assert!(!refused.can_force(&HashSet::from([1, 2]), false));
-        assert!(!refused.can_force(&HashSet::new(), true));
-        refused.installing = true;
-        assert!(refused.can_force(&HashSet::new(), true));
+        assert!(refused.can_force(&HashSet::new()));
+        assert!(refused.can_force(&HashSet::from([1])));
+        assert!(!refused.can_force(&HashSet::from([1, 2])));
         refused.at -= FORCE_PERIOD;
-        assert!(!refused.can_force(&HashSet::new(), false));
+        assert!(!refused.can_force(&HashSet::new()));
     }
 
     #[test]
