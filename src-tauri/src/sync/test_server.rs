@@ -1460,6 +1460,37 @@ async fn interrupted_uploads_leave_no_copies() {
     draft_sync::finish_upload(&mut env.db.conn().unwrap(), &upload, folder.id, Some(uid)).unwrap();
     sync(&mut conn, &env).await;
     assert_eq!((env.drafts().as_str(), count()), ("other: x", 1));
+
+    // Another app replaced the upload with its own version, which has the same Message-ID. That
+    // isn't the upload, so both are kept.
+    async fn replace_elsewhere(conn: &mut ImapConnection, env: &Env, id: i64, text: &str) {
+        let mut db = env.db.conn().unwrap();
+        let upload = draft_sync::begin_upload(&mut db, env.account_id, id).unwrap().unwrap();
+        let raw = format!(
+            "From: {USER}\r\nSubject: f\r\nMessage-ID: {}\r\n\r\n{text}\r\n",
+            upload.message_id
+        );
+        conn.append("Drafts", "(\\Draft)", raw.as_bytes()).await.unwrap();
+    }
+    let id = env.write_draft("f", "here");
+    replace_elsewhere(&mut conn, &env, id, "there").await;
+    // Uploading comes first here, and must not take the other version for its own.
+    drafts::push(&mut conn, &env.db, env.account_id, false).await.unwrap();
+    assert_eq!(count(), 3);
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("f: here,f: there,other: x", 3));
+
+    // The same if the draft was discarded here.
+    let id = env.write_draft("g", "here");
+    replace_elsewhere(&mut conn, &env, id, "elsewhere").await;
+    env.discard_draft(id);
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!(
+        (env.drafts().as_str(), count()),
+        ("f: elsewhere,f: here,f: there,other: x", 4)
+    );
 }
 
 #[tokio::test]

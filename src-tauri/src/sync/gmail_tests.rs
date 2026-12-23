@@ -1273,12 +1273,23 @@ async fn replaced_drafts_do_not_pile_up_in_gmail() {
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_expunges"), "0");
 
     // Without the trash, old versions couldn't be deleted, so nothing is uploaded.
+    // Deleting waits too.
+    let id = env.write_draft("old", "one");
+    sync(&mut conn, &env).await;
+    env.discard_draft(id);
     env.write_draft("local", "one");
-    env.db.conn().unwrap()
-        .execute("UPDATE folders SET exists_remote = 0 WHERE role = 'trash'", [])
-        .unwrap();
+    let show_trash = |shown: bool| {
+        env.db.conn().unwrap()
+            .execute("UPDATE folders SET exists_remote = ?1 WHERE role = 'trash'", [shown])
+            .unwrap();
+    };
+    show_trash(false);
     assert!(!drafts::push(&mut conn, &env.db, env.account_id, true).await.unwrap());
-    assert_eq!((stored(DRAFTS).as_str(), env.drafts().as_str()), ("", "local: one!"));
+    push::push_changes(&mut conn, &env.db, env.account_id, true).await.unwrap();
+    assert_eq!((stored(DRAFTS).as_str(), env.drafts().as_str()), ("old", "local: one!"));
+    show_trash(true);
+    push::push_changes(&mut conn, &env.db, env.account_id, true).await.unwrap();
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", "other,plan"));
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! Builds outgoing messages from drafts.
 
 use lettre::address::Envelope;
-use lettre::message::header::ContentType;
+use lettre::message::header::{ContentType, HeaderName, HeaderValue};
 use lettre::message::{Attachment, Mailbox, MessageBuilder, MultiPart, SinglePart};
 use lettre::Message;
 
@@ -11,6 +11,11 @@ use crate::models::Draft;
 
 /// Nested quotes deeper than this are shown flat.
 const MAX_QUOTE_DEPTH: usize = 20;
+
+/// Marks a draft as uploaded from here, with its Message-ID as the value. Other apps may keep the
+/// Message-ID when they change a draft, but not headers they don't know. So this tells whether a
+/// draft on the server is still the uploaded version.
+pub const UPLOAD_HEADER: &str = "X-Acutis-Upload";
 
 /// The message being replied to.
 #[derive(Debug, Default, Clone)]
@@ -128,7 +133,13 @@ pub fn build_draft(
     let builder = headers(from_name, address, draft, reply, message_id, recipients)
         .keep_bcc()
         .envelope(envelope);
-    Ok(add_body(builder, draft, files)?.formatted())
+    let mut message = add_body(builder, draft, files)?;
+    message.headers_mut().insert_raw(HeaderValue::dangerous_new_pre_encoded(
+        HeaderName::new_from_ascii_str(UPLOAD_HEADER),
+        message_id.to_string(),
+        message_id.to_string(),
+    ));
+    Ok(message.formatted())
 }
 
 fn parse_sender(email: &str) -> AppResult<lettre::Address> {
@@ -462,7 +473,7 @@ mod tests {
                 assert_eq!(parsed.cc_addrs, "");
                 assert_eq!(parsed.bcc_addrs, "Al <al@example.com>");
                 assert_eq!(parsed.subject, "Größe");
-                assert_eq!(parsed.message_id.as_deref(), Some(id));
+                assert_eq!(parsed.upload_id.as_deref(), Some(id));
                 assert_eq!(parsed.in_reply_to, None);
                 assert!(!parsed.loses_formatting);
                 assert_eq!(parsed.files.len(), count);

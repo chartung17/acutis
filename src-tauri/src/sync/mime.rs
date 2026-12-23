@@ -6,7 +6,7 @@ use mail_parser::{
     Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
 };
 
-use super::compose::render_html;
+use super::compose::{render_html, UPLOAD_HEADER};
 use crate::db::draft_files::DraftFile;
 
 const SNIPPET_CHARS: usize = 140;
@@ -104,7 +104,8 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
 /// A message from the drafts folder, as the composer shows it.
 #[derive(Default)]
 pub struct ParsedDraft {
-    pub message_id: Option<String>,
+    /// Set if this is exactly what Acutis uploaded, see `UPLOAD_HEADER`.
+    pub upload_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     pub to_addrs: String,
@@ -148,7 +149,9 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         .map(|(info, part)| draft_file(&msg, info, part))
         .collect();
     ParsedDraft {
-        message_id: parsed.message_id,
+        upload_id: msg
+            .header_raw(UPLOAD_HEADER)
+            .map(|id| id.trim().to_string()),
         in_reply_to: parsed.in_reply_to,
         references: parsed.references,
         to_addrs: parsed.to_addrs,
@@ -162,43 +165,87 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
     }
 }
 
-/// Whether HTML has more than the plain paragraphs and line breaks that some apps always use.
+/// Whether HTML has more than plain paragraphs and line breaks. Anything unknown counts as
+/// formatting, as an unneeded warning is better than a missing one.
 fn has_formatting(html: &str) -> bool {
-    const TAGS: &[&str] = &[
-        "a", "b", "strong", "i", "em", "u", "s", "strike", "font", "img", "table", "ul", "ol", "h1",
-        "h2", "h3", "h4", "h5", "h6", "pre", "code", "hr", "blockquote", "center", "big", "small",
-        "sub", "sup", "del", "ins", "mark", "tt",
+    const PLAIN_TAGS: &[&str] = &[
+        "html", "head", "meta", "title", "style", "body", "div", "p", "span", "br", "wbr",
     ];
-    html.split('<').skip(1).any(|rest| {
-        let end = rest
-            .find(|c: char| !c.is_ascii_alphanumeric())
-            .unwrap_or(rest.len());
-        let name = rest[..end].to_ascii_lowercase();
-        if name == "style" {
-            // The style sheet is the text after the tag.
-            let css = rest.split_once('>').map_or("", |(_, css)| css);
-            return css.split(['{', '}', ';']).any(changes_look);
+    const PLAIN_ATTRIBUTES: &[&str] = &[
+        "class", "id", "dir", "lang", "name", "content", "http-equiv", "charset", "xmlns",
+    ];
+    let mut rest = html;
+    while let Some((_, tag)) = rest.split_once('<') {
+        if let Some(comment) = tag.strip_prefix("!--") {
+            rest = comment.split_once("-->").map_or("", |(_, after)| after);
+            continue;
         }
-        let attributes = rest[end..]
-            .split('>')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .split_ascii_whitespace()
-            .fold(String::new(), |all, word| all + " " + word)
-            .replace(" =", "=");
-        let style = attributes.split_once("style=").map_or("", |(_, value)| {
-            let value = value.trim_start();
-            match value.chars().next() {
-                Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
-                _ => value.split(' ').next().unwrap_or_default(),
+        if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            // The end of an element, a doctype or just a character.
+            rest = tag;
+            continue;
+        }
+        let end = tag
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+            .unwrap_or(tag.len());
+        let name = tag[..end].to_ascii_lowercase();
+        let (attributes, after) = read_attributes(&tag[end..]);
+        rest = after;
+        if !PLAIN_TAGS.contains(&name.as_str()) {
+            return true;
+        }
+        if name == "style" {
+            let (css, after) = after.split_once("</").unwrap_or((after, ""));
+            if css.split(['{', '}', ';']).any(changes_look) {
+                return true;
             }
+            rest = after;
+        }
+        let is_formatted = attributes.iter().any(|(name, value)| match name.as_str() {
+            "style" => value.split(';').any(changes_look),
+            name => !PLAIN_ATTRIBUTES.contains(&name) && !name.starts_with("data-"),
         });
-        TAGS.contains(&name.as_str())
-            || style.split(';').any(changes_look)
-            || !name.is_empty()
-                && (attributes.contains(" align=") || attributes.contains("bgcolor="))
-    })
+        if is_formatted {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads the attributes after a tag's name. Returns lowercase names with their values, and what
+/// follows the tag.
+fn read_attributes(tag: &str) -> (Vec<(String, &str)>, &str) {
+    let mut attributes = Vec::new();
+    let mut rest = tag;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        if let Some(after) = rest.strip_prefix('>') {
+            return (attributes, after);
+        }
+        if rest.is_empty() {
+            return (attributes, rest);
+        }
+        let end = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| c.is_ascii_whitespace() || matches!(c, '/' | '>' | '='))
+            .map_or(rest.len(), |(i, _)| i);
+        let name = rest[..end].to_ascii_lowercase();
+        rest = rest[end..].trim_start();
+        let mut value = "";
+        if let Some(after) = rest.strip_prefix('=') {
+            let after = after.trim_start();
+            (value, rest) = match after.chars().next() {
+                Some(quote @ ('"' | '\'')) => after[1..].split_once(quote).unwrap_or((&after[1..], "")),
+                _ => after.split_at(
+                    after
+                        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                        .unwrap_or(after.len()),
+                ),
+            };
+        }
+        attributes.push((name, value));
+    }
 }
 
 /// Whether a CSS declaration changes how text looks. Only what some apps add to all text, such as
@@ -206,15 +253,17 @@ fn has_formatting(html: &str) -> bool {
 fn changes_look(declaration: &str) -> bool {
     const PLAIN: &[&str] = &[
         "line-break", "word-break", "word-wrap", "overflow-wrap", "white-space", "direction",
+        "-webkit-line-break", "-webkit-nbsp-mode",
     ];
     let Some((property, value)) = declaration.split_once(':') else {
         return false;
     };
     let property = property.trim().to_ascii_lowercase();
     let is_spacing = property.starts_with("margin") || property.starts_with("padding");
-    !(PLAIN.contains(&property.as_str())
-        || property.starts_with("-webkit-")
-        || is_spacing && !value.contains(|c: char| ('1'..='9').contains(&c)))
+    let is_zero = value
+        .split_ascii_whitespace()
+        .all(|v| v == "!important" || v.trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0");
+    !(PLAIN.contains(&property.as_str()) || is_spacing && is_zero)
 }
 
 fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
@@ -459,6 +508,8 @@ mod tests {
             "<body style=\"overflow-wrap: break-word; -webkit-nbsp-mode: space; \
              line-break: after-white-space;\">hi</body>",
             "<style>p { margin: 0 }</style><p style='margin:0px; padding: 0'>hi</p>",
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>x</title></head>\
+             <body><!-- <b> --><p class=a data-x='>'>1 &lt; 2 < 3<br/></p></body></html>",
         ] {
             assert!(!html(plain).loses_formatting, "{plain}");
         }
@@ -470,6 +521,11 @@ mod tests {
             "<div style='letter-spacing:0.2em'>hello</div>",
             "<div style=color:red>hello</div>",
             "<div style=\"margin: 0 0 0 40px\">hello</div>",
+            "<div style=\"-webkit-text-fill-color:red\">hello</div>",
+            "<div data-style=\"\" style=\"font-weight:bold\">hello</div>",
+            "<div style=\"font-weight:bold\" data-style=\"\">hello</div>",
+            "<div title=\">\" style=\"font-weight:bold\">hello</div>",
+            "<section>hello</section>",
             "<p\nalign =\n\"center\">hello</p>",
             "<p align=\"center\">hello</p>",
         ] {

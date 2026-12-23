@@ -208,8 +208,8 @@ pub async fn push(
     };
     if conn.caps.gmail {
         // Without the trash, every replaced version would stay in All Mail.
-        let (db, folder_id) = (db.clone(), folder.id);
-        let trash = blocking(move || draft_sync::trash_for(&*db.conn()?, folder_id)).await?;
+        let db = db.clone();
+        let trash = blocking(move || draft_sync::gmail_trash(&*db.conn()?, account_id)).await?;
         if trash.is_none() || !conn.caps.uid_move {
             tracing::warn!("drafts stay on this computer: Gmail's trash isn't available");
             return Ok(false);
@@ -266,7 +266,7 @@ async fn store(
     upload: &mut Upload,
 ) -> AppResult<Option<u32>> {
     if upload.may_exist {
-        if let Some(uid) = conn.find_message(&upload.message_id).await? {
+        if let Some(uid) = find_upload(conn, &upload.message_id).await? {
             return Ok(Some(uid));
         }
     }
@@ -280,6 +280,23 @@ async fn store(
     )?;
     match conn.append(path, "(\\Seen \\Draft)", &raw).await? {
         Some((validity, uid)) if Some(validity) == uid_validity => Ok(Some(uid)),
-        _ => conn.find_message(&upload.message_id).await,
+        _ => find_upload(conn, &upload.message_id).await,
     }
+}
+
+/// Finds an upload in the selected folder. Skips versions that other apps saved under the same
+/// Message-ID.
+async fn find_upload(conn: &mut ImapConnection, message_id: &str) -> AppResult<Option<u32>> {
+    for uid in conn.find_messages(message_id).await? {
+        let found = conn.uid_fetch(&uid.to_string(), "(UID INTERNALDATE BODY.PEEK[])").await?;
+        let is_upload = found.into_iter().filter(|m| m.uid == uid).any(|m| {
+            m.body.is_some_and(|b| {
+                mime::parse_draft(&b, None).upload_id.as_deref() == Some(message_id)
+            })
+        });
+        if is_upload {
+            return Ok(Some(uid));
+        }
+    }
+    Ok(None)
 }

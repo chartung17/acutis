@@ -208,7 +208,7 @@ pub fn begin_upload(
 }
 
 /// Records an upload and queues the previous version for deletion. Without a `uid`, the uploaded
-/// message is found by its Message-ID when the folder is next synced.
+/// message is recognized when the folder is next synced.
 pub fn finish_upload(
     conn: &mut Connection,
     upload: &Upload,
@@ -384,7 +384,7 @@ pub fn import(
     parsed: &ParsedDraft,
 ) -> AppResult<bool> {
     let tx = immediate(conn)?;
-    if let Some(message_id) = &parsed.message_id {
+    if let Some(message_id) = &parsed.upload_id {
         let uploaded: Option<i64> = tx
             .query_row(
                 "SELECT id FROM drafts WHERE account_id = ?1 AND upload_message_id = ?2",
@@ -468,14 +468,13 @@ pub fn finish_pull(conn: &mut Connection, account_id: i64, discarded: &[String])
 }
 
 /// Where superseded drafts in Gmail go before they are deleted for good: taking a message out of
-/// Gmail's drafts folder would leave it in All Mail. `None` for every other folder.
-pub fn trash_for(conn: &Connection, folder_id: i64) -> AppResult<Option<FolderRef>> {
+/// Gmail's drafts folder would leave it in All Mail.
+pub fn gmail_trash(conn: &Connection, account_id: i64) -> AppResult<Option<FolderRef>> {
     let id: Option<i64> = conn
         .query_row(
-            "SELECT t.id FROM folders d JOIN folders t ON t.account_id = d.account_id
-             WHERE d.id = ?1 AND d.role = 'drafts' AND t.role = 'trash' AND t.exists_remote = 1
-             LIMIT 1",
-            [folder_id],
+            "SELECT id FROM folders
+             WHERE account_id = ?1 AND role = 'trash' AND exists_remote = 1 LIMIT 1",
+            [account_id],
             |r| r.get(0),
         )
         .optional()?;

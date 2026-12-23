@@ -69,14 +69,21 @@ async fn push_expunges(
             // The stored UIDs no longer mean anything. Syncing the folder starts it over.
             continue;
         }
-        // Without MOVE, drafts would only be copied to the trash.
-        let trash = if conn.caps.gmail && conn.caps.uid_move && mailbox.is_some() {
+        let gmail_drafts = conn.caps.gmail && mailbox.is_some() && {
             let db = db.clone();
-            blocking(move || draft_sync::trash_for(&*db.conn()?, folder_id)).await?
-        } else {
-            None
+            let drafts = blocking(move || draft_sync::drafts_folder(&*db.conn()?, account_id));
+            drafts.await?.is_some_and(|f| f.id == folder_id)
         };
-        if let Some(trash) = trash {
+        if gmail_drafts {
+            let trash = {
+                let db = db.clone();
+                blocking(move || draft_sync::gmail_trash(&*db.conn()?, account_id)).await?
+            };
+            // Without MOVE, drafts would only be copied to the trash.
+            let Some(trash) = trash.filter(|_| conn.caps.uid_move) else {
+                // Deleted once the trash is available.
+                continue;
+            };
             touched.insert(trash.id);
             let deleted = delete_through_trash(conn, &uids, &trash).await;
             let deleted = unless_refused(deleted, "delete drafts")?.is_some();
