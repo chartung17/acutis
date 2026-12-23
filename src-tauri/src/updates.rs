@@ -90,13 +90,11 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
 }
 
 fn change<T>(app: &AppHandle, f: impl FnOnce(&mut State) -> T) -> T {
-    let (result, status) = {
-        let updates = app.state::<Updates>();
-        let mut state = updates.0.lock().unwrap();
-        let result = f(&mut state);
-        (result, state.status.clone())
-    };
-    if let Err(e) = app.emit(STATUS_CHANGED, status) {
+    let updates = app.state::<Updates>();
+    // Locked until the event is sent, so that events arrive in order.
+    let mut state = updates.0.lock().unwrap();
+    let result = f(&mut state);
+    if let Err(e) = app.emit(STATUS_CHANGED, &state.status) {
         warn!(error = %e, "could not notify the window");
     }
     result

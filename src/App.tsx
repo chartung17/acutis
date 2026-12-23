@@ -649,17 +649,30 @@ export function App() {
     }
   }, [saveOpenDrafts, lock]);
 
-  const quitRef = useRef(async () => {});
-  quitRef.current = async () => {
+  /** Requests to quit that hold a lock. */
+  const quittingRef = useRef(new Set<number>());
+  const cancelQuit = useCallback(
+    (request: number) => {
+      if (quittingRef.current.delete(request)) lock(false);
+    },
+    [lock]
+  );
+  const quitRef = useRef<(request: number) => void>(() => {});
+  quitRef.current = async (request) => {
+    quittingRef.current.add(request);
     lock(true);
     const unsaved = await saveOpenDrafts();
+    // The user may be doing something else by now.
+    if (!quittingRef.current.has(request)) return;
     if (unsaved !== null) {
       setIsSettingsOpen(false);
       setActiveTabId(unsaved);
       setBackendError("This message isn't saved yet, so Acutis Mail didn't quit.");
     }
-    const isClosing = await api.draftsSaved(unsaved === null).catch(() => false);
-    if (!isClosing) lock(false);
+    const isClosing = await api
+      .draftsSaved(request, unsaved === null)
+      .catch(() => false);
+    if (!isClosing) cancelQuit(request);
   };
 
   const openMailRef = useRef<(messageId: number | null) => void>(() => {});
@@ -719,11 +732,8 @@ export function App() {
         .catch((err) => setBackendError(String(err)));
     };
     keep(api.onOpenMail((id) => openMailRef.current(id)));
-    keep(
-      api.onQuitRequested(() => {
-        void quitRef.current();
-      })
-    );
+    keep(api.onQuitRequested((request) => quitRef.current(request)));
+    keep(api.onQuitCancelled(cancelQuit));
     keep(api.onUpdateStatus(setUpdateStatus));
     api
       .getUpdateStatus()
@@ -736,7 +746,7 @@ export function App() {
       disposed = true;
       unlisten.forEach((stop) => stop());
     };
-  }, []);
+  }, [cancelQuit]);
 
   const handleToggleRead = useCallback(
     async (

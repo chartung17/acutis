@@ -112,7 +112,10 @@ pub fn run() {
     // Libraries bring in several TLS providers, and the updater relies on a default.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(shell::menu_bar);
+    builder
         // Must come first, so that a second instance ends before it touches the mail database.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             shell::show_window(app);
@@ -166,6 +169,7 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_menu_event(shell::on_menu_event)
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();

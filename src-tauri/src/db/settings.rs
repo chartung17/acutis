@@ -15,6 +15,17 @@ pub struct Settings {
     pub check_for_updates: bool,
 }
 
+impl Settings {
+    pub fn with(mut self, setting: Setting, on: bool) -> Self {
+        *match setting {
+            Setting::CloseToTray => &mut self.close_to_tray,
+            Setting::NotifyNewMail => &mut self.notify_new_mail,
+            Setting::CheckForUpdates => &mut self.check_for_updates,
+        } = on;
+        self
+    }
+}
+
 const CLOSE_TO_TRAY: &str = "close_to_tray";
 const NOTIFY_NEW_MAIL: &str = "notify_new_mail";
 const CHECK_FOR_UPDATES: &str = "check_for_updates";
@@ -78,11 +89,12 @@ mod tests {
         let defaults = load(&conn).unwrap();
         assert!(defaults.close_to_tray && defaults.notify_new_mail && defaults.check_for_updates);
 
-        let changed = Settings {
-            notify_new_mail: false,
-            ..defaults
-        };
-        save(&conn, Setting::NotifyNewMail, false).unwrap();
-        assert_eq!(load(&conn).unwrap(), changed);
+        let mut expected = defaults;
+        for setting in [Setting::NotifyNewMail, Setting::CloseToTray, Setting::CheckForUpdates] {
+            save(&conn, setting, false).unwrap();
+            expected = expected.with(setting, false);
+            assert_eq!(load(&conn).unwrap(), expected);
+        }
+        assert_ne!(expected, defaults);
     }
 }

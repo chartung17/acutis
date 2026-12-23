@@ -78,7 +78,10 @@ impl Notifier {
             return Ok(());
         };
         let single = (mail.len() == 1).then(|| mail[0].id);
-        show(&self.app, &title, &body, single);
+        // They may have been turned off since.
+        if self.app.state::<Shell>().settings().notify_new_mail {
+            show(&self.app, &title, &body, single);
+        }
         Ok(())
     }
 }
