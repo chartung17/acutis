@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::db::accounts::min_new_id;
+use crate::db::pending::{enqueue, Change};
 use crate::error::{AppError, AppResult};
 use crate::sync::folders::FolderPlan;
 use crate::sync::imap::MessageFlags;
@@ -381,7 +382,13 @@ pub fn apply_labels(
                 .query_row(params![folder_id, uid], |r| r.get(0))
                 .optional()?;
             if let Some(id) = id {
-                changed += usize::from(update_labels(&tx, id, labels)?);
+                let was_moved = is_moved(&tx, id)?;
+                if set_labels(&tx, id, labels)? {
+                    changed += 1;
+                    if !was_moved {
+                        place_message(&tx, id)?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -389,10 +396,9 @@ pub fn apply_labels(
     Ok(changed)
 }
 
-/// Stores a message's labels and shows it where they say it belongs, unless the user has moved it
-/// and that hasn't been pushed yet. Returns whether anything changed.
-fn update_labels(conn: &Connection, message_id: i64, labels: &[String]) -> AppResult<bool> {
-    let is_moved: bool = conn
+/// Whether the user has moved or deleted the message and that hasn't been pushed yet.
+fn is_moved(conn: &Connection, message_id: i64) -> AppResult<bool> {
+    Ok(conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM pending_changes p WHERE p.message_id = m.id)
                 AND (m.is_deleted
@@ -403,12 +409,7 @@ fn update_labels(conn: &Connection, message_id: i64, labels: &[String]) -> AppRe
              FROM messages m JOIN folders f ON f.id = m.folder_id
              WHERE m.id = ?1",
         )?
-        .query_row(params![message_id, INBOX_LABEL], |r| r.get(0))?;
-    let changed = set_labels(conn, message_id, labels)?;
-    if changed && !is_moved {
-        place_message(conn, message_id)?;
-    }
-    Ok(changed)
+        .query_row(params![message_id, INBOX_LABEL], |r| r.get(0))?)
 }
 
 /// Returns whether anything changed.
@@ -452,6 +453,73 @@ pub fn place_message(conn: &Connection, message_id: i64) -> AppResult<()> {
     Ok(())
 }
 
+/// Copies of a message that were downloaded from several folders become one message in Gmail's
+/// All Mail. Only one copy is matched to it, so this hands it what the user changed on the others.
+fn merge_copies(conn: &Connection, folder_id: i64) -> AppResult<()> {
+    // (copy, message, read changed, starred changed)
+    let copies: Vec<(i64, i64, bool, bool)> = conn
+        .prepare(
+            "SELECT copy.id, MIN(m.id), p.read_changed, p.star_changed
+             FROM messages copy
+             JOIN pending_changes p ON p.message_id = copy.id
+             JOIN messages m ON m.remote_folder_id = copy.remote_folder_id
+                AND m.imap_uid IS NOT NULL AND m.message_id_header = copy.message_id_header
+                AND m.from_addr = copy.from_addr AND m.subject = copy.subject
+             WHERE copy.remote_folder_id = ?1 AND copy.imap_uid IS NULL
+               AND EXISTS (SELECT 1 FROM folders f
+                           WHERE f.account_id = copy.account_id AND f.is_synced = 0)
+             GROUP BY copy.id
+             -- Otherwise it isn't clear which message this was a copy of.
+             HAVING COUNT(*) = 1",
+        )?
+        .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (copy, message, read_changed, star_changed) in copies {
+        // A change to the message itself wins.
+        let (has_read, has_star): (bool, bool) = conn
+            .query_row(
+                "SELECT read_changed, star_changed FROM pending_changes WHERE message_id = ?1",
+                [message],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if read_changed && !has_read {
+            conn.execute(
+                "UPDATE messages SET is_read = (SELECT is_read FROM messages WHERE id = ?1)
+                 WHERE id = ?2",
+                [copy, message],
+            )?;
+            enqueue(conn, message, Change::Read)?;
+        }
+        if star_changed && !has_star {
+            conn.execute(
+                "UPDATE messages SET is_starred = (SELECT is_starred FROM messages WHERE id = ?1)
+                 WHERE id = ?2",
+                [copy, message],
+            )?;
+            enqueue(conn, message, Change::Star)?;
+        }
+        if is_moved(conn, copy)? && !is_moved(conn, message)? {
+            // Archiving means taking the inbox label off, if there still is one.
+            let moved = conn.execute(
+                "UPDATE messages SET folder_id = target.id
+                 FROM (SELECT f.id, f.role FROM messages copy JOIN folders f ON f.id = copy.folder_id
+                       WHERE copy.id = ?1) AS target
+                 WHERE messages.id = ?2
+                   AND (target.role <> 'archive' OR EXISTS
+                        (SELECT 1 FROM message_labels ml
+                         WHERE ml.message_id = messages.id AND ml.label = ?3))",
+                params![copy, message, INBOX_LABEL],
+            )?;
+            if moved > 0 {
+                enqueue(conn, message, Change::Location)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Records that the folder matches the server as of this state. `remote_exists` is `None` if some
 /// messages could not be downloaded, so the next sync looks for them again.
 pub fn save_folder_state(
@@ -463,6 +531,7 @@ pub fn save_folder_state(
 ) -> AppResult<()> {
     let tx = immediate(conn)?;
     if remote_exists.is_some() {
+        merge_copies(&tx, folder_id)?;
         // No downloaded message matched these: the server's copy, if any, is a new message.
         tx.execute(
             "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NULL",
@@ -540,7 +609,12 @@ pub fn insert_messages(
             )
             .optional()?;
         if let Some(id) = moved {
-            update_labels(&tx, id, &m.labels)?;
+            let was_moved = is_moved(&tx, id)?;
+            set_labels(&tx, id, &m.labels)?;
+            // Even if the labels are the same: it may still be shown where it used to be stored.
+            if !was_moved {
+                place_message(&tx, id)?;
+            }
             inserted += 1;
             continue;
         }
@@ -585,7 +659,9 @@ pub fn insert_messages(
             p.reply_to
         ])?;
         insert_attachments(&tx, id, p)?;
-        update_labels(&tx, id, &m.labels)?;
+        if set_labels(&tx, id, &m.labels)? {
+            place_message(&tx, id)?;
+        }
         inserted += 1;
     }
     tx.commit()?;

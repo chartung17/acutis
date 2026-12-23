@@ -664,6 +664,78 @@ async fn local_changes_survive_switching_between_folders_and_labels() {
 }
 
 #[tokio::test]
+async fn changes_to_copies_in_several_folders_are_combined() {
+    let server = mailbox().await;
+    server.state.lock().unwrap().deliver("trash-me", 6, &["\\Inbox", "Work"], &[]);
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let ids = ["inbox", "trash-me"].map(|s| env.id(s));
+    let folder = |path: &str| {
+        env.text(&format!("SELECT CAST(id AS TEXT) FROM folders WHERE imap_path = '{path}'"))
+    };
+    let (inbox, work) = (folder("INBOX"), folder("Work"));
+    // As if every folder was downloaded separately: one copy in the inbox and one in Work.
+    let mut sql = format!(
+        "DELETE FROM messages WHERE id NOT IN ({}, {});
+         DELETE FROM message_labels;
+         UPDATE folders SET is_synced = 1;
+         DELETE FROM folders WHERE role = 'archive';",
+        ids[0], ids[1]
+    );
+    sql = format!(
+        "UPDATE messages SET folder_id = {inbox}, remote_folder_id = {inbox}, imap_uid = id;
+         {sql}
+         INSERT INTO messages (id, account_id, folder_id, remote_folder_id, imap_uid,
+            message_id_header, thread_id, from_name, from_addr, to_addrs, subject, snippet,
+            body_text, date, created_at)
+         SELECT id + 1000, account_id, {work}, {work}, id, message_id_header, thread_id, from_name,
+            from_addr, to_addrs, subject, snippet, body_text, date, created_at FROM messages;"
+    );
+    env.db.conn().unwrap().execute_batch(&sql).unwrap();
+    env.mutate(|c| queries::set_messages_read(c, &[ids[0]], true));
+    env.mutate(|c| queries::set_messages_starred(c, &[ids[0] + 1000], true));
+    env.mutate(|c| queries::set_messages_starred(c, &[ids[1]], true));
+    env.mutate(|c| queries::delete_messages(c, &[ids[1] + 1000], false));
+    assert_eq!(env.pending(), "4");
+
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.pending(), "0");
+    let on_server = |subject: &str| server.state.lock().unwrap().describe(subject);
+    assert!(on_server("inbox").ends_with("[\\Flagged \\Seen]"));
+    let trashed = on_server("trash-me");
+    assert!(trashed.starts_with(TRASH) && trashed.contains("\\Flagged"), "{trashed}");
+    assert_eq!(env.shown("Inbox"), "inbox,to-self");
+}
+
+#[tokio::test]
+async fn a_message_with_a_refused_change_returns_to_the_inbox() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let id = env.id("inbox");
+    env.mutate(|c| queries::set_messages_starred(c, &[id], true));
+    // Still shown where it was stored before, with labels that are already right.
+    env.db
+        .conn()
+        .unwrap()
+        .execute_batch(
+            "UPDATE messages SET imap_uid = NULL,
+                folder_id = (SELECT id FROM folders WHERE imap_path = 'Work')
+             WHERE subject = 'inbox';
+             UPDATE folders SET highest_modseq = NULL, remote_exists_count = NULL;",
+        )
+        .unwrap();
+    server.state.lock().unwrap().read_only = true;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.pending(), "1");
+    assert_eq!(env.id("inbox"), id);
+    assert_eq!(env.shown("Inbox"), "inbox,to-self");
+}
+
+#[tokio::test]
 async fn marking_a_thread_read_follows_labels() {
     let server = mailbox().await;
     let env = server.env();
@@ -730,7 +802,7 @@ async fn background_sync_renews_tokens_and_reports_a_lost_sign_in() {
         token: "access-1".to_string(),
         expires_in: Duration::from_secs(3600),
     };
-    m.manager.inner.remember_token(env.account_id, stale).await;
+    m.manager.inner.remember_token(env.account_id, stale);
     let state = || m.manager.statuses().first().map(|s| s.state);
     let limit = Duration::from_secs(15);
 
@@ -745,7 +817,7 @@ async fn background_sync_renews_tokens_and_reports_a_lost_sign_in() {
     eventually("pushed mail", limit, || env.shown("Inbox") == "inbox,new,to-self").await;
 
     m.manager.stop(env.account_id);
-    m.manager.inner.access_tokens.lock().await.clear();
+    m.manager.inner.access_tokens.lock().unwrap().clear();
     m.secrets.set(&oauth_key(USER), "gone").unwrap();
     m.manager.start(env.account_id);
     eventually("sign-in needed", limit, || state() == Some(SyncState::AuthError)).await;
@@ -864,10 +936,40 @@ async fn a_cached_token_is_not_used_after_the_account_is_removed() {
         token: "access-1".to_string(),
         expires_in: Duration::from_secs(3600),
     };
-    m.manager.inner.remember_token(env.account_id, token).await;
+    m.manager.inner.remember_token(env.account_id, token);
     assert!(m.manager.inner.auth(&config).await.is_ok());
     accounts::delete_account(&conn, env.account_id).unwrap();
     assert!(matches!(m.manager.inner.auth(&config).await, Err(AppError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn a_token_that_arrives_after_the_sign_in_changed_is_not_kept() {
+    let server = FakeGmail::start().await;
+    let env = server.env();
+    let secrets: Arc<Mutex<Option<Arc<MemoryStore>>>> = Default::default();
+    let (db, store) = (env.db.clone(), secrets.clone());
+    let (google, _) = fake_google(move |form| {
+        // Changed while Google is answering.
+        if form["refresh_token"] == "refresh-1" {
+            let store = store.lock().unwrap().clone().unwrap();
+            store.set(&oauth_key(USER), "refresh-2").unwrap();
+        } else {
+            db.conn().unwrap().execute("DELETE FROM accounts", []).unwrap();
+        }
+        (200, r#"{"access_token":"late","expires_in":3600}"#.to_string())
+    })
+    .await;
+    let m = manager(&server, &env, google);
+    m.secrets.set(&oauth_key(USER), "refresh-1").unwrap();
+    *secrets.lock().unwrap() = Some(m.secrets.clone());
+    let config = accounts::get_live_account(&env.db.conn().unwrap(), env.account_id);
+    let config = config.unwrap().unwrap();
+    let inner = &m.manager.inner;
+
+    assert!(inner.auth(&config).await.is_ok());
+    assert!(inner.access_tokens.lock().unwrap().is_empty());
+    assert!(matches!(inner.auth(&config).await, Err(AppError::NotFound(_))));
+    assert!(inner.access_tokens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -923,6 +1025,13 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
     assert_eq!(m.secrets.get(&password_key(USER)).unwrap().unwrap(), "app password");
     fail_updates(false);
+    // Stopping the app while saving leaves a sign-in for the old and the new state.
+    m.secrets.set("old", "1").unwrap();
+    let saved = m.manager.inner.replace_secret("new", "2", "old", || {
+        Ok((m.secrets.get("old")?, m.secrets.get("new")?))
+    });
+    assert_eq!(saved.unwrap(), (Some("1".to_string()), Some("2".to_string())));
+    assert_eq!(m.secrets.get("old").unwrap(), None);
     assert_eq!(save("access-1").await.unwrap(), env.account_id);
     assert_eq!(env.text("SELECT auth_type FROM accounts"), OAUTH);
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap().unwrap(), "refresh-1");
@@ -933,7 +1042,7 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     assert_eq!(smtp.received.lock().unwrap().len(), 1);
 
     // A token the outgoing server refuses is a sign-in problem, and the draft stays.
-    m.manager.inner.access_tokens.lock().await.clear();
+    m.manager.inner.access_tokens.lock().unwrap().clear();
     let draft = env.draft("sam@example.com", "again", None);
     let error = m.manager.send_draft(draft, false).await.unwrap_err();
     assert!(matches!(error, AppError::Auth(_)), "{error}");

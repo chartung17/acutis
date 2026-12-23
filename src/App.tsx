@@ -287,8 +287,14 @@ export function App() {
     keep(
       api.onSyncStatus((status) => {
         setSyncStatuses((prev) => ({ ...prev, [status.accountId]: status }));
-        // An account can be added after its dialog was closed.
-        if (!accountIdsRef.current.has(status.accountId)) refreshMetadata();
+        // Reported whenever an account is added or its sign-in changes, even if the dialog was
+        // closed by then.
+        if (
+          status.state === "connecting" ||
+          !accountIdsRef.current.has(status.accountId)
+        ) {
+          refreshMetadata();
+        }
       })
     );
     // Statuses reported before the listeners were attached; newer events win.

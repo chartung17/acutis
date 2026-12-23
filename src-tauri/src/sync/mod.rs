@@ -131,8 +131,9 @@ struct Inner {
     accounts_lock: Mutex<()>,
     tls: TlsSettings,
     google: Option<GoogleClient>,
-    /// OAuth access tokens and when to stop using them, by account. Never stored.
-    access_tokens: tokio::sync::Mutex<HashMap<i64, (String, tokio::time::Instant)>>,
+    /// OAuth access tokens and when to stop using them, by account. Never stored. Written with
+    /// `accounts_lock` held, so that a token of an earlier sign-in can't be added late.
+    access_tokens: Mutex<HashMap<i64, (String, tokio::time::Instant)>>,
     /// Ends a Google sign-in that is waiting for the browser.
     cancel_sign_in: Notify,
     events: EventSink,
@@ -380,15 +381,16 @@ impl SyncManager {
             let conn = inner.db.conn()?;
             let known = accounts::find_live_account(&conn, &account.email)?;
             let (new_key, old_key) = (oauth_key(&account.email), password_key(&account.email));
-            inner.replace_secret(&new_key, &refresh_token, &old_key, || match &known {
+            let id = inner.replace_secret(&new_key, &refresh_token, &old_key, || match &known {
                 Some(known) => {
                     accounts::update_connection(&conn, known.id, &account).map(|()| known.id)
                 }
                 None => accounts::insert_account(&conn, &account),
-            })
+            })?;
+            inner.remember_token(id, signed_in.access);
+            Ok(id)
         })
         .await?;
-        self.inner.remember_token(id, signed_in.access).await;
         self.start(id);
         Ok(id)
     }
@@ -439,10 +441,11 @@ impl SyncManager {
                 let mut switched = account.clone();
                 switched.auth_type = "password".to_string();
                 accounts::update_connection(&conn, account.id, &switched)
-            })
+            })?;
+            inner.forget_token(id);
+            Ok(())
         })
         .await?;
-        self.inner.access_tokens.lock().await.remove(&id);
         self.start(id);
         Ok(())
     }
@@ -456,6 +459,7 @@ impl SyncManager {
             let conn = inner.db.conn()?;
             let account = accounts::get_live_account(&conn, account_id)?
                 .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
+            inner.forget_token(account_id);
             // Secrets go first: if the keychain fails, removal can be tried again.
             inner.secrets.delete(&password_key(&account.email))?;
             inner.secrets.delete(&oauth_key(&account.email))?;
@@ -467,7 +471,6 @@ impl SyncManager {
         if result.is_err() {
             self.start(account_id);
         }
-        self.inner.access_tokens.lock().await.remove(&account_id);
         result
     }
 
@@ -558,7 +561,7 @@ impl SyncManager {
     async fn not_sent(&self, account_id: i64, error: AppError) -> AppError {
         if matches!(error, AppError::Auth(_)) {
             // Trying again then gets a new token.
-            self.inner.access_tokens.lock().await.remove(&account_id);
+            self.inner.forget_token(account_id);
         }
         error
     }
@@ -632,8 +635,8 @@ pub fn imap_server(account: &AccountConfig) -> AppResult<ServerConfig> {
 }
 
 impl Inner {
-    /// Saves a sign-in, deletes the one it replaces, and then runs `save`. If any of that fails,
-    /// both are put back as they were, so the account can still sign in.
+    /// Saves a sign-in, runs `save` to make the account use it, and deletes the one it replaces.
+    /// In this order the account can sign in even if the app is stopped halfway.
     fn replace_secret<T>(
         &self,
         new_key: &str,
@@ -641,25 +644,16 @@ impl Inner {
         old_key: &str,
         save: impl FnOnce() -> AppResult<T>,
     ) -> AppResult<T> {
-        let before = [
-            (new_key, self.secrets.get(new_key)?),
-            (old_key, self.secrets.get(old_key)?),
-        ];
-        let result = self
-            .secrets
-            .set(new_key, secret)
-            .and_then(|()| self.secrets.delete(old_key))
-            .and_then(|()| save());
-        if result.is_err() {
-            for (key, previous) in before {
-                let restored = match previous {
-                    Some(previous) => self.secrets.set(key, &previous),
-                    None => self.secrets.delete(key),
-                };
-                if let Err(e) = restored {
-                    tracing::warn!(error = %e, "could not restore a saved sign-in");
-                }
-            }
+        let previous = self.secrets.get(new_key)?;
+        let result = self.secrets.set(new_key, secret).and_then(|()| save());
+        let cleaned_up = match (&result, previous) {
+            // Removing the account tries this again.
+            (Ok(_), _) => self.secrets.delete(old_key),
+            (Err(_), Some(previous)) => self.secrets.set(new_key, &previous),
+            (Err(_), None) => self.secrets.delete(new_key),
+        };
+        if let Err(e) = cleaned_up {
+            tracing::warn!(error = %e, "could not clean up after changing a saved sign-in");
         }
         result
     }
@@ -709,7 +703,7 @@ impl Inner {
                 })?;
             return Ok(MailAuth::Password { username, password });
         }
-        let cached = self.access_tokens.lock().await.get(&account.id).cloned();
+        let cached = self.access_tokens.lock().unwrap().get(&account.id).cloned();
         if let Some((access_token, expires)) = cached {
             if tokio::time::Instant::now() < expires {
                 // The token outlives the account's removal.
@@ -728,20 +722,36 @@ impl Inner {
             .ok_or_else(|| AppError::Auth("sign in with Google again".to_string()))?;
         let access = oauth::refresh(client, &self.tls, &refresh_token).await?;
         let access_token = access.token.clone();
-        self.remember_token(account.id, access).await;
+        // The account may have been removed or signed in again while Google answered.
+        let (inner, account) = (self.clone(), account.clone());
+        blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            inner.check_unchanged(&account)?;
+            let current = inner.secrets.get(&oauth_key(&account.email))?;
+            if current.as_deref() == Some(refresh_token.as_str()) {
+                inner.remember_token(account.id, access);
+            }
+            Ok(())
+        })
+        .await?;
         Ok(MailAuth::OAuth {
             username,
             access_token,
         })
     }
 
-    async fn remember_token(&self, account_id: i64, access: oauth::AccessToken) {
+    /// Call with `accounts_lock` held.
+    fn remember_token(&self, account_id: i64, access: oauth::AccessToken) {
         let expires =
             tokio::time::Instant::now() + access.expires_in.saturating_sub(TOKEN_MARGIN);
         self.access_tokens
             .lock()
-            .await
+            .unwrap()
             .insert(account_id, (access.token, expires));
+    }
+
+    fn forget_token(&self, account_id: i64) {
+        self.access_tokens.lock().unwrap().remove(&account_id);
     }
 
     fn smtp(&self, account: &AccountConfig, auth: &MailAuth) -> AppResult<smtp::Transport> {
@@ -772,7 +782,7 @@ impl Inner {
             return result;
         }
         // The token may have been withdrawn early, so try once with a new one.
-        self.access_tokens.lock().await.remove(&account.id);
+        self.forget_token(account.id);
         let auth = self.auth(account).await?;
         ImapConnection::connect(&server, &self.tls.config, &auth).await
     }
