@@ -1,4 +1,4 @@
-//! Sends local changes to the server: read and star flags, moves, deletions and sent mail.
+//! Sends local changes to the server: read and star flags, Gmail labels, moves, deletions and sent mail.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -132,7 +132,7 @@ async fn push_folder(
 
     let mut refused: HashSet<i64> = HashSet::new();
     type Wanted = fn(&PendingChange) -> bool;
-    let flags: [(&str, Wanted); 4] = [
+    let flags: [(&str, Wanted); 5] = [
         ("+FLAGS.SILENT (\\Seen)", |c| c.read_changed && c.is_read),
         ("-FLAGS.SILENT (\\Seen)", |c| c.read_changed && !c.is_read),
         ("+FLAGS.SILENT (\\Flagged)", |c| {
@@ -141,6 +141,7 @@ async fn push_folder(
         ("-FLAGS.SILENT (\\Flagged)", |c| {
             c.star_changed && !c.is_starred
         }),
+        ("-X-GM-LABELS (\\Inbox)", |c| c.leaves_inbox),
     ];
     for (action, wanted) in flags {
         let group: Vec<&PendingChange> = changes.iter().filter(|c| wanted(c)).collect();
@@ -148,7 +149,7 @@ async fn push_folder(
             continue;
         }
         let uids: Vec<u32> = group.iter().map(|c| c.uid).collect();
-        if unless_refused(conn.uid_store(&uid_set(&uids), action).await, "set flags")?.is_none() {
+        if unless_refused(conn.uid_store(&uid_set(&uids), action).await, "change messages")?.is_none() {
             refused.extend(group.iter().map(|c| c.message_id));
         }
     }

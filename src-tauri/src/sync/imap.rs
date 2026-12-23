@@ -19,9 +19,10 @@ use crate::error::{AppError, AppResult};
 
 pub type Session = async_imap::Session<Watchdog<TlsStream<TcpStream>>>;
 
-/// Deliberately has no `Debug`, so credentials can't end up in logs.
-pub enum ImapAuth {
+/// Used for both IMAP and SMTP. Deliberately has no `Debug`, so credentials can't end up in logs.
+pub enum MailAuth {
     Password { username: String, password: String },
+    OAuth { username: String, access_token: String },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,6 +32,7 @@ pub struct Capabilities {
     pub list_special_use: bool,
     pub uid_move: bool,
     pub uid_expunge: bool,
+    pub gmail: bool,
 }
 
 /// Where moved messages ended up, as far as the server says.
@@ -67,12 +69,26 @@ pub struct FetchedMessage {
     pub flags: Option<MessageFlags>,
     pub internal_date: Option<i64>,
     pub body: Option<Vec<u8>>,
+    pub gmail_thread_id: Option<u64>,
+    pub gmail_labels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MessageFlags {
     pub seen: bool,
     pub flagged: bool,
+}
+
+struct XOAuth2 {
+    /// Taken by the first challenge. A second one reports an error and expects an empty reply.
+    response: Option<String>,
+}
+
+impl Authenticator for XOAuth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        self.response.take().unwrap_or_default()
+    }
 }
 
 struct PlainAuth {
@@ -182,7 +198,7 @@ impl ImapConnection {
     pub async fn connect(
         server: &ServerConfig,
         tls: &Arc<ClientConfig>,
-        auth: &ImapAuth,
+        auth: &MailAuth,
     ) -> AppResult<Self> {
         let tcp = net::connect_tcp(server).await?;
         let client = match server.security {
@@ -211,17 +227,27 @@ impl ImapConnection {
 
         let mut session = match auth {
             // LOGIN can't carry non-ASCII credentials.
-            ImapAuth::Password { username, password }
+            MailAuth::Password { username, password }
                 if username.is_ascii() && password.is_ascii() =>
             {
                 client.login(username, password).await
             }
-            ImapAuth::Password { username, password } => {
+            MailAuth::Password { username, password } => {
                 let auth = PlainAuth {
                     username: username.clone(),
                     password: password.clone(),
                 };
                 client.authenticate("PLAIN", auth).await
+            }
+            MailAuth::OAuth {
+                username,
+                access_token,
+            } => {
+                let response = format!("user={username}\x01auth=Bearer {access_token}\x01\x01");
+                let auth = XOAuth2 {
+                    response: Some(response),
+                };
+                client.authenticate("XOAUTH2", auth).await
             }
         }
         .map_err(|(e, _)| login_error(e))?;
@@ -233,6 +259,7 @@ impl ImapConnection {
             list_special_use: caps.has_str("SPECIAL-USE") && caps.has_str("LIST-EXTENDED"),
             uid_move: caps.has_str("MOVE"),
             uid_expunge: caps.has_str("UIDPLUS"),
+            gmail: caps.has_str("X-GM-EXT-1"),
         };
         Ok(Self {
             session: Some(session),
@@ -330,6 +357,9 @@ impl ImapConnection {
                         NameAttribute::Extension(e) if e.eq_ignore_ascii_case("\\NonExistent") => {
                             mailbox.selectable = false
                         }
+                        NameAttribute::Extension(e) if e.eq_ignore_ascii_case("\\Important") => {
+                            mailbox.special_use = Some("important")
+                        }
                         NameAttribute::All => mailbox.special_use = Some("all"),
                         NameAttribute::Archive => mailbox.special_use = Some("archive"),
                         NameAttribute::Drafts => mailbox.special_use = Some("drafts"),
@@ -357,10 +387,10 @@ impl ImapConnection {
         })
     }
 
-    /// UIDs of every message not marked for deletion in the selected folder.
-    pub async fn live_uids(&mut self) -> AppResult<Vec<u32>> {
+    /// UIDs of the messages in the selected folder that match `criteria`.
+    pub async fn uid_search(&mut self, criteria: &str) -> AppResult<Vec<u32>> {
         let mut uids = Vec::new();
-        self.command("UID SEARCH UNDELETED", |r| {
+        self.command(&format!("UID SEARCH {criteria}"), |r| {
             if let Response::MailboxData(MailboxDatum::Search(found)) = r {
                 uids.extend_from_slice(found);
             }
@@ -430,15 +460,8 @@ impl ImapConnection {
 
     /// Whether the selected folder has a message with this Message-ID.
     pub async fn contains_message(&mut self, message_id: &str) -> AppResult<bool> {
-        let command = format!("UID SEARCH HEADER Message-ID {}", quote(message_id)?);
-        let mut found = false;
-        self.command(&command, |r| {
-            if let Response::MailboxData(MailboxDatum::Search(uids)) = r {
-                found |= !uids.is_empty();
-            }
-        })
-        .await?;
-        Ok(found)
+        let criteria = format!("HEADER Message-ID {}", quote(message_id)?);
+        Ok(!self.uid_search(&criteria).await?.is_empty())
     }
 
     /// Stores a message in a folder.
@@ -486,6 +509,12 @@ impl ImapConnection {
     }
 }
 
+/// Gmail sends system labels either as `\\Inbox` or as the quoted string `"\\\\Inbox"`, and the
+/// parser leaves escapes in quoted strings.
+fn unescape(label: &str) -> String {
+    label.replace("\\\\", "\\").replace("\\\"", "\"")
+}
+
 fn read_fetch(attrs: &[AttributeValue<'_>]) -> Option<FetchedMessage> {
     let mut message = FetchedMessage::default();
     for attr in attrs {
@@ -509,6 +538,10 @@ fn read_fetch(attrs: &[AttributeValue<'_>]) -> Option<FetchedMessage> {
                 data: Some(data),
                 ..
             } => message.body = Some(data.to_vec()),
+            AttributeValue::GmailThrId(id) => message.gmail_thread_id = Some(*id),
+            AttributeValue::GmailLabels(labels) => {
+                message.gmail_labels = Some(labels.iter().map(|l| unescape(l)).collect());
+            }
             _ => {}
         }
     }

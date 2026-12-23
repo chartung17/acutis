@@ -64,6 +64,31 @@ pub fn live_account_ids(conn: &Connection) -> AppResult<Vec<i64>> {
     Ok(ids)
 }
 
+/// Replaces how an existing account connects. Its mail and changes waiting to be sent are kept, so
+/// it must still be the same mail server.
+pub fn update_connection(conn: &Connection, id: i64, account: &AccountConfig) -> AppResult<()> {
+    conn.execute(
+        "UPDATE accounts SET provider = ?2, username = ?3, imap_host = ?4, imap_port = ?5,
+                imap_security = ?6, smtp_host = ?7, smtp_port = ?8, smtp_security = ?9,
+                auth_type = ?10, updated_at = ?11
+         WHERE id = ?1",
+        params![
+            id,
+            account.provider,
+            account.username,
+            account.imap_host,
+            account.imap_port,
+            account.imap_security,
+            account.smtp_host,
+            account.smtp_port,
+            account.smtp_security,
+            account.auth_type,
+            chrono::Utc::now().timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
 /// The lowest id a new account or folder may get. Work still running for a deleted one must never
 /// match its replacement, but SQLite reuses the ids of deleted rows. Time in microseconds doesn't
 /// repeat, and fits in a JavaScript number.

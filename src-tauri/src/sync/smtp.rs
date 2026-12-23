@@ -8,6 +8,7 @@ use lettre::transport::smtp::Error as SmtpError;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use rustls::pki_types::CertificateDer;
 
+use super::imap::MailAuth;
 use super::net::{Security, ServerConfig};
 use crate::error::{AppError, AppResult};
 
@@ -26,6 +27,10 @@ fn error(e: SmtpError) -> AppError {
             AppError::Auth("the outgoing server rejected the username or password".to_string())
         }
         Some(_) => AppError::Protocol(format!("the outgoing server refused: {e}")),
+        // A refused OAuth token is reported as another challenge, which lettre doesn't expect.
+        None if e.is_client() && e.to_string().contains("expect a challenge") => {
+            AppError::Auth("the outgoing server rejected the sign-in".to_string())
+        }
         // No offered login method, for example.
         None if e.is_client() => AppError::Protocol(e.to_string()),
         None => AppError::Network(format!("outgoing server: {}", with_cause(&e))),
@@ -42,8 +47,7 @@ fn with_cause(e: &SmtpError) -> String {
 pub fn transport(
     server: &ServerConfig,
     extra_roots: &[CertificateDer<'static>],
-    username: &str,
-    password: &str,
+    auth: &MailAuth,
 ) -> AppResult<Transport> {
     let mut tls = TlsParameters::builder(server.host.clone());
     for root in extra_roots {
@@ -56,12 +60,21 @@ pub fn transport(
         Security::Tls => Tls::Wrapper(tls),
         Security::StartTls => Tls::Required(tls),
     };
+    let (username, secret, mechanisms) = match auth {
+        MailAuth::Password { username, password } => {
+            (username, password, vec![Mechanism::Plain, Mechanism::Login])
+        }
+        MailAuth::OAuth {
+            username,
+            access_token,
+        } => (username, access_token, vec![Mechanism::Xoauth2]),
+    };
     Ok(Transport::builder_dangerous(server.host.clone())
         .port(server.port)
         .tls(tls)
         .timeout(Some(TIMEOUT))
-        .authentication(vec![Mechanism::Plain, Mechanism::Login])
-        .credentials(Credentials::new(username.to_string(), password.to_string()))
+        .authentication(mechanisms)
+        .credentials(Credentials::new(username.clone(), secret.clone()))
         .build())
 }
 
@@ -119,7 +132,11 @@ mod tests {
             port: listener.local_addr().unwrap().port(),
             security: Security::Tls,
         };
-        let transport = transport(&server, &[], "me", "secret").unwrap();
+        let auth = MailAuth::Password {
+            username: "me".to_string(),
+            password: "secret".to_string(),
+        };
+        let transport = transport(&server, &[], &auth).unwrap();
         let limit = Duration::from_millis(200);
         let error = test_within(&transport, limit).await.unwrap_err();
         assert!(error.to_string().contains("stopped responding"), "{error}");

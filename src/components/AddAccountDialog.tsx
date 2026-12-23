@@ -8,6 +8,7 @@ import {
   primaryButtonClass,
   secondaryButtonClass,
 } from "./Dialog";
+import { GoogleSignIn, useGoogleAvailable } from "./GoogleSignIn";
 
 interface AddAccountDialogProps {
   onClose: () => void;
@@ -89,6 +90,7 @@ export function AddAccountDialog({ onClose, onAdded }: AddAccountDialogProps) {
   const [showServers, setShowServers] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const googleAvailable = useGoogleAvailable();
   // Once the user edits server details, suggestions must not overwrite them.
   const editedRef = useRef(false);
   const latestEmailRef = useRef("");
@@ -166,6 +168,19 @@ export function AddAccountDialog({ onClose, onAdded }: AddAccountDialogProps) {
             onChange={(e) => setDisplayName(e.target.value)}
           />
         </label>
+        {googleAvailable && settings.provider === "gmail" && (
+          <>
+            <GoogleSignIn
+              accountId={null}
+              displayName={displayName.trim()}
+              disabled={busy}
+              onSignedIn={onAdded}
+            />
+            <p className="text-slate-500 dark:text-slate-400">
+              Or use an app password:
+            </p>
+          </>
+        )}
         <label className="block">
           <span className="mb-1 block text-slate-500 dark:text-slate-400">
             Password or app password

@@ -12,9 +12,12 @@ pub mod folders;
 pub mod imap;
 pub mod mime;
 pub mod net;
+pub mod oauth;
 pub mod providers;
 pub mod push;
 pub mod smtp;
+#[cfg(all(test, unix))]
+mod gmail_tests;
 #[cfg(all(test, unix))]
 mod test_server;
 
@@ -27,14 +30,15 @@ use async_imap::extensions::idle::IdleResponse;
 use serde::Serialize;
 use tokio::sync::Notify;
 
-use crate::credentials::{password_key, SecretStore};
+use crate::credentials::{oauth_key, password_key, SecretStore};
 use crate::db::accounts::{self, AccountConfig};
 use crate::db::{draft_files, pending, queries, sync_store, Database};
 use crate::error::{blocking, AppError, AppResult};
 use crate::search::SearchEngine;
 use engine::Progress;
-use imap::{ImapAuth, ImapConnection};
+use imap::{ImapConnection, MailAuth};
 use net::{Security, ServerConfig, TlsSettings};
+use oauth::GoogleClient;
 
 /// Small first slice so every folder shows recent mail quickly, then larger ones.
 const FIRST_BUDGET: usize = 200;
@@ -47,6 +51,9 @@ const CLOCK_CHECK: Duration = Duration::from_secs(10);
 const CLOCK_JUMP: Duration = Duration::from_secs(40);
 const BACKOFF_MIN: Duration = Duration::from_secs(5);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// Access tokens are renewed this long before they expire.
+const TOKEN_MARGIN: Duration = Duration::from_secs(5 * 60);
+pub const OAUTH: &str = "oauth2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +130,12 @@ struct Inner {
     /// password is never paired with another account's server.
     accounts_lock: Mutex<()>,
     tls: TlsSettings,
+    google: Option<GoogleClient>,
+    /// OAuth access tokens and when to stop using them, by account. Never stored. Written with
+    /// `accounts_lock` held, so that a token of an earlier sign-in can't be added late.
+    access_tokens: Mutex<HashMap<i64, (String, tokio::time::Instant)>>,
+    /// Ends a Google sign-in that is waiting for the browser.
+    cancel_sign_in: Notify,
     events: EventSink,
     /// Serializes sign-ins made outside the background tasks.
     foreground: tokio::sync::Mutex<()>,
@@ -143,6 +156,7 @@ impl SyncManager {
         search: SearchEngine,
         secrets: Arc<dyn SecretStore>,
         tls: TlsSettings,
+        google: Option<GoogleClient>,
         events: EventSink,
     ) -> Self {
         Self {
@@ -152,6 +166,9 @@ impl SyncManager {
                 secrets,
                 accounts_lock: Mutex::new(()),
                 tls,
+                google,
+                access_tokens: Default::default(),
+                cancel_sign_in: Notify::new(),
                 events,
                 sending: Mutex::new(HashSet::new()),
                 foreground: tokio::sync::Mutex::new(()),
@@ -243,15 +260,149 @@ impl SyncManager {
 
     /// Verifies settings and a password by signing in to both servers, without saving anything.
     pub async fn test_sign_in(&self, account: &AccountConfig, password: &str) -> AppResult<()> {
-        let auth = ImapAuth::Password {
+        let auth = MailAuth::Password {
             username: account.username.clone(),
             password: password.to_string(),
         };
-        ImapConnection::connect(&imap_server(account)?, &self.inner.tls.config, &auth)
+        self.test_auth(account, &auth).await
+    }
+
+    async fn test_auth(&self, account: &AccountConfig, auth: &MailAuth) -> AppResult<()> {
+        ImapConnection::connect(&imap_server(account)?, &self.inner.tls.config, auth)
             .await?
             .logout()
             .await;
-        smtp::test(&self.inner.smtp(account, password)?).await
+        smtp::test(&self.inner.smtp(account, auth)?).await
+    }
+
+    pub fn can_sign_in_with_google(&self) -> bool {
+        self.inner.google.is_some()
+    }
+
+    /// Gives up on a Google sign-in, for example because the user closed the dialog.
+    pub fn cancel_google_sign_in(&self) {
+        self.inner.cancel_sign_in.notify_waiters();
+    }
+
+    /// Signs in with Google in the system browser, then adds the account or, if `existing` is
+    /// set, updates how that account signs in.
+    pub async fn sign_in_with_google(
+        &self,
+        existing: Option<i64>,
+        display_name: String,
+        servers: providers::ServerSettings,
+        open: impl FnOnce(&str) -> AppResult<()> + Send + 'static,
+    ) -> AppResult<i64> {
+        let client = self.inner.google()?;
+        // Only one can wait for the browser at a time.
+        self.cancel_google_sign_in();
+        // Before anything is awaited, so that cancelling is never missed.
+        let cancelled = self.inner.cancel_sign_in.notified();
+        let expected = match existing {
+            Some(id) => {
+                let db = self.inner.db.clone();
+                let account = blocking(move || accounts::get_live_account(&*db.conn()?, id)).await?;
+                Some(account.ok_or_else(|| AppError::NotFound(format!("Account {id} not found")))?)
+            }
+            None => None,
+        };
+        // Changes and mail waiting to be sent to one server must never reach another.
+        if expected
+            .as_ref()
+            .is_some_and(|a| !a.imap_host.eq_ignore_ascii_case(&servers.imap_host))
+        {
+            return Err(AppError::InvalidInput(
+                "this account uses a different mail server. Remove it and add it again to sign in \
+                 with Google"
+                    .to_string(),
+            ));
+        }
+        let prepare = async {
+            let hint = expected.as_ref().map(|a| a.email.as_str());
+            let signed_in = oauth::sign_in(client, &self.inner.tls, hint, open).await?;
+            let same = |a: &AccountConfig| a.email.eq_ignore_ascii_case(&signed_in.email);
+            if !expected.as_ref().is_none_or(same) {
+                return Err(AppError::InvalidInput(
+                    "that is a different Google account. Sign in with the address of this account"
+                        .to_string(),
+                ));
+            }
+            let account = self
+                .test_google_account(&signed_in, &display_name, servers)
+                .await?;
+            // As in `replace_password`.
+            let turn = self.inner.foreground.lock().await;
+            Ok((account, signed_in, turn))
+        };
+        let (account, signed_in, _turn) = tokio::select! {
+            // In this order, so cancelling wins if both are ready.
+            biased;
+            _ = cancelled => {
+                return Err(AppError::InvalidInput("sign-in was cancelled".to_string()));
+            }
+            result = prepare => result?,
+        };
+        self.save_google_account(expected, account, signed_in).await
+    }
+
+    async fn test_google_account(
+        &self,
+        signed_in: &oauth::SignIn,
+        display_name: &str,
+        servers: providers::ServerSettings,
+    ) -> AppResult<AccountConfig> {
+        let email = signed_in.email.clone();
+        let account = AccountConfig {
+            id: 0,
+            username: email.clone(),
+            display_name: display_name.trim().to_string(),
+            provider: servers.provider,
+            imap_host: servers.imap_host,
+            imap_port: servers.imap_port,
+            imap_security: servers.imap_security,
+            smtp_host: servers.smtp_host,
+            smtp_port: servers.smtp_port,
+            smtp_security: servers.smtp_security,
+            auth_type: OAUTH.to_string(),
+            email: email.clone(),
+        };
+        let auth = MailAuth::OAuth {
+            username: email,
+            access_token: signed_in.access.token.clone(),
+        };
+        self.test_auth(&account, &auth).await?;
+        Ok(account)
+    }
+
+    /// Saves a tested sign-in for the `expected` account, which must not have been changed or
+    /// removed since. Without one, it adds an account and never changes an existing one.
+    async fn save_google_account(
+        &self,
+        expected: Option<AccountConfig>,
+        account: AccountConfig,
+        signed_in: oauth::SignIn,
+    ) -> AppResult<i64> {
+        let inner = self.inner.clone();
+        let refresh_token = signed_in.refresh_token;
+        let id = blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            if let Some(expected) = &expected {
+                inner.check_unchanged(expected)?;
+            }
+            let conn = inner.db.conn()?;
+            let (new_key, old_key) = (oauth_key(&account.email), password_key(&account.email));
+            let id = inner.replace_secret(&new_key, &refresh_token, &old_key, || match &expected {
+                Some(expected) => {
+                    accounts::update_connection(&conn, expected.id, &account).map(|()| expected.id)
+                }
+                None => accounts::insert_account(&conn, &account),
+            })?;
+            inner.remember_token(id, signed_in.access);
+            Ok(id)
+        })
+        .await?;
+        self.start(id);
+        Ok(id)
     }
 
     #[cfg(test)]
@@ -277,7 +428,8 @@ impl SyncManager {
         Ok(id)
     }
 
-    /// Saves a new password that has been tested against exactly this account.
+    /// Saves a new password that has been tested against exactly this account. An account that
+    /// used Google sign-in switches to the password.
     pub async fn replace_password(
         &self,
         account: AccountConfig,
@@ -290,14 +442,25 @@ impl SyncManager {
         blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.check_unchanged(&account)?;
-            inner.secrets.set(&password_key(&account.email), &password)
+            let conn = inner.db.conn()?;
+            let (new_key, old_key) = (password_key(&account.email), oauth_key(&account.email));
+            inner.replace_secret(&new_key, &password, &old_key, || {
+                if account.auth_type != OAUTH {
+                    return Ok(());
+                }
+                let mut switched = account.clone();
+                switched.auth_type = "password".to_string();
+                accounts::update_connection(&conn, account.id, &switched)
+            })?;
+            inner.forget_token(id);
+            Ok(())
         })
         .await?;
         self.start(id);
         Ok(())
     }
 
-    /// Stops syncing an account and deletes its local mail and saved password.
+    /// Stops syncing an account and deletes its local mail and saved sign-in.
     pub async fn remove_account(&self, account_id: i64) -> AppResult<()> {
         self.stop(account_id);
         let inner = self.inner.clone();
@@ -306,8 +469,16 @@ impl SyncManager {
             let conn = inner.db.conn()?;
             let account = accounts::get_live_account(&conn, account_id)?
                 .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
-            // The password goes first: if the keychain fails, removal can be tried again.
-            inner.secrets.delete(&password_key(&account.email))?;
+            inner.forget_token(account_id);
+            // Secrets go first: if the keychain fails, removal can be tried again. The one in use
+            // goes last, so that the account still works until then.
+            let (password, oauth) = (password_key(&account.email), oauth_key(&account.email));
+            let (unused, used) = match account.auth_type.as_str() {
+                OAUTH => (password, oauth),
+                _ => (oauth, password),
+            };
+            inner.secrets.delete(&unused)?;
+            inner.secrets.delete(&used)?;
             accounts::delete_account(&conn, account_id)?;
             inner.search.notify_indexer();
             Ok(())
@@ -363,12 +534,15 @@ impl SyncManager {
         };
 
         self.inner.check_sign_in(account.id)?;
-        let password = self.inner.password(&account).await?;
-        let transport = self.inner.smtp(&account, &password)?;
+        let auth = self.inner.auth(&account).await?;
+        let transport = self.inner.smtp(&account, &auth)?;
         // Gmail files sent mail itself.
-        let copy = (account.smtp_host != "smtp.gmail.com").then(|| outgoing.sent_copy());
+        let is_gmail = account.auth_type == OAUTH || account.smtp_host == "smtp.gmail.com";
+        let copy = (!is_gmail).then(|| outgoing.sent_copy());
         // Most problems show up here, where it is certain that nothing has been sent.
-        smtp::test(&transport).await?;
+        if let Err(e) = smtp::test(&transport).await {
+            return Err(self.not_sent(account.id, e).await);
+        }
 
         // Saved first, so that a crash can't make a sent message look unsent.
         self.set_send_attempted(draft_id, true).await?;
@@ -379,7 +553,7 @@ impl SyncManager {
                 if let Err(e) = self.set_send_attempted(draft_id, false).await {
                     tracing::warn!(error = %e, "could not record that a message was not sent");
                 }
-                return Err(e);
+                return Err(self.not_sent(account.id, e).await);
             }
         }
 
@@ -398,6 +572,14 @@ impl SyncManager {
             tracing::warn!(error = %e, "could not start filing a sent message");
         }
         Ok(SendOutcome::Sent)
+    }
+
+    async fn not_sent(&self, account_id: i64, error: AppError) -> AppError {
+        if matches!(error, AppError::Auth(_)) {
+            // Trying again then gets a new token.
+            self.inner.forget_token(account_id);
+        }
+        error
     }
 
     async fn set_send_attempted(&self, draft_id: i64, attempted: bool) -> AppResult<()> {
@@ -469,6 +651,29 @@ pub fn imap_server(account: &AccountConfig) -> AppResult<ServerConfig> {
 }
 
 impl Inner {
+    /// Saves a sign-in, runs `save` to make the account use it, and deletes the one it replaces.
+    /// In this order the account can sign in even if the app is stopped halfway.
+    fn replace_secret<T>(
+        &self,
+        new_key: &str,
+        secret: &str,
+        old_key: &str,
+        save: impl FnOnce() -> AppResult<T>,
+    ) -> AppResult<T> {
+        let previous = self.secrets.get(new_key)?;
+        let result = self.secrets.set(new_key, secret).and_then(|()| save());
+        let cleaned_up = match (&result, previous) {
+            // Removing the account tries this again.
+            (Ok(_), _) => self.secrets.delete(old_key),
+            (Err(_), Some(previous)) => self.secrets.set(new_key, &previous),
+            (Err(_), None) => self.secrets.delete(new_key),
+        };
+        if let Err(e) = cleaned_up {
+            tracing::warn!(error = %e, "could not clean up after changing a saved sign-in");
+        }
+        result
+    }
+
     /// Fails if the account was removed or replaced since `account` was loaded. Call with
     /// `accounts_lock` held.
     fn check_unchanged(&self, account: &AccountConfig) -> AppResult<()> {
@@ -480,26 +685,98 @@ impl Inner {
         }
     }
 
-    async fn password(self: &Arc<Self>, account: &AccountConfig) -> AppResult<String> {
+    /// Reads a secret of exactly this account.
+    async fn secret(
+        self: &Arc<Self>,
+        account: &AccountConfig,
+        key: String,
+    ) -> AppResult<Option<String>> {
         let (inner, account) = (self.clone(), account.clone());
         blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.check_unchanged(&account)?;
-            inner.secrets.get(&password_key(&account.email))
+            inner.secrets.get(&key)
         })
-        .await?
-        .ok_or_else(|| {
-            AppError::Auth("no password is saved for this account. Enter it again".to_string())
+        .await
+    }
+
+    fn google(&self) -> AppResult<&GoogleClient> {
+        self.google.as_ref().ok_or_else(|| {
+            AppError::Auth("this build of Acutis Mail can't sign in with Google".to_string())
         })
     }
 
-    fn smtp(&self, account: &AccountConfig, password: &str) -> AppResult<smtp::Transport> {
+    async fn auth(self: &Arc<Self>, account: &AccountConfig) -> AppResult<MailAuth> {
+        let username = account.username.clone();
+        if account.auth_type != OAUTH {
+            let password = self
+                .secret(account, password_key(&account.email))
+                .await?
+                .ok_or_else(|| {
+                    AppError::Auth(
+                        "no password is saved for this account. Enter it again".to_string(),
+                    )
+                })?;
+            return Ok(MailAuth::Password { username, password });
+        }
+        let cached = self.access_tokens.lock().unwrap().get(&account.id).cloned();
+        if let Some((access_token, expires)) = cached {
+            if tokio::time::Instant::now() < expires {
+                // The token outlives the account's removal.
+                let (inner, account) = (self.clone(), account.clone());
+                blocking(move || inner.check_unchanged(&account)).await?;
+                return Ok(MailAuth::OAuth {
+                    username,
+                    access_token,
+                });
+            }
+        }
+        let client = self.google()?;
+        let refresh_token = self
+            .secret(account, oauth_key(&account.email))
+            .await?
+            .ok_or_else(|| AppError::Auth("sign in with Google again".to_string()))?;
+        let access = oauth::refresh(client, &self.tls, &refresh_token).await?;
+        let access_token = access.token.clone();
+        // The account may have been removed or signed in again while Google answered.
+        let (inner, account) = (self.clone(), account.clone());
+        blocking(move || {
+            let _guard = inner.accounts_lock.lock().unwrap();
+            inner.check_unchanged(&account)?;
+            let current = inner.secrets.get(&oauth_key(&account.email))?;
+            if current.as_deref() == Some(refresh_token.as_str()) {
+                inner.remember_token(account.id, access);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(MailAuth::OAuth {
+            username,
+            access_token,
+        })
+    }
+
+    /// Call with `accounts_lock` held.
+    fn remember_token(&self, account_id: i64, access: oauth::AccessToken) {
+        let expires =
+            tokio::time::Instant::now() + access.expires_in.saturating_sub(TOKEN_MARGIN);
+        self.access_tokens
+            .lock()
+            .unwrap()
+            .insert(account_id, (access.token, expires));
+    }
+
+    fn forget_token(&self, account_id: i64) {
+        self.access_tokens.lock().unwrap().remove(&account_id);
+    }
+
+    fn smtp(&self, account: &AccountConfig, auth: &MailAuth) -> AppResult<smtp::Transport> {
         let server = ServerConfig {
             host: account.smtp_host.clone(),
             port: account.smtp_port,
             security: Security::parse(&account.smtp_security)?,
         };
-        smtp::transport(&server, &self.tls.extra_roots, &account.username, password)
+        smtp::transport(&server, &self.tls.extra_roots, auth)
     }
 
     /// Fails if the account's last sign-in was rejected: repeating it could lock the account.
@@ -514,12 +791,16 @@ impl Inner {
     }
 
     async fn connect(self: &Arc<Self>, account: &AccountConfig) -> AppResult<ImapConnection> {
-        let password = self.password(account).await?;
-        let auth = ImapAuth::Password {
-            username: account.username.clone(),
-            password,
-        };
-        ImapConnection::connect(&imap_server(account)?, &self.tls.config, &auth).await
+        let server = imap_server(account)?;
+        let auth = self.auth(account).await?;
+        let result = ImapConnection::connect(&server, &self.tls.config, &auth).await;
+        if account.auth_type != OAUTH || !matches!(result, Err(AppError::Auth(_))) {
+            return result;
+        }
+        // The token may have been withdrawn early, so try once with a new one.
+        self.forget_token(account.id);
+        let auth = self.auth(account).await?;
+        ImapConnection::connect(&server, &self.tls.config, &auth).await
     }
 
     fn set_status(&self, account_id: i64, update: impl FnOnce(&mut AccountSyncStatus)) {
@@ -677,7 +958,7 @@ enum Wait {
     Changed,
     /// Something in the app asked for attention.
     Requested,
-    /// The inbox changed between the sync and this wait.
+    /// The folder changed between the sync and this wait.
     AlreadyChanged,
     Woke,
 }
@@ -691,20 +972,20 @@ async fn wait_for_changes(
     skipped_last_wait: bool,
 ) -> AppResult<Wait> {
     let db = db.clone();
-    let inbox = blocking(move || {
+    let watched = blocking(move || {
         Ok(sync_store::syncable_folders(&*db.conn()?, account_id)?
             .into_iter()
-            .find(|f| f.role == "inbox"))
+            .find(|f| f.is_primary))
     })
     .await?
     .ok_or_else(|| AppError::Protocol("the account has no inbox".to_string()))?;
 
     // IDLE only reports what happens after it starts, so check for mail that slipped in since.
-    let mailbox = conn.select(&inbox.path).await?;
-    let changed = inbox
+    let mailbox = conn.select(&watched.path).await?;
+    let changed = watched
         .remote_exists
         .is_some_and(|known| known != mailbox.exists)
-        || mailbox.uid_next.is_some_and(|n| n != inbox.last_uid + 1);
+        || mailbox.uid_next.is_some_and(|n| n != watched.last_uid + 1);
     // Never skip twice in a row, in case a server reports inconsistent numbers.
     if changed && !skipped_last_wait {
         return Ok(Wait::AlreadyChanged);
@@ -780,7 +1061,7 @@ mod tests {
         }
     }
 
-    /// A keychain that can be locked, which makes deletion fail.
+    /// A keychain that can be made to fail at deleting Google sign-ins.
     #[derive(Default)]
     struct LockableStore {
         store: MemoryStore,
@@ -795,7 +1076,7 @@ mod tests {
             self.store.get(key)
         }
         fn delete(&self, key: &str) -> AppResult<()> {
-            if self.locked.load(Ordering::Relaxed) {
+            if self.locked.load(Ordering::Relaxed) && key == oauth_key("me@example.com") {
                 return Err(AppError::Keychain("locked".to_string()));
             }
             self.store.delete(key)
@@ -812,6 +1093,7 @@ mod tests {
             SearchEngine::open(&dir.path().join("index")).unwrap(),
             secrets.clone(),
             net::TlsSettings::new(Vec::new()).unwrap(),
+            None,
             Arc::new(|_| {}),
         );
         let account = AccountConfig {
@@ -840,7 +1122,10 @@ mod tests {
 
         secrets.locked.store(true, Ordering::Relaxed);
         assert!(manager.remove_account(id).await.is_err());
+        // The account still works.
         assert!(exists());
+        let password = secrets.get(&password_key("me@example.com")).unwrap();
+        assert_eq!(password.unwrap(), "secret");
         secrets.locked.store(false, Ordering::Relaxed);
         manager.remove_account(id).await.unwrap();
         assert!(!exists());

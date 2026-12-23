@@ -22,6 +22,10 @@ pub struct FolderPlan {
     pub name: String,
     pub role: String,
     pub exists_remote: bool,
+    /// Gmail label whose messages this folder shows.
+    pub label: Option<String>,
+    /// `false` for folders that only show messages downloaded from another one.
+    pub is_synced: bool,
 }
 
 /// Roles the app needs a folder for even if the server has none yet.
@@ -73,7 +77,7 @@ pub fn plan_folders(mailboxes: &[RemoteMailbox]) -> Vec<FolderPlan> {
     let usable: Vec<&RemoteMailbox> = mailboxes
         .iter()
         // "All" and "Flagged" are virtual views that would duplicate every message.
-        .filter(|m| m.selectable && !matches!(m.special_use, Some("all" | "flagged")))
+        .filter(|m| m.selectable && !matches!(m.special_use, Some("all" | "flagged" | "important")))
         .collect();
 
     let mut taken: Vec<&'static str> = usable.iter().filter_map(|m| m.special_use).collect();
@@ -114,6 +118,8 @@ pub fn plan_folders(mailboxes: &[RemoteMailbox]) -> Vec<FolderPlan> {
             },
             role: role.unwrap_or("custom").to_string(),
             exists_remote: true,
+            label: None,
+            is_synced: true,
         });
     }
 
@@ -138,6 +144,8 @@ pub fn plan_folders(mailboxes: &[RemoteMailbox]) -> Vec<FolderPlan> {
                         name,
                         role: role.to_string(),
                         exists_remote: false,
+                        label: None,
+                        is_synced: true,
                     });
                     break;
                 }
@@ -145,6 +153,65 @@ pub fn plan_folders(mailboxes: &[RemoteMailbox]) -> Vec<FolderPlan> {
         }
     }
     plans
+}
+
+/// Gmail lists every label as a folder, so a message shows up once per label plus once in "All
+/// Mail". Downloading only All Mail, Spam and Trash gets each message exactly once; the other
+/// folders become views of labels.
+///
+/// Returns `None` if All Mail or Trash is hidden from IMAP in the Gmail settings, since archiving
+/// and deleting need them.
+pub fn plan_gmail_folders(mailboxes: &[RemoteMailbox]) -> Option<Vec<FolderPlan>> {
+    let shown = |special: &str| {
+        mailboxes
+            .iter()
+            .any(|m| m.selectable && m.special_use == Some(special))
+    };
+    if !shown("all") || !shown("trash") {
+        return None;
+    }
+    let mailboxes: Vec<RemoteMailbox> = mailboxes
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            if m.special_use == Some("all") {
+                m.special_use = Some("archive");
+            }
+            m
+        })
+        .collect();
+    let mut plans = plan_folders(&mailboxes);
+    for plan in &mut plans {
+        // A user's label can be named like a hidden system folder, such as "Junk".
+        let is_label = plan.role != "inbox"
+            && mailboxes
+                .iter()
+                .any(|m| m.path == plan.path && m.special_use.is_none());
+        if is_label {
+            plan.role = "custom".to_string();
+        }
+        match plan.role.as_str() {
+            "archive" => plan.name = "Archive".to_string(),
+            "inbox" => plan.is_synced = false,
+            "sent" => {
+                plan.label = Some("\\Sent".to_string());
+                plan.is_synced = false;
+            }
+            "custom" => {
+                plan.role = "label".to_string();
+                plan.label = Some(plan.path.clone());
+                plan.is_synced = false;
+            }
+            _ => {}
+        }
+        // "[Gmail]/Trash", or "[Google Mail]/Trash" in some countries.
+        if plan.role != "label" && plan.path.starts_with("[G") {
+            if let Some((_, leaf)) = plan.name.split_once('/') {
+                plan.name = leaf.to_string();
+            }
+        }
+    }
+    Some(plans)
 }
 
 /// Decodes RFC 3501 modified UTF-7. Invalid input is returned unchanged.
@@ -230,6 +297,38 @@ mod tests {
         assert_eq!(role(&plans, "trash").name, "Trash");
         assert_eq!(role(&plans, "archive").path, "INBOX.Archive");
         assert!(plans.iter().any(|p| p.name == "Projects/2026"));
+    }
+
+    #[test]
+    fn gmail_labels_are_views_of_all_mail() {
+        let list = [
+            mailbox("INBOX", "/", None),
+            mailbox("Archive", "/", None),
+            mailbox("Junk", "/", None),
+            mailbox("Work/R&-D", "/", None),
+            mailbox("[Gmail]/All Mail", "/", Some("all")),
+            mailbox("[Gmail]/Drafts", "/", Some("drafts")),
+            mailbox("[Gmail]/Important", "/", Some("important")),
+            mailbox("[Gmail]/Sent Mail", "/", Some("sent")),
+            mailbox("[Gmail]/Starred", "/", Some("flagged")),
+            mailbox("[Gmail]/Trash", "/", Some("trash")),
+        ];
+        let plans = plan_gmail_folders(&list).unwrap();
+        let synced: Vec<&str> = plans
+            .iter()
+            .filter(|p| p.is_synced && p.role != "drafts")
+            .map(|p| p.path.as_str())
+            .collect();
+        assert_eq!(synced, ["[Gmail]/All Mail", "[Gmail]/Trash"]);
+        assert_eq!(role(&plans, "sent").name, "Sent Mail");
+        assert_eq!(role(&plans, "sent").label.as_deref(), Some("\\Sent"));
+        let label = plans.iter().find(|p| p.name == "Work/R&D").unwrap();
+        assert_eq!(label.label.as_deref(), Some("Work/R&-D"));
+        // A user's own "Archive" label doesn't replace the real thing.
+        assert_eq!(role(&plans, "archive").path, "[Gmail]/All Mail");
+        assert_eq!(plans.len(), 8);
+
+        assert!(plan_gmail_folders(&list[..4]).is_none());
     }
 
     #[test]

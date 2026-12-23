@@ -8,6 +8,7 @@ import {
   Send,
   Settings,
   Star,
+  Tag,
   Trash2,
 } from "lucide-react";
 import type {
@@ -42,6 +43,8 @@ function folderIcon(role: string) {
       return Archive;
     case "trash":
       return Trash2;
+    case "label":
+      return Tag;
     default:
       return Mail;
   }

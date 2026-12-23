@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
 import type { ServerSettings } from "../types/mail";
@@ -40,6 +40,7 @@ const submit = () =>
 describe("AddAccountDialog", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    vi.spyOn(api, "googleSignInAvailable").mockResolvedValue(false);
   });
 
   it("fills in known servers and reports a rejected sign-in", async () => {
@@ -69,6 +70,43 @@ describe("AddAccountDialog", () => {
         password: "secret",
       })
     );
+  });
+
+  it("offers Google sign-in for Gmail and cancels it when closed", async () => {
+    vi.spyOn(api, "googleSignInAvailable").mockResolvedValue(true);
+    vi.spyOn(api, "suggestServerSettings").mockImplementation(async (email) =>
+      email.endsWith("@gmail.com") ? gmail : guess
+    );
+    let finish: (id: number) => void = () => {};
+    const signIn = vi
+      .spyOn(api, "signInWithGoogle")
+      .mockRejectedValueOnce("Sign-in failed: access was not granted")
+      .mockReturnValue(new Promise((resolve) => (finish = resolve)));
+    const onAdded = vi.fn();
+    const cancel = vi.spyOn(api, "cancelGoogleSignIn").mockResolvedValue();
+    const { unmount } = render(
+      <AddAccountDialog onClose={vi.fn()} onAdded={onAdded} />
+    );
+
+    fill("me@example.org");
+    await screen.findByLabelText("Incoming (IMAP) address");
+    const name = "Sign in with Google";
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    fill("me@gmail.com");
+    fireEvent.click(await screen.findByRole("button", { name }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("not granted");
+
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(
+      await screen.findByRole("button", { name: /Waiting/ })
+    ).toBeDisabled();
+    expect(signIn).toHaveBeenLastCalledWith(null, "");
+    expect(cancel).not.toHaveBeenCalled();
+    unmount();
+    expect(cancel).toHaveBeenCalledOnce();
+    // It finished anyway, but another dialog may be open by now.
+    await act(async () => finish(1));
+    expect(onAdded).not.toHaveBeenCalled();
   });
 
   it("shows guessed servers for review and keeps the user's corrections", async () => {
