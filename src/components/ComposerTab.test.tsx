@@ -274,6 +274,38 @@ describe("ComposerTab", () => {
     await act(async () => sent("sent"));
   });
 
+  it("waits for a save even if the send after it is ignored", async () => {
+    let close: ((ignoredSends?: number[]) => Promise<boolean>) | null = null;
+    vi.spyOn(api, "sendDraft").mockRejectedValue("offline");
+    renderComposer({ registerCloseGuard: (guard) => (close = guard) });
+    send();
+    await screen.findByText(/Not sent/);
+    const id = vi.mocked(api.sendDraft).mock.calls[0][0];
+
+    let fail: () => void = () => {};
+    vi.mocked(api.saveDraft).mockImplementation(
+      () => new Promise((_, reject) => (fail = () => reject("disk full")))
+    );
+    const saves = vi.mocked(api.saveDraft).mock.calls.length;
+    fireEvent.change(screen.getByPlaceholderText("Write your message..."), {
+      target: { value: "newer text" },
+    });
+    send();
+    await waitFor(() =>
+      expect(api.saveDraft).toHaveBeenCalledTimes(saves + 1)
+    );
+    let closed: boolean | null = null;
+    const closing = close!([id]).then((result) => (closed = result));
+    await act(async () => {});
+    expect(closed).toBe(null);
+    vi.mocked(api.saveDraft).mockRejectedValue("disk full");
+    await act(async () => {
+      fail();
+      await closing;
+    });
+    expect(closed).toBe(false);
+  });
+
   it("carries the original's files along when forwarding", async () => {
     const attach = vi
       .spyOn(api, "attachFromMessage")

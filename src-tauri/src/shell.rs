@@ -316,10 +316,13 @@ async fn prepare_to_quit(app: &AppHandle, accepted: &Accepted) -> Result<QuitLoc
     // An update being installed restarts the app.
     let leaving = wait_until(deadline, || shell.leave()).await.ok_or(Problem::Installing)?;
     let mut block = None;
-    let mut ignored_sends = accepted.sending.clone();
+    let mut ignored_sends = HashSet::new();
     if let Ok(sync) = app.state::<AppState>().sync() {
         // First of all, so that the messages below are all there are.
         block = Some(sync.block_sending().ok_or(Problem::Installing)?);
+        // The window may not have heard yet when they are sent. Only these: anything else the
+        // window wants to send isn't saved yet.
+        ignored_sends = sync.sending();
         let left = || -> HashSet<i64> {
             sync.sending().difference(&accepted.sending).copied().collect()
         };
@@ -332,8 +335,6 @@ async fn prepare_to_quit(app: &AppHandle, accepted: &Accepted) -> Result<QuitLoc
         if wait_until(deadline, || left().is_empty().then_some(())).await.is_none() {
             return Err(Problem::Sending(left()));
         }
-        // The window may not have heard yet that they are sent.
-        ignored_sends.extend(&sending);
         let db = app.state::<AppState>().db.clone();
         let is_left = blocking(move || queries::any_draft_exists(&*db.conn()?, &sending)).await;
         if is_left.unwrap_or(true) {
