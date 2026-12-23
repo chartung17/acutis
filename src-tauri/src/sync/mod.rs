@@ -520,10 +520,10 @@ impl SyncManager {
     }
 
     /// For quitting and installing an update. `None` if a message is being sent right now, or if
-    /// sending is blocked already.
-    pub fn block_sending(&self) -> Option<SendingBlock> {
+    /// sending is blocked already. Drafts in `ignored` may be on their way.
+    pub fn block_sending(&self, ignored: &HashSet<i64>) -> Option<SendingBlock> {
         let mut sending = self.inner.sending.lock().unwrap();
-        if sending.is_blocked || !sending.drafts.is_empty() {
+        if sending.is_blocked || !sending.drafts.is_subset(ignored) {
             return None;
         }
         sending.is_blocked = true;

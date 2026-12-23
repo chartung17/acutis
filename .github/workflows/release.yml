@@ -194,7 +194,7 @@ jobs:
           [ "$missing" -eq 0 ]
           id=$(jq -r '.[] | select(.name == "latest.json") | .id' <<<"$assets")
           gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > latest.json
-          base64 -d <<<"$PUBLIC_KEY" > updater.pub
+          tr -d '[:space:]' <<<"$PUBLIC_KEY" | base64 -d > updater.pub
           # The build jobs add to this file one after another.
           for platform in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64 linux-x86_64-deb linux-x86_64-rpm; do
             if ! jq -e --arg p "$platform" '.platforms[$p] | .url and .signature' latest.json >/dev/null; then
