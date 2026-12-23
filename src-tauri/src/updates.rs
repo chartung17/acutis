@@ -3,7 +3,6 @@
 //! Release builds contain a public key (`ACUTIS_UPDATER_PUBKEY`), and only updates signed with the
 //! matching private key are installed. Builds without a key never look for updates.
 
-use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -78,8 +77,9 @@ impl Default for Updates {
     }
 }
 
-fn public_key() -> Option<&'static str> {
-    PUBLIC_KEY.map(str::trim).filter(|key| !key.is_empty())
+/// Without whitespace, like in the release workflow.
+fn public_key() -> Option<String> {
+    PUBLIC_KEY.map(|key| key.split_whitespace().collect()).filter(|key: &String| !key.is_empty())
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> AppError {
@@ -212,9 +212,9 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     };
     // Nothing new may be sent until the app has restarted.
     let block = match app.state::<AppState>().sync() {
-        Ok(sync) => match sync.block_sending(&HashSet::new()) {
-            Some(block) => Some(block),
-            None => {
+        Ok(sync) => match sync.block_sending() {
+            Some(block) if sync.sending().is_empty() => Some(block),
+            _ => {
                 let error =
                     AppError::App("A message is still being sent. Try again soon".to_string());
                 return Err(give_up(app, Phase::Ready, error));

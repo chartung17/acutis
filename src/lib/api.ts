@@ -176,8 +176,13 @@ export const api = {
   onUpdateStatus: (handler: (status: UpdateStatus) => void) =>
     listen<UpdateStatus>("update-status", (e) => handler(e.payload)),
 
-  onQuitRequested: (handler: (request: number) => void) =>
-    listen<number>("quit-requested", (e) => handler(e.payload)),
+  /** Drafts in `ignoredSends` needn't be saved even if they are still being sent. */
+  onQuitRequested: (
+    handler: (quit: { request: number; ignoredSends: number[] }) => void
+  ) =>
+    listen<{ request: number; ignoredSends: number[] }>("quit-requested", (e) =>
+      handler(e.payload)
+    ),
 
   /** The app doesn't wait for the answer to this request any more. */
   onQuitCancelled: (handler: (request: number) => void) =>

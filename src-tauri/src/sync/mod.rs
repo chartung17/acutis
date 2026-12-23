@@ -126,10 +126,19 @@ struct Sending {
     drafts: HashSet<i64>,
     /// The app is about to close.
     is_blocked: bool,
+    /// The user tried to send something since then.
+    was_refused: bool,
 }
 
 /// Keeps messages from being sent until it is dropped.
 pub struct SendingBlock(Arc<Inner>);
+
+impl SendingBlock {
+    /// Whether it has kept a message from being sent.
+    pub fn was_needed(&self) -> bool {
+        self.0.sending.lock().unwrap().was_refused
+    }
+}
 
 impl Drop for SendingBlock {
     fn drop(&mut self) {
@@ -561,14 +570,15 @@ impl SyncManager {
         self.inner.sending.lock().unwrap().drafts.clone()
     }
 
-    /// For quitting and installing an update. `None` if a message is being sent right now, or if
-    /// sending is blocked already. Drafts in `ignored` may be on their way.
-    pub fn block_sending(&self, ignored: &HashSet<i64>) -> Option<SendingBlock> {
+    /// For quitting and installing an update. Messages that are being sent already carry on, see
+    /// `sending`. `None` if sending is blocked already.
+    pub fn block_sending(&self) -> Option<SendingBlock> {
         let mut sending = self.inner.sending.lock().unwrap();
-        if sending.is_blocked || !sending.drafts.is_subset(ignored) {
+        if sending.is_blocked {
             return None;
         }
         sending.is_blocked = true;
+        sending.was_refused = false;
         Some(SendingBlock(self.inner.clone()))
     }
 
@@ -579,6 +589,7 @@ impl SyncManager {
         {
             let mut sending = self.inner.sending.lock().unwrap();
             if sending.is_blocked {
+                sending.was_refused = true;
                 return Err(AppError::App("Acutis Mail is closing".to_string()));
             }
             if !sending.drafts.insert(draft_id) {

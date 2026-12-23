@@ -258,6 +258,22 @@ describe("ComposerTab", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("closes while sending only if that send is ignored", async () => {
+    let sent: (outcome: "sent") => void = () => {};
+    vi.spyOn(api, "sendDraft").mockReturnValue(
+      new Promise((resolve) => (sent = resolve))
+    );
+    let close: ((ignoredSends?: number[]) => Promise<boolean>) | null = null;
+    renderComposer({ registerCloseGuard: (guard) => (close = guard) });
+    send();
+    await waitFor(() => expect(api.sendDraft).toHaveBeenCalled());
+    const id = vi.mocked(api.sendDraft).mock.calls[0][0];
+    expect(await close!()).toBe(false);
+    expect(await close!([id + 1])).toBe(false);
+    expect(await close!([id])).toBe(true);
+    await act(async () => sent("sent"));
+  });
+
   it("carries the original's files along when forwarding", async () => {
     const attach = vi
       .spyOn(api, "attachFromMessage")
