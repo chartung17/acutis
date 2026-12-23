@@ -64,8 +64,8 @@ pub fn abandon_copy(conn: &Connection, draft_id: i64) -> AppResult<()> {
 /// Queues the server's copy of a draft for deletion.
 fn queue_deletion(conn: &Connection, draft_id: i64) -> AppResult<()> {
     conn.execute(
-        "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid, message_id_header)
-         SELECT remote_folder_id, imap_uid, copy_message_id FROM drafts
+        "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid)
+         SELECT remote_folder_id, imap_uid FROM drafts
          WHERE id = ?1 AND remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL",
         [draft_id],
     )?;
@@ -240,7 +240,6 @@ fn replace_copy(
     conn.execute(
         "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3,
                 synced_revision = upload_revision, upload_attempts = 0,
-                copy_message_id = upload_message_id,
                 upload_message_id = CASE WHEN ?3 IS NULL THEN upload_message_id END,
                 upload_revision = CASE WHEN ?3 IS NULL THEN upload_revision END
          WHERE id = ?1",
@@ -263,9 +262,8 @@ fn discard_found(
     )?;
     if known > 0 {
         conn.execute(
-            "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid, message_id_header)
-             VALUES (?1, ?2, ?3)",
-            params![folder_id, uid, message_id],
+            "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid) VALUES (?1, ?2)",
+            params![folder_id, uid],
         )?;
     }
     Ok(known > 0)
@@ -431,10 +429,9 @@ pub fn import(
     let id = tx.last_insert_rowid();
     draft_files::insert(&tx, id, &parsed.files)?;
     tx.execute(
-        "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3, synced_revision = revision,
-                copy_message_id = ?4
+        "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3, synced_revision = revision
          WHERE id = ?1",
-        params![id, folder_id, uid, parsed.message_id],
+        params![id, folder_id, uid],
     )?;
     tx.commit()?;
     Ok(true)
@@ -483,18 +480,6 @@ pub fn trash_for(conn: &Connection, folder_id: i64) -> AppResult<Option<FolderRe
         )
         .optional()?;
     id.map(|id| pending::folder(conn, id)).transpose()
-}
-
-/// Message-IDs of the drafts queued for deletion in a folder, by UID.
-pub fn deleted_message_ids(conn: &Connection, folder_id: i64) -> AppResult<HashMap<u32, String>> {
-    let mut stmt = conn.prepare(
-        "SELECT imap_uid, message_id_header FROM pending_expunges
-         WHERE folder_id = ?1 AND message_id_header IS NOT NULL",
-    )?;
-    let ids = stmt
-        .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids)
 }
 
 /// Remembers that a draft on the server can't be edited here. Its UID always means the same

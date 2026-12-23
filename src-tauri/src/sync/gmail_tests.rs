@@ -1254,33 +1254,23 @@ async fn replaced_drafts_do_not_pile_up_in_gmail() {
     assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
     assert_eq!((env.drafts().as_str(), env.shown("Trash").as_str()), ("", ""));
 
-    // The new UID isn't reported.
+    // Without knowing the new UID, nothing in the trash is deleted, not even the only message
+    // with the same Message-ID: it could be another version.
     server.state.lock().unwrap().hides_new_uids = true;
     let id = env.write_draft("plan", "one");
     sync(&mut conn, &env).await;
-    env.write_draft("plan", "two");
-    sync(&mut conn, &env).await;
-    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("plan", ""));
-    // The connection broke after an earlier attempt had moved it.
     env.discard_draft(id);
-    server.state.lock().unwrap().find("plan").folder = TRASH.to_string();
     sync(&mut conn, &env).await;
-    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
-
-    // Several versions in the trash have its Message-ID: none is deleted.
-    let id = env.write_draft("plan", "one");
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", "plan"));
+    server.state.lock().unwrap().hides_new_uids = false;
+    // The same if an earlier attempt had already moved it.
+    let id = env.write_draft("other", "one");
     sync(&mut conn, &env).await;
     env.discard_draft(id);
-    {
-        let mut state = server.state.lock().unwrap();
-        state.find("plan").folder = TRASH.to_string();
-        let raw = state.find("plan").raw.clone();
-        state.deliver("copy", 9, &[], &[]);
-        let copy = state.find("copy");
-        (copy.folder, copy.raw) = (TRASH.to_string(), raw);
-    }
+    server.state.lock().unwrap().find("other").folder = TRASH.to_string();
     sync(&mut conn, &env).await;
-    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", "plan,plan"));
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", "other,plan"));
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM pending_expunges"), "0");
 
     // Without the trash, old versions couldn't be deleted, so nothing is uploaded.
     env.write_draft("local", "one");

@@ -1,6 +1,6 @@
 //! Sends local changes to the server: read and star flags, Gmail labels, moves, deletions and sent mail.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use super::imap::{uid_set, ImapConnection};
 use crate::db::pending::{self, FolderRef, PendingAppend, PendingChange};
@@ -78,7 +78,7 @@ async fn push_expunges(
         };
         if let Some(trash) = trash {
             touched.insert(trash.id);
-            let deleted = delete_through_trash(conn, db, folder_id, &uids, &trash).await;
+            let deleted = delete_through_trash(conn, &uids, &trash).await;
             let deleted = unless_refused(deleted, "delete drafts")?.is_some();
             finish_expunges(db, folder_id, uids, deleted).await?;
             continue;
@@ -111,41 +111,25 @@ async fn finish_expunges(
     .await
 }
 
-/// Moves drafts from the selected folder to the trash and deletes them there. This can be
-/// repeated after a failure: drafts already in the trash are found by Message-ID.
+/// Moves drafts from the selected folder to the trash and deletes them there. If the server doesn't
+/// tell where they went, or the connection breaks in between, they stay in the trash, which Gmail
+/// empties: finding them by Message-ID could delete another version for good, as apps may reuse it.
 async fn delete_through_trash(
     conn: &mut ImapConnection,
-    db: &Database,
-    folder_id: i64,
     uids: &[u32],
     trash: &FolderRef,
 ) -> AppResult<()> {
-    let message_ids = {
-        let db = db.clone();
-        blocking(move || draft_sync::deleted_message_ids(&*db.conn()?, folder_id)).await?
-    };
     let mut moved = Vec::new();
     for chunk in uids.chunks(UIDS_PER_COMMAND) {
         moved.push(conn.uid_move(&uid_set(chunk), &trash.path).await?);
     }
     let uid_validity = conn.select(&trash.path).await?.uid_validity;
-    let new_uids: HashMap<u32, u32> = moved
+    let trashed: Vec<u32> = moved
         .into_iter()
         .filter(|m| m.uid_validity.is_some() && m.uid_validity == uid_validity)
         .flat_map(|m| m.uids)
+        .map(|(_, new_uid)| new_uid)
         .collect();
-    let mut trashed = Vec::new();
-    for uid in uids {
-        if let Some(new_uid) = new_uids.get(uid) {
-            trashed.push(*new_uid);
-        } else if let Some(message_id) = message_ids.get(uid) {
-            // Other apps may reuse the Message-ID for another version. Then it isn't clear which
-            // one to delete, and Gmail empties the trash after a while anyway.
-            if let [new_uid] = conn.find_messages(message_id).await?[..] {
-                trashed.push(new_uid);
-            }
-        }
-    }
     for chunk in trashed.chunks(UIDS_PER_COMMAND) {
         conn.uid_delete(&uid_set(chunk)).await?;
     }

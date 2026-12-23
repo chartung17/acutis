@@ -460,13 +460,8 @@ impl ImapConnection {
 
     /// UID of the message with this Message-ID in the selected folder.
     pub async fn find_message(&mut self, message_id: &str) -> AppResult<Option<u32>> {
-        Ok(self.find_messages(message_id).await?.into_iter().max())
-    }
-
-    /// UIDs of all messages with this Message-ID in the selected folder.
-    pub async fn find_messages(&mut self, message_id: &str) -> AppResult<Vec<u32>> {
         let criteria = format!("HEADER Message-ID {}", quote(message_id)?);
-        self.uid_search(&criteria).await
+        Ok(self.uid_search(&criteria).await?.into_iter().max())
     }
 
     /// Stores a message in a folder. Returns the folder's UIDVALIDITY and the message's UID, if
