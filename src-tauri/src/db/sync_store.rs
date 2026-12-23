@@ -501,7 +501,9 @@ fn merge_copies(conn: &Connection, folder_id: i64) -> AppResult<()> {
             enqueue(conn, message, Change::Star)?;
         }
         if is_moved(conn, copy)? && !is_moved(conn, message)? {
-            // Archiving means taking the inbox label off, if there still is one.
+            // Archiving means taking the inbox label off, if there still is one. If the copy was
+            // deleted for good, the message only goes to Trash: it was kept in another folder, and
+            // this can still be undone.
             let moved = conn.execute(
                 "UPDATE messages SET folder_id = target.id
                  FROM (SELECT f.id, f.role FROM messages copy JOIN folders f ON f.id = copy.folder_id
