@@ -791,6 +791,35 @@ async fn combine_copies(budget: usize, trashed: i64) {
 }
 
 #[tokio::test]
+async fn archiving_waits_until_copies_are_combined() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    let id = env.id("inbox");
+    // A copy that was deleted, and hasn't been combined with the message yet.
+    let sql = format!(
+        "INSERT INTO messages (id, account_id, folder_id, remote_folder_id, message_id_header,
+            thread_id, from_name, from_addr, to_addrs, subject, snippet, body_text, date, created_at)
+         SELECT id + 1000, account_id, (SELECT id FROM folders WHERE role = 'trash'),
+            remote_folder_id, message_id_header, thread_id, from_name, from_addr, to_addrs, subject,
+            snippet, body_text, date, created_at FROM messages WHERE id = {id};
+         INSERT INTO pending_changes (message_id, account_id, read_changed, star_changed)
+         VALUES ({id} + 1000, {}, 0, 0);
+         UPDATE folders SET remote_exists_count = NULL;",
+        env.account_id
+    );
+    env.db.conn().unwrap().execute_batch(&sql).unwrap();
+    env.mutate(|c| queries::archive_messages(c, &[id]));
+
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.pending(), "0");
+    let archived = server.state.lock().unwrap().describe("inbox");
+    assert!(!archived.starts_with(TRASH) && !archived.contains("Inbox"), "{archived}");
+}
+
+#[tokio::test]
 async fn a_message_with_a_refused_change_returns_to_the_inbox() {
     let server = mailbox().await;
     let env = server.env();
@@ -909,6 +938,7 @@ async fn background_sync_renews_tokens_and_reports_a_lost_sign_in() {
 async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
     let servers = providers::ServerSettings {
         imap_host: "localhost".to_string(),
+        smtp_host: "localhost".to_string(),
         ..providers::gmail()
     };
     let server = FakeGmail::start().await;
@@ -1022,6 +1052,12 @@ async fn a_cached_token_is_not_used_after_the_account_is_removed() {
         expires_in: Duration::from_secs(3600),
     };
     m.manager.inner.remember_token(env.account_id, token);
+    // Rejecting an older token doesn't matter.
+    let old = MailAuth::OAuth {
+        username: USER.to_string(),
+        access_token: "access-0".to_string(),
+    };
+    m.manager.inner.forget_rejected(env.account_id, &old);
     assert!(m.manager.inner.auth(&config).await.is_ok());
     accounts::delete_account(&conn, env.account_id).unwrap();
     assert!(matches!(m.manager.inner.auth(&config).await, Err(AppError::NotFound(_))));
@@ -1103,14 +1139,14 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
     assert_eq!(m.secrets.get(&password_key(USER)).unwrap().unwrap(), "app password");
     // Nor does an account move to another server, with changes meant for the old one.
-    let error = m
-        .manager
-        .sign_in_with_google(Some(env.account_id), String::new(), providers::gmail(), |_| {
-            panic!("opened the browser")
-        })
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("different mail server"), "{error}");
+    for (imap, smtp) in [("localhost", "elsewhere"), ("elsewhere", "localhost")] {
+        let mut other = servers.clone();
+        (other.imap_host, other.smtp_host) = (imap.to_string(), smtp.to_string());
+        let browser = |_: &str| panic!("opened the browser");
+        let sign_in = m.manager.sign_in_with_google(Some(env.account_id), String::new(), other, browser);
+        let error = sign_in.await.unwrap_err().to_string();
+        assert!(error.contains("different mail server"), "{error}");
+    }
     // If the account can't be changed, it keeps its working sign-in.
     let fail_updates = |fail: bool| {
         let sql = match fail {
