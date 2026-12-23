@@ -3,6 +3,7 @@
 //! Release builds contain a public key (`ACUTIS_UPDATER_PUBKEY`), and only updates signed with the
 //! matching private key are installed. Builds without a key never look for updates.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -211,7 +212,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     };
     // Nothing new may be sent until the app has restarted.
     let block = match app.state::<AppState>().sync() {
-        Ok(sync) => match sync.block_sending() {
+        Ok(sync) => match sync.block_sending(&HashSet::new()) {
             Some(block) => Some(block),
             None => {
                 let error =

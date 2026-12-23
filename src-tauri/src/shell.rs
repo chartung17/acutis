@@ -44,16 +44,51 @@ pub struct Shell {
     refused: Mutex<Option<Refused>>,
 }
 
-/// Quitting was refused, and may be forced.
-struct Refused {
-    at: Instant,
-    /// Drafts that were being sent. Sending others isn't interrupted.
-    sending: HashSet<i64>,
+/// Why the app did not quit.
+#[derive(Debug, PartialEq)]
+enum Problem {
+    Installing,
+    /// These drafts are still being sent.
+    Sending(HashSet<i64>),
+    NotSent,
+    Unsaved,
 }
 
-impl Refused {
-    fn can_force(&self, sending: &HashSet<i64>) -> bool {
-        self.at.elapsed() < FORCE_PERIOD && sending.is_subset(&self.sending)
+impl Problem {
+    fn text(&self) -> &'static str {
+        match self {
+            Self::Installing => "An update is being installed.",
+            Self::Sending(_) => {
+                "A message is still being sent. To quit anyway, choose Quit again within a minute."
+            }
+            Self::NotSent => "A message wasn't sent.",
+            Self::Unsaved => {
+                "Open drafts couldn't be saved. To quit anyway, choose Quit again within a minute."
+            }
+        }
+    }
+}
+
+struct Refused {
+    at: Instant,
+    problem: Problem,
+}
+
+/// Problems that don't keep the app open, because the user was told about them and quit again.
+#[derive(Debug, Default, PartialEq)]
+struct Accepted {
+    sending: HashSet<i64>,
+    unsaved: bool,
+}
+
+impl Accepted {
+    fn after(refused: Option<Refused>) -> Self {
+        let recent = refused.filter(|r| r.at.elapsed() < FORCE_PERIOD);
+        match recent.map(|r| r.problem) {
+            Some(Problem::Sending(sending)) => Self { sending, unsaved: false },
+            Some(Problem::Unsaved) => Self { unsaved: true, ..Self::default() },
+            _ => Self::default(),
+        }
     }
 }
 
@@ -228,102 +263,83 @@ async fn first_time_hidden(app: &AppHandle) -> AppResult<bool> {
 }
 
 /// Quits once messages being sent are gone and open drafts are saved. If that fails, the window is
-/// shown again, and quitting once more soon quits anyway, unless an update is being installed.
+/// shown again. Quitting once more soon does the same, but accepts the problem the user was told.
 pub fn request_quit(app: &AppHandle) {
     let shell = app.state::<Shell>();
-    let refused = shell.refused.lock().unwrap().take();
-    if refused.is_some_and(|r| r.can_force(&drafts_being_sent(app))) {
-        // An update being installed is never interrupted.
-        if let Some(leaving) = shell.leave() {
-            std::mem::forget(leaving);
-            app.exit(0);
-            return;
-        }
-    }
     if shell.is_quitting.swap(true, Ordering::SeqCst) {
         return;
     }
+    let accepted = Accepted::after(shell.refused.lock().unwrap().take());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match prepare_to_quit(&app).await {
+        match prepare_to_quit(&app, accepted).await {
             Ok(locks) => {
                 // Nothing may be sent or installed any more.
                 std::mem::forget(locks);
                 app.exit(0);
             }
             Err(problem) => {
-                warn!(problem, "did not quit");
+                warn!(?problem, "did not quit");
+                let text = problem.text();
                 let shell = app.state::<Shell>();
-                *shell.refused.lock().unwrap() = Some(Refused {
-                    at: Instant::now(),
-                    sending: drafts_being_sent(&app),
-                });
+                *shell.refused.lock().unwrap() = Some(Refused { at: Instant::now(), problem });
                 shell.is_quitting.store(false, Ordering::SeqCst);
                 show_window(&app);
-                let hint = if shell.leave().is_some() {
-                    " To quit anyway, choose Quit again within a minute."
-                } else {
-                    ""
-                };
-                let body = format!("{problem}{hint}");
-                notifier::show(&app, "Acutis Mail is still open", &body, None);
+                notifier::show(&app, "Acutis Mail is still open", text, None);
             }
         }
     });
 }
 
-fn drafts_being_sent(app: &AppHandle) -> HashSet<i64> {
-    let state = app.state::<AppState>();
-    state.sync().map(|sync| sync.sending()).unwrap_or_default()
-}
-
 type QuitLocks = (OwnedMutexGuard<()>, Option<SendingBlock>);
 
-async fn prepare_to_quit(app: &AppHandle) -> Result<QuitLocks, &'static str> {
-    let started = Instant::now();
+async fn prepare_to_quit(app: &AppHandle, accepted: Accepted) -> Result<QuitLocks, Problem> {
+    let deadline = Instant::now() + SEND_TIMEOUT;
+    let shell = app.state::<Shell>();
     // An update being installed restarts the app.
-    let leaving = loop {
-        if let Some(leaving) = app.state::<Shell>().leave() {
-            break leaving;
-        }
-        if started.elapsed() > SEND_TIMEOUT {
-            return Err("An update is being installed.");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let leaving = wait_until(deadline, || shell.leave()).await.ok_or(Problem::Installing)?;
     let mut block = None;
     if let Ok(sync) = app.state::<AppState>().sync() {
-        let sending = sync.sending();
+        let sending: HashSet<i64> = sync.sending().difference(&accepted.sending).copied().collect();
         if !sending.is_empty() {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 let _ = window.hide();
             }
         }
-        while block.is_none() {
-            if started.elapsed() > SEND_TIMEOUT {
-                return Err("A message is still being sent.");
-            }
-            block = sync.block_sending();
-            if block.is_none() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+        block = wait_until(deadline, || sync.block_sending(&accepted.sending)).await;
+        if block.is_none() {
+            return Err(Problem::Sending(sync.sending()));
         }
         let db = app.state::<AppState>().db.clone();
         let is_left = blocking(move || queries::any_draft_exists(&*db.conn()?, &sending)).await;
         if is_left.unwrap_or(true) {
-            return Err("A message wasn't sent.");
+            return Err(Problem::NotSent);
         }
     }
 
-    let (request, answer) = app.state::<Shell>().expect_answer();
+    let (request, answer) = shell.expect_answer();
     if app.emit(QUIT_REQUESTED, request).is_ok() {
         if let Ok(Ok(true)) = tokio::time::timeout(SAVE_TIMEOUT, answer).await {
             return Ok((leaving, block));
         }
     }
+    if accepted.unsaved {
+        return Ok((leaving, block));
+    }
     // The window can be used again, even if it is still saving.
     let _ = app.emit(QUIT_CANCELLED, request);
-    Err("Open drafts couldn't be saved.")
+    Err(Problem::Unsaved)
+}
+
+/// Tries at least once.
+async fn wait_until<T>(deadline: Instant, mut get: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        let found = get();
+        if found.is_some() || Instant::now() >= deadline {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(test)]
@@ -365,16 +381,28 @@ mod tests {
     }
 
     #[test]
-    fn quitting_is_not_forced_while_something_else_is_sent() {
-        let mut refused = Refused {
-            at: Instant::now(),
-            sending: HashSet::from([1]),
-        };
-        assert!(refused.can_force(&HashSet::new()));
-        assert!(refused.can_force(&HashSet::from([1])));
-        assert!(!refused.can_force(&HashSet::from([1, 2])));
-        refused.at -= FORCE_PERIOD;
-        assert!(!refused.can_force(&HashSet::new()));
+    fn quitting_again_accepts_only_the_problem_the_user_was_told() {
+        let after = |problem, at| Accepted::after(Some(Refused { at, problem }));
+        let now = Instant::now();
+        let sending = HashSet::from([1]);
+        assert_eq!(
+            after(Problem::Sending(sending.clone()), now),
+            Accepted { sending, unsaved: false }
+        );
+        assert_eq!(
+            after(Problem::Unsaved, now),
+            Accepted { sending: HashSet::new(), unsaved: true }
+        );
+        assert_eq!(after(Problem::Installing, now), Accepted::default());
+        assert_eq!(after(Problem::NotSent, now), Accepted::default());
+        assert_eq!(after(Problem::Unsaved, now - FORCE_PERIOD), Accepted::default());
+        assert_eq!(Accepted::after(None), Accepted::default());
+    }
+
+    #[tokio::test]
+    async fn waiting_tries_once_even_after_the_deadline() {
+        assert_eq!(wait_until(Instant::now(), || Some(1)).await, Some(1));
+        assert_eq!(wait_until(Instant::now(), || None::<i32>).await, None);
     }
 
     #[test]
