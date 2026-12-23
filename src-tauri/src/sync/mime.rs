@@ -185,7 +185,10 @@ fn has_formatting(html: &str) -> bool {
         } else {
             rest[end..].split('>').next().unwrap_or_default()
         }
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+        .split_ascii_whitespace()
+        .fold(String::new(), |all, word| all + " " + word)
+        .replace(" =", "=");
         let is_styled = name == "style" || details.contains("style=");
         TAGS.contains(&name.as_str())
             || is_styled && STYLES.iter().any(|style| details.contains(style))
@@ -435,7 +438,9 @@ mod tests {
         for formatted in [
             "<div>an <B>important</B> word</div>",
             "<div STYLE=\"font-weight:bold\">important</div>",
+            "<div style = \"font-weight:bold\">important</div>",
             "<style>p { color: red }</style><p>important</p>",
+            "<p\nalign =\n\"center\">hello</p>",
             "<p align=\"center\">hello</p>",
         ] {
             assert!(html(formatted).loses_formatting, "{formatted}");
