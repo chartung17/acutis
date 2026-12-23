@@ -89,6 +89,10 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
     app.state::<Updates>().0.lock().unwrap().status.clone()
 }
 
+pub fn is_installing(app: &AppHandle) -> bool {
+    status(app).phase == Phase::Installing
+}
+
 fn change<T>(app: &AppHandle, f: impl FnOnce(&mut State) -> T) -> T {
     let updates = app.state::<Updates>();
     // Locked until the event is sent, so that events arrive in order.
@@ -232,9 +236,11 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         // The app restarts with the same arguments, which can include the one that hides it.
         settings::set_flag(&*db.conn()?, settings::SHOW_NEXT_START, true)?;
         // On Windows this ends the app.
-        update
-            .install(bytes)
-            .map_err(|e| failed("install the update", e))
+        let result = update.install(bytes);
+        if result.is_err() {
+            settings::set_flag(&*db.conn()?, settings::SHOW_NEXT_START, false)?;
+        }
+        result.map_err(|e| failed("install the update", e))
     })
     .await;
     match result {
