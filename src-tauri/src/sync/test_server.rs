@@ -1433,6 +1433,15 @@ async fn interrupted_uploads_leave_no_copies() {
     sync(&mut conn, &env).await;
     assert_eq!((env.drafts().as_str(), count()), ("d: one,other: x", 2));
 
+    // Uploading again finds it, even if the folder hasn't been synced since.
+    env.write_draft("d", "again");
+    upload_unrecorded(&mut conn, &env, id).await;
+    let before = count();
+    drafts::push(&mut conn, &env.db, env.account_id, false).await.unwrap();
+    assert_eq!(count(), before);
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("d: again,other: x", 2));
+
     // Changed again before the next attempt.
     env.write_draft("d", "two");
     upload_unrecorded(&mut conn, &env, id).await;
@@ -1461,6 +1470,18 @@ async fn interrupted_uploads_leave_no_copies() {
     sync(&mut conn, &env).await;
     assert_eq!((env.drafts().as_str(), count()), ("other: x", 1));
 
+    // The server finishes storing it only after a sync that didn't find it.
+    let id = env.write_draft("late", "x");
+    let upload = draft_sync::begin_upload(&mut env.db.conn().unwrap(), env.account_id, id).unwrap().unwrap();
+    let raw = compose::build_draft("", USER, &upload.draft, Vec::new(), None, &upload.message_id).unwrap();
+    env.discard_draft(id);
+    env.write_draft("other", "y");
+    sync(&mut conn, &env).await;
+    conn.append("Drafts", "(\\Draft)", &raw).await.unwrap();
+    sync(&mut conn, &env).await;
+    sync(&mut conn, &env).await;
+    assert_eq!((env.drafts().as_str(), count()), ("other: y", 1));
+
     // Another app replaced the upload with its own version, which has the same Message-ID. That
     // isn't the upload, so both are kept.
     async fn replace_elsewhere(conn: &mut ImapConnection, env: &Env, id: i64, text: &str) {
@@ -1479,7 +1500,7 @@ async fn interrupted_uploads_leave_no_copies() {
     assert_eq!(count(), 3);
     sync(&mut conn, &env).await;
     sync(&mut conn, &env).await;
-    assert_eq!((env.drafts().as_str(), count()), ("f: here,f: there,other: x", 3));
+    assert_eq!((env.drafts().as_str(), count()), ("f: here,f: there,other: y", 3));
 
     // The same if the draft was discarded here.
     let id = env.write_draft("g", "here");
@@ -1489,7 +1510,7 @@ async fn interrupted_uploads_leave_no_copies() {
     sync(&mut conn, &env).await;
     assert_eq!(
         (env.drafts().as_str(), count()),
-        ("f: elsewhere,f: here,f: there,other: x", 4)
+        ("f: elsewhere,f: here,f: there,other: y", 4)
     );
 }
 

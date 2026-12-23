@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use async_imap::imap_proto::{
-    rfc4315::UidSetMember, AttributeValue, MailboxDatum, NameAttribute, RequestId, Response,
-    ResponseCode, Status,
+    rfc4315::UidSetMember, AttributeValue, MailboxDatum, MessageSection, NameAttribute, RequestId,
+    Response, ResponseCode, SectionPath, Status,
 };
 use async_imap::types::Mailbox;
 use async_imap::{Authenticator, Client};
@@ -69,6 +69,7 @@ pub struct FetchedMessage {
     pub flags: Option<MessageFlags>,
     pub internal_date: Option<i64>,
     pub body: Option<Vec<u8>>,
+    pub headers: Option<Vec<u8>>,
     pub gmail_thread_id: Option<u64>,
     pub gmail_labels: Option<Vec<String>>,
 }
@@ -558,6 +559,11 @@ fn read_fetch(attrs: &[AttributeValue<'_>]) -> Option<FetchedMessage> {
                 data: Some(data),
                 ..
             } => message.body = Some(data.to_vec()),
+            AttributeValue::BodySection {
+                section: Some(SectionPath::Full(MessageSection::Header)),
+                data: Some(data),
+                ..
+            } => message.headers = Some(data.to_vec()),
             AttributeValue::GmailThrId(id) => message.gmail_thread_id = Some(*id),
             AttributeValue::GmailLabels(labels) => {
                 message.gmail_labels = Some(labels.iter().map(|l| unescape(l)).collect());

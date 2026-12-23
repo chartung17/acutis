@@ -437,33 +437,20 @@ pub fn import(
     Ok(true)
 }
 
-/// Unwanted uploads that may still turn up.
-pub fn discarded_uploads(conn: &Connection, account_id: i64) -> AppResult<Vec<String>> {
-    let mut stmt =
-        conn.prepare("SELECT message_id_header FROM discarded_uploads WHERE account_id = ?1")?;
-    let ids = stmt
-        .query_map([account_id], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(ids)
-}
-
-/// Call after every draft on the server has been seen. `discarded` are the unwanted uploads known
-/// before that.
-pub fn finish_pull(conn: &mut Connection, account_id: i64, discarded: &[String]) -> AppResult<()> {
-    let tx = immediate(conn)?;
-    for id in discarded {
-        tx.execute(
-            "DELETE FROM discarded_uploads WHERE account_id = ?1 AND message_id_header = ?2",
-            params![account_id, id],
-        )?;
-    }
+/// Call after every draft on the server has been seen.
+pub fn finish_pull(conn: &Connection, account_id: i64) -> AppResult<()> {
+    // Kept for a while, as a server may finish an interrupted upload late.
+    conn.execute(
+        "DELETE FROM discarded_uploads
+         WHERE account_id = ?1 AND discarded_at < unixepoch() - 7 * 86400",
+        [account_id],
+    )?;
     // Reported as stored, but not there.
-    tx.execute(
+    conn.execute(
         "UPDATE drafts SET synced_revision = NULL
          WHERE account_id = ?1 AND upload_message_id IS NOT NULL AND imap_uid IS NULL",
         [account_id],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

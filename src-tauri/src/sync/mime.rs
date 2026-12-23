@@ -149,9 +149,7 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         .map(|(info, part)| draft_file(&msg, info, part))
         .collect();
     ParsedDraft {
-        upload_id: msg
-            .header_raw(UPLOAD_HEADER)
-            .map(|id| id.trim().to_string()),
+        upload_id: upload_id(&msg),
         in_reply_to: parsed.in_reply_to,
         references: parsed.references,
         to_addrs: parsed.to_addrs,
@@ -163,6 +161,20 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         files,
         loses_formatting,
     }
+}
+
+/// The Message-ID of an upload from here, see `UPLOAD_HEADER`.
+fn upload_id(msg: &Message<'_>) -> Option<String> {
+    let id = msg.message_id().and_then(normalize_id)?;
+    let marker = msg.header_raw(UPLOAD_HEADER)?;
+    (marker.trim() == id).then_some(id)
+}
+
+/// Whether these are the headers of the upload with this Message-ID.
+pub fn is_upload(headers: &[u8], message_id: &str) -> bool {
+    MessageParser::default()
+        .parse(headers)
+        .is_some_and(|msg| upload_id(&msg).as_deref() == Some(message_id))
 }
 
 /// Whether HTML has more than plain paragraphs and line breaks. Anything unknown counts as
@@ -177,8 +189,18 @@ fn has_formatting(html: &str) -> bool {
     let mut rest = html;
     while let Some((_, tag)) = rest.split_once('<') {
         if let Some(comment) = tag.strip_prefix("!--") {
-            rest = comment.split_once("-->").map_or("", |(_, after)| after);
-            continue;
+            match comment.split_once("-->") {
+                // Browsers let `<!-->`, `<!--->` and `--!>` end a comment too.
+                Some((text, after))
+                    if !comment.starts_with('>')
+                        && !comment.starts_with("->")
+                        && !text.contains("--!>") =>
+                {
+                    rest = after;
+                    continue;
+                }
+                _ => return true,
+            }
         }
         if !tag.starts_with(|c: char| c.is_ascii_alphabetic()) {
             // The end of an element, a doctype or just a character.
@@ -526,6 +548,10 @@ mod tests {
             "<div style=\"font-weight:bold\" data-style=\"\">hello</div>",
             "<div title=\">\" style=\"font-weight:bold\">hello</div>",
             "<section>hello</section>",
+            "<div><!--><b>important</b></div>",
+            "<div><!---><b>important</b></div>",
+            "<div><!-- x --!><b>important</b><!-- --></div>",
+            "<div><!-- <b>important</b></div>",
             "<p\nalign =\n\"center\">hello</p>",
             "<p align=\"center\">hello</p>",
         ] {

@@ -76,7 +76,7 @@ pub async fn pull(
         result.changed = folder.uid_validity.is_some();
     }
     let last_uid = mailbox.uid_next.map_or(0, |n| n.saturating_sub(1));
-    let (known, local, hidden, unusable, discarded) = {
+    let (known, local, hidden, unusable) = {
         let db = db.clone();
         blocking(move || {
             let conn = db.conn()?;
@@ -85,7 +85,6 @@ pub async fn pull(
                 draft_sync::local_uids(&conn, folder_id)?,
                 sync_store::hidden_uids(&conn, folder_id)?,
                 draft_sync::unusable_uids(&conn, folder_id)?,
-                draft_sync::discarded_uploads(&conn, account_id)?,
             ))
         })
         .await?
@@ -179,7 +178,7 @@ pub async fn pull(
         let mut conn = db.conn()?;
         let settled = draft_sync::remove_gone(&mut conn, folder_id, &gone, &in_use)?;
         if complete {
-            draft_sync::finish_pull(&mut conn, account_id, &discarded)?;
+            draft_sync::finish_pull(&conn, account_id)?;
         }
         // Without the count, the folder is compared again next time.
         let exists = (complete && settled).then_some(exists);
@@ -288,13 +287,9 @@ async fn store(
 /// Message-ID.
 async fn find_upload(conn: &mut ImapConnection, message_id: &str) -> AppResult<Option<u32>> {
     for uid in conn.find_messages(message_id).await? {
-        let found = conn.uid_fetch(&uid.to_string(), "(UID INTERNALDATE BODY.PEEK[])").await?;
-        let is_upload = found.into_iter().filter(|m| m.uid == uid).any(|m| {
-            m.body.is_some_and(|b| {
-                mime::parse_draft(&b, None).upload_id.as_deref() == Some(message_id)
-            })
-        });
-        if is_upload {
+        let found = conn.uid_fetch(&uid.to_string(), "(UID BODY.PEEK[HEADER])").await?;
+        let is_upload = |headers: &Vec<u8>| mime::is_upload(headers, message_id);
+        if found.iter().any(|m| m.uid == uid && m.headers.as_ref().is_some_and(is_upload)) {
             return Ok(Some(uid));
         }
     }

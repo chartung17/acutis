@@ -229,6 +229,10 @@ impl State {
                 self.downloads += 1;
                 out.push_str(&format!(" BODY[] {{{}}}\r\n{}", m.raw.len(), m.raw));
             }
+            if items.contains("BODY.PEEK[HEADER]") {
+                let end = m.raw.find("\r\n\r\n").unwrap() + 4;
+                out.push_str(&format!(" BODY[HEADER] {{{end}}}\r\n{}", &m.raw[..end]));
+            }
             out.push_str(")\r\n");
             // Servers may repeat flags unasked.
             out.push_str(&format!("* {} FETCH (UID {} FLAGS ({}))\r\n", n + 1, m.uid, flags.join(" ")));

@@ -155,6 +155,7 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE discarded_uploads (
         account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
         message_id_header TEXT NOT NULL,
+        discarded_at      INTEGER NOT NULL DEFAULT (unixepoch()),
         PRIMARY KEY (account_id, message_id_header)
     ) WITHOUT ROWID;
 
