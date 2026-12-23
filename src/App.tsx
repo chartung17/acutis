@@ -69,6 +69,8 @@ export function App() {
   const [tabs, setTabs] = useState<OpenTab[]>([
     { id: "inbox", kind: "inbox", title: "Inbox" },
   ]);
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = useState<string>("inbox");
 
   const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(null);
@@ -132,9 +134,6 @@ export function App() {
     return accounts.find((a) => a.id === activeMailbox.accountId) ?? null;
   }, [accounts, activeMailbox.accountId]);
 
-  const [draftsById, setDraftsById] = useState<
-    Record<number, import("./types/mail").Draft>
-  >({});
   const [isDraftView, setIsDraftView] = useState(false);
   const [draftsReloadTick, setDraftsReloadTick] = useState(0);
   const viewGenRef = useRef(0);
@@ -166,10 +165,8 @@ export function App() {
           const started = performance.now();
           const drafts = await api.listDrafts(activeMailbox.accountId);
           if (gen !== viewGenRef.current) return;
-          const map: Record<number, import("./types/mail").Draft> = {};
           const accEmailMap = new Map(accounts.map((a) => [a.id, a.email]));
           const mapped: MessageListItem[] = drafts.map((d) => {
-            map[d.id] = d;
             return {
               id: d.id,
               accountId: d.accountId,
@@ -191,7 +188,6 @@ export function App() {
                 d.attachments.length > 0,
             };
           });
-          setDraftsById(map);
           setIsDraftView(true);
           setItems(mapped);
           setTotal(mapped.length);
@@ -381,21 +377,27 @@ export function App() {
       // Dispatch strictly by displayed row type (`isDraftView`), never by mailbox role alone
       if (isDraftView) {
         // Two editors for one draft would overwrite each other's changes.
-        const open = tabs.find((t) => t.kind === "compose" && t.draftId === item.id);
-        if (open) {
-          setActiveTabId(open.id);
-          return;
-        }
+        const focusOpenEditor = () => {
+          const open = tabsRef.current.find(
+            (t) => t.kind === "compose" && t.draftId === item.id
+          );
+          if (open) setActiveTabId(open.id);
+          return open !== undefined;
+        };
+        if (focusOpenEditor()) return;
         const tabId = `compose-draft-${item.id}`;
-        // Fetch the authoritative persisted draft from SQLite instead of trusting the list cache
+        // Always load the stored draft: the list can be older, and sending would then include
+        // files that the editor doesn't show.
         api
           .listDrafts(item.accountId)
           .then((freshDrafts) => {
-            const freshMap: Record<number, import("./types/mail").Draft> = {};
-            for (const d of freshDrafts) freshMap[d.id] = d;
-            setDraftsById((prev) => ({ ...prev, ...freshMap }));
-            const draft = freshMap[item.id] ?? draftsById[item.id];
-            if (!draft) return;
+            const draft = freshDrafts.find((d) => d.id === item.id);
+            if (!draft) {
+              setDraftsReloadTick((t) => t + 1);
+              return;
+            }
+            // Another editor may have saved this draft for the first time meanwhile.
+            if (focusOpenEditor()) return;
             setTabs((prev) => {
               if (prev.some((t) => t.id === tabId)) return prev;
               return [
@@ -420,33 +422,7 @@ export function App() {
             });
             setActiveTabId(tabId);
           })
-          .catch(() => {
-            const draft = draftsById[item.id];
-            if (!draft) return;
-            setTabs((prev) => {
-              if (prev.some((t) => t.id === tabId)) return prev;
-              return [
-                ...prev,
-                {
-                  id: tabId,
-                  kind: "compose",
-                  title: draft.subject || "Draft",
-                  draftId: draft.id,
-                  accountId: draft.accountId,
-                  mode: draft.mode,
-                  replyToMessageId: draft.replyToMessageId,
-                  initialTo: draft.toAddrs,
-                  initialCc: draft.ccAddrs,
-                  initialBcc: draft.bccAddrs,
-                  initialAttachments: draft.attachments,
-                  forwardFilesFrom: draft.forwardFilesFrom,
-                  initialSubject: draft.subject,
-                  initialBody: draft.bodyText,
-                },
-              ];
-            });
-            setActiveTabId(tabId);
-          });
+          .catch((err) => setBackendError(`Couldn't open the draft: ${err}`));
         return;
       }
 
@@ -495,8 +471,6 @@ export function App() {
     },
     [
       isDraftView,
-      draftsById,
-      tabs,
       threaded,
       debouncedQuery,
       activeMailbox.folderId,
@@ -689,12 +663,6 @@ export function App() {
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
         closeTab(`compose-draft-${id}`, true);
-        setDraftsById((prev) => {
-          if (!(id in prev)) return prev;
-          const next = { ...prev };
-          delete next[id];
-          return next;
-        });
         if (gen !== viewGenRef.current) {
           // Reconcile via state tick so the effect checks *current* mailbox/query state
           // rather than this async handler's potentially stale closure.
@@ -1034,7 +1002,6 @@ export function App() {
                   )
                 }
                 onDraftSaved={(saved) => {
-                  setDraftsById((prev) => ({ ...prev, [saved.id]: saved }));
                   setTabs((prev) =>
                     prev.map((t) =>
                       t.id === tab.id && t.kind === "compose"
