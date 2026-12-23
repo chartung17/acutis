@@ -239,7 +239,12 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         // On Windows this ends the app.
         let result = update.install(bytes);
         if result.is_err() {
-            settings::set_flag(&*db.conn()?, settings::SHOW_NEXT_START, false)?;
+            let reset = db
+                .conn()
+                .and_then(|conn| settings::set_flag(&conn, settings::SHOW_NEXT_START, false));
+            if let Err(e) = reset {
+                warn!(error = %e, "could not reset a setting");
+            }
         }
         result.map_err(|e| failed("install the update", e))
     })

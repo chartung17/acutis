@@ -318,8 +318,7 @@ export function ComposerTab({
     const isSending = (ignoredSends: number[]) =>
       sendingRef.current && !ignoredSends.includes(draftIdRef.current ?? -1);
     const saveBeforeClose = async (ignoredSends: number[]): Promise<boolean> => {
-      // An ignored one was saved before it was sent.
-      if (sendingRef.current) return !isSending(ignoredSends);
+      if (isSending(ignoredSends)) return false;
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
       }
