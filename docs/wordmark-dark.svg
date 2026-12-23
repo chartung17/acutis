@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 96" width="420" height="96" role="img" aria-label="Acutis Mail">
+  <defs>
+    <linearGradient id="bgGrad" x1="15%" y1="5%" x2="85%" y2="95%">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#1E3A8A"/>
+    </linearGradient>
+    <radialGradient id="discGrad" cx="45%" cy="38%" r="62%">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="52%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </radialGradient>
+    <linearGradient id="haloGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <clipPath id="envClip">
+      <path d="M96 206 L239 102 Q256 90 273 102 L416 206 L416 384 Q416 408 392 408 L120 408 Q96 408 96 384 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Icon mark scaled to 72x72 -->
+  <g transform="translate(12, 12) scale(0.140625)">
+    <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#bgGrad)"/>
+    <path d="M96 212 L239 108 Q256 96 273 108 L416 212 L416 376 Q416 400 392 400 L120 400 Q96 400 96 376 Z" fill="#F8FAFC"/>
+    <g clip-path="url(#envClip)">
+      <circle cx="256" cy="274" r="96" fill="none" stroke="url(#haloGrad)" stroke-width="8"/>
+      <circle cx="256" cy="274" r="72" fill="url(#discGrad)"/>
+    </g>
+    <path d="M96 212 L242 308 L112 396 Q96 390 96 376 Z" fill="#FFFFFF"/>
+    <path d="M416 212 L270 308 L400 396 Q416 390 416 376 Z" fill="#F1F5F9"/>
+    <path d="M104 394 L238 294 Q256 280 274 294 L408 394 Q401 400 392 400 L120 400 Q111 400 104 394 Z" fill="#FFFFFF"/>
+    <path d="M96 212 L238 304 M416 212 L274 304" stroke="#CBD5E1" stroke-width="3" stroke-opacity="0.7" fill="none"/>
+  </g>
+
+  <!-- Wordmark (Dark background variant) -->
+  <text x="102" y="62" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="44" letter-spacing="-0.025em">
+    <tspan font-weight="650" fill="#F8FAFC">Acutis</tspan><tspan dx="10" font-weight="400" fill="#94A3B8">Mail</tspan>
+  </text>
+</svg>
