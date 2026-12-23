@@ -125,6 +125,9 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE drafts ADD COLUMN upload_message_id TEXT;
     ALTER TABLE drafts ADD COLUMN upload_revision INTEGER;
     ALTER TABLE drafts ADD COLUMN upload_attempts INTEGER NOT NULL DEFAULT 0;
+    -- Message-ID of the copy that is `imap_uid`, to find it again if it moves to another folder.
+    ALTER TABLE drafts ADD COLUMN copy_message_id TEXT;
+    ALTER TABLE pending_expunges ADD COLUMN message_id_header TEXT;
     -- What a downloaded draft replies to, in case that message isn't on this computer.
     ALTER TABLE drafts ADD COLUMN in_reply_to TEXT;
     ALTER TABLE drafts ADD COLUMN references_header TEXT NOT NULL DEFAULT '';
@@ -156,6 +159,13 @@ const MIGRATIONS: &[&str] = &[
         account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
         message_id_header TEXT NOT NULL,
         PRIMARY KEY (account_id, message_id_header)
+    ) WITHOUT ROWID;
+
+    -- Drafts on the server that can't be edited here, such as ones with too many files.
+    CREATE TABLE unusable_drafts (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        imap_uid  INTEGER NOT NULL,
+        PRIMARY KEY (folder_id, imap_uid)
     ) WITHOUT ROWID;
     ",
 ];

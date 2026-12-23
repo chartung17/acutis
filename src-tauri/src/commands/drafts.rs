@@ -29,10 +29,20 @@ fn drafts_changed(state: &AppState) {
     }
 }
 
-/// Tells the backend which drafts are open, so that syncing doesn't remove them.
+/// Tells the backend which drafts are open, so that syncing doesn't remove them. A draft must be
+/// included before it is loaded for editing.
 #[tauri::command]
-pub fn set_open_drafts(state: State<'_, AppState>, draft_ids: HashSet<i64>) -> AppResult<()> {
-    state.sync()?.set_open_drafts(draft_ids);
+pub async fn set_open_drafts(state: State<'_, AppState>, draft_ids: HashSet<i64>) -> AppResult<()> {
+    // Without syncing, nothing would remove them.
+    if let Ok(sync) = state.sync() {
+        let sync = sync.clone();
+        // This may have to wait for the database.
+        blocking(move || {
+            sync.set_open_drafts(draft_ids);
+            Ok(())
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -60,9 +70,11 @@ pub async fn delete_draft(state: State<'_, AppState>, draft_id: i64) -> AppResul
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))??;
-    if let Err(e) = state.sync()?.push_changes().await {
-        // It stays queued for the next sync.
-        tracing::warn!(error = %e, "could not start deleting a draft from the server");
+    // It stays queued for the next sync if this fails.
+    if let Ok(sync) = state.sync() {
+        if let Err(e) = sync.push_changes().await {
+            tracing::warn!(error = %e, "could not start deleting a draft from the server");
+        }
     }
     Ok(())
 }

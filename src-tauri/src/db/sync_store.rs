@@ -293,6 +293,7 @@ pub fn reset_folder(conn: &mut Connection, folder_id: i64, uid_validity: Option<
         [folder_id],
     )?;
     tx.execute("DELETE FROM pending_expunges WHERE folder_id = ?1", [folder_id])?;
+    tx.execute("DELETE FROM unusable_drafts WHERE folder_id = ?1", [folder_id])?;
     tx.execute(
         "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NOT NULL",
         [folder_id],

@@ -993,8 +993,7 @@ fn save_draft_in(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         let moved = conn.prepare("SELECT 1 FROM drafts WHERE id = ?1 AND account_id <> ?2")?
             .exists([existing_id, input.account_id])?;
         if moved {
-            // The new account's server gets its own copy.
-            draft_sync::abandon_copy(conn, existing_id)?;
+            draft_sync::change_account(conn, existing_id)?;
         }
         let affected = conn.execute(
             "UPDATE drafts

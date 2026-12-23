@@ -5,6 +5,7 @@
 //! nothing is lost.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -17,6 +18,7 @@ use super::sync_store;
 use crate::error::AppResult;
 use crate::models::Draft;
 use crate::sync::compose::ReplyContext;
+use crate::sync::drafts::DraftUse;
 use crate::sync::mime::ParsedDraft;
 
 /// Drafts `d` of accounts `a` that the server doesn't have in their current form. Ones that may
@@ -49,16 +51,22 @@ pub fn drafts_folder(conn: &Connection, account_id: i64) -> AppResult<Option<Fol
 
 /// Gives up the server's copy of a draft, which is then deleted. Call in a transaction.
 pub fn abandon_copy(conn: &Connection, draft_id: i64) -> AppResult<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid)
-         SELECT remote_folder_id, imap_uid FROM drafts
-         WHERE id = ?1 AND remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL",
-        [draft_id],
-    )?;
+    queue_deletion(conn, draft_id)?;
     discard_upload(conn, draft_id)?;
     conn.execute(
         "UPDATE drafts SET remote_folder_id = NULL, imap_uid = NULL, synced_revision = NULL
          WHERE id = ?1",
+        [draft_id],
+    )?;
+    Ok(())
+}
+
+/// Queues the server's copy of a draft for deletion.
+fn queue_deletion(conn: &Connection, draft_id: i64) -> AppResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid, message_id_header)
+         SELECT remote_folder_id, imap_uid, copy_message_id FROM drafts
+         WHERE id = ?1 AND remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL",
         [draft_id],
     )?;
     Ok(())
@@ -74,6 +82,18 @@ fn discard_upload(conn: &Connection, draft_id: i64) -> AppResult<()> {
     )?;
     conn.execute(
         "UPDATE drafts SET upload_message_id = NULL, upload_revision = NULL WHERE id = ?1",
+        [draft_id],
+    )?;
+    Ok(())
+}
+
+/// Call in a transaction when a draft moves to another account, whose server gets its own copy.
+pub fn change_account(conn: &Connection, draft_id: i64) -> AppResult<()> {
+    abandon_copy(conn, draft_id)?;
+    // A new revision, so that a late refusal by the previous server isn't counted.
+    conn.execute(
+        "UPDATE drafts SET revision = revision + 1, changed_at = unixepoch(), upload_attempts = 0
+         WHERE id = ?1",
         [draft_id],
     )?;
     Ok(())
@@ -136,18 +156,26 @@ pub struct Upload {
 }
 
 /// Loads a draft for uploading. Its Message-ID is saved first, so that an upload whose
-/// confirmation gets lost can be recognized. Returns `None` if the draft is gone.
-pub fn begin_upload(conn: &mut Connection, draft_id: i64) -> AppResult<Option<Upload>> {
+/// confirmation gets lost can be recognized. Returns `None` if the draft shouldn't be uploaded to
+/// this account any more, or not yet: it may have been changed since `ready`.
+pub fn begin_upload(
+    conn: &mut Connection,
+    account_id: i64,
+    draft_id: i64,
+) -> AppResult<Option<Upload>> {
     let tx = immediate(conn)?;
-    let row: Option<(i64, i64, Option<String>, Option<i64>)> = tx
+    let row: Option<(i64, Option<String>, Option<i64>)> = tx
         .query_row(
-            "SELECT account_id, revision, upload_message_id, upload_revision
-             FROM drafts WHERE id = ?1",
-            [draft_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            &format!(
+                "SELECT d.revision, d.upload_message_id, d.upload_revision
+                 FROM drafts d JOIN accounts a ON a.id = d.account_id
+                 WHERE d.id = ?1 AND d.account_id = ?2 AND {TO_UPLOAD} AND {DUE_AT} <= unixepoch()"
+            ),
+            [draft_id, account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((account_id, revision, earlier_id, earlier_revision)) = row else {
+    let Some((revision, earlier_id, earlier_revision)) = row else {
         return Ok(None);
     };
     let Some(account) = accounts::get_live_account(&tx, account_id)? else {
@@ -208,15 +236,11 @@ fn replace_copy(
     folder_id: i64,
     uid: Option<u32>,
 ) -> AppResult<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid)
-         SELECT remote_folder_id, imap_uid FROM drafts
-         WHERE id = ?1 AND remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL",
-        [draft_id],
-    )?;
+    queue_deletion(conn, draft_id)?;
     conn.execute(
         "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3,
                 synced_revision = upload_revision, upload_attempts = 0,
+                copy_message_id = upload_message_id,
                 upload_message_id = CASE WHEN ?3 IS NULL THEN upload_message_id END,
                 upload_revision = CASE WHEN ?3 IS NULL THEN upload_revision END
          WHERE id = ?1",
@@ -239,8 +263,9 @@ fn discard_found(
     )?;
     if known > 0 {
         conn.execute(
-            "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid) VALUES (?1, ?2)",
-            params![folder_id, uid],
+            "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid, message_id_header)
+             VALUES (?1, ?2, ?3)",
+            params![folder_id, uid, message_id],
         )?;
     }
     Ok(known > 0)
@@ -261,14 +286,12 @@ pub fn reset(
     conn: &mut Connection,
     folder_id: i64,
     uid_validity: Option<u32>,
-    open: &HashSet<i64>,
+    in_use: &Mutex<DraftUse>,
 ) -> AppResult<()> {
     for (uid, id) in local_uids(conn, folder_id)? {
-        let tx = immediate(conn)?;
-        if !remove_unchanged(&tx, id, uid, open)? {
-            detach(&tx, id, uid)?;
+        if !remove_unchanged(conn, id, uid, in_use)? {
+            detach(conn, id, uid)?;
         }
-        tx.commit()?;
     }
     sync_store::reset_folder(conn, folder_id, uid_validity)
 }
@@ -284,20 +307,26 @@ pub fn local_uids(conn: &Connection, folder_id: i64) -> AppResult<HashMap<u32, i
     Ok(uids)
 }
 
+/// Removes a draft here, unless it was changed or is in use.
 fn remove_unchanged(
-    conn: &Connection,
+    conn: &mut Connection,
     draft_id: i64,
     uid: u32,
-    open: &HashSet<i64>,
+    in_use: &Mutex<DraftUse>,
 ) -> AppResult<bool> {
-    if open.contains(&draft_id) {
+    let tx = immediate(conn)?;
+    // Held until the draft is gone. Drafts are marked as in use before they are loaded, so either
+    // this sees the mark or the draft can't be opened any more.
+    let in_use = in_use.lock().unwrap();
+    if in_use.contains(draft_id) {
         return Ok(false);
     }
-    let removed = conn.execute(
+    let removed = tx.execute(
         "DELETE FROM drafts
          WHERE id = ?1 AND imap_uid = ?2 AND synced_revision = revision AND send_attempted = 0",
         params![draft_id, uid],
     )?;
+    tx.commit()?;
     Ok(removed > 0)
 }
 
@@ -312,28 +341,29 @@ fn detach(conn: &Connection, draft_id: i64, uid: u32) -> AppResult<()> {
 }
 
 /// Handles drafts that were deleted or replaced on the server. Ones changed here since are kept
-/// and uploaded again. Returns `false` if some are open and have to be looked at again later:
+/// and uploaded again. Returns `false` if some are in use and have to be looked at again later:
 /// they are deleted when they are closed without changes.
 pub fn remove_gone(
     conn: &mut Connection,
     gone: &[(u32, i64)],
-    open: &HashSet<i64>,
+    in_use: &Mutex<DraftUse>,
 ) -> AppResult<bool> {
     let mut settled = true;
     for (uid, id) in gone {
+        if remove_unchanged(conn, *id, *uid, in_use)? {
+            continue;
+        }
         let tx = immediate(conn)?;
-        if !remove_unchanged(&tx, *id, *uid, open)? {
-            let changed = tx
-                .prepare(
-                    "SELECT 1 FROM drafts
-                     WHERE id = ?1 AND (synced_revision IS NOT revision OR send_attempted = 1)",
-                )?
-                .exists([id])?;
-            if changed {
-                detach(&tx, *id, *uid)?;
-            } else {
-                settled = false;
-            }
+        let changed = tx
+            .prepare(
+                "SELECT 1 FROM drafts
+                 WHERE id = ?1 AND (synced_revision IS NOT revision OR send_attempted = 1)",
+            )?
+            .exists([id])?;
+        if changed {
+            detach(&tx, *id, *uid)?;
+        } else {
+            settled = false;
         }
         tx.commit()?;
     }
@@ -395,9 +425,10 @@ pub fn import(
     let id = tx.last_insert_rowid();
     draft_files::insert(&tx, id, &parsed.files)?;
     tx.execute(
-        "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3, synced_revision = revision
+        "UPDATE drafts SET remote_folder_id = ?2, imap_uid = ?3, synced_revision = revision,
+                copy_message_id = ?4
          WHERE id = ?1",
-        params![id, folder_id, uid],
+        params![id, folder_id, uid, parsed.message_id],
     )?;
     tx.commit()?;
     Ok(true)
@@ -448,27 +479,32 @@ pub fn trash_for(conn: &Connection, folder_id: i64) -> AppResult<Option<FolderRe
     id.map(|id| pending::folder(conn, id)).transpose()
 }
 
-/// Queues drafts that were moved to the trash for deletion there.
-pub fn finish_trash(
-    conn: &mut Connection,
-    folder_id: i64,
-    uids: &[u32],
-    trash: &FolderRef,
-    trashed: &[u32],
-) -> AppResult<()> {
-    let tx = immediate(conn)?;
-    for uid in uids {
-        tx.execute(
-            "DELETE FROM pending_expunges WHERE folder_id = ?1 AND imap_uid = ?2",
-            params![folder_id, uid],
-        )?;
-    }
-    for uid in trashed {
-        tx.execute(
-            "INSERT OR IGNORE INTO pending_expunges (folder_id, imap_uid) VALUES (?1, ?2)",
-            params![trash.id, uid],
-        )?;
-    }
-    tx.commit()?;
+/// Message-IDs of the drafts queued for deletion in a folder, by UID.
+pub fn deleted_message_ids(conn: &Connection, folder_id: i64) -> AppResult<HashMap<u32, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT imap_uid, message_id_header FROM pending_expunges
+         WHERE folder_id = ?1 AND message_id_header IS NOT NULL",
+    )?;
+    let ids = stmt
+        .query_map([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+/// Remembers that a draft on the server can't be edited here. Its UID always means the same
+/// content, so it doesn't have to be looked at again.
+pub fn mark_unusable(conn: &Connection, folder_id: i64, uid: u32) -> AppResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO unusable_drafts (folder_id, imap_uid) VALUES (?1, ?2)",
+        params![folder_id, uid],
+    )?;
     Ok(())
+}
+
+pub fn unusable_uids(conn: &Connection, folder_id: i64) -> AppResult<HashSet<u32>> {
+    let mut stmt = conn.prepare("SELECT imap_uid FROM unusable_drafts WHERE folder_id = ?1")?;
+    let uids = stmt
+        .query_map([folder_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(uids)
 }

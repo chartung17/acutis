@@ -4,8 +4,9 @@
 //! round visits every folder, inbox first, and downloads only the newest missing messages.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
-use super::drafts;
+use super::drafts::{self, DraftUse};
 use super::folders::{plan_folders, plan_gmail_folders};
 use super::imap::{uid_set, FetchedMessage, ImapConnection};
 use super::mime::parse_message;
@@ -26,9 +27,9 @@ pub trait Progress: Send + Sync {
     fn mail_changed(&self, remaining: usize);
     /// Unread messages arrived since the last sync. They may not be in the inbox.
     fn mail_arrived(&self, _message_ids: Vec<i64>) {}
-    /// Drafts being edited or sent right now.
-    fn drafts_in_use(&self) -> HashSet<i64> {
-        HashSet::new()
+    /// Drafts being edited or sent, kept up to date.
+    fn drafts_in_use(&self) -> Arc<Mutex<DraftUse>> {
+        Arc::default()
     }
 }
 

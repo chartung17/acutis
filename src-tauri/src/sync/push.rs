@@ -1,6 +1,6 @@
 //! Sends local changes to the server: read and star flags, Gmail labels, moves, deletions and sent mail.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::imap::{uid_set, ImapConnection};
 use crate::db::pending::{self, FolderRef, PendingAppend, PendingChange};
@@ -69,48 +69,81 @@ async fn push_expunges(
             // The stored UIDs no longer mean anything. Syncing the folder starts it over.
             continue;
         }
-        let trash = if conn.caps.gmail {
+        // Without MOVE, drafts would only be copied to the trash.
+        let trash = if conn.caps.gmail && conn.caps.uid_move && mailbox.is_some() {
             let db = db.clone();
             blocking(move || draft_sync::trash_for(&*db.conn()?, folder_id)).await?
         } else {
             None
         };
+        if let Some(trash) = trash {
+            touched.insert(trash.id);
+            let deleted = delete_through_trash(conn, db, folder_id, &uids, &trash).await;
+            let deleted = unless_refused(deleted, "delete drafts")?.is_some();
+            finish_expunges(db, folder_id, uids, deleted).await?;
+            continue;
+        }
         for chunk in uids.chunks(UIDS_PER_COMMAND) {
-            if let (Some(trash), true) = (&trash, mailbox.is_some()) {
-                let moved = conn.uid_move(&uid_set(chunk), &trash.path).await;
-                if let Some(moved) = unless_refused(moved, "move drafts to the trash")? {
-                    let known = trash.uid_validity.is_some()
-                        && moved.uid_validity == trash.uid_validity;
-                    let trashed: Vec<u32> = if known {
-                        moved.uids.iter().map(|(_, to)| *to).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    touched.insert(trash.id);
-                    let (db, chunk, trash) = (db.clone(), chunk.to_vec(), trash.clone());
-                    blocking(move || {
-                        let conn = &mut *db.conn()?;
-                        draft_sync::finish_trash(conn, folder_id, &chunk, &trash, &trashed)
-                    })
-                    .await?;
-                    continue;
-                }
-            }
-            let deleted = trash.is_none()
-                && mailbox.is_some()
+            let deleted = mailbox.is_some()
                 && unless_refused(conn.uid_delete(&uid_set(chunk)).await, "delete messages")?
                     .is_some();
-            let (db, chunk) = (db.clone(), chunk.to_vec());
-            blocking(move || {
-                let mut conn = db.conn()?;
-                if deleted {
-                    pending::finish_expunges(&mut conn, folder_id, &chunk)
-                } else {
-                    pending::refuse_expunges(&mut conn, folder_id, &chunk)
-                }
-            })
-            .await?;
+            finish_expunges(db, folder_id, chunk.to_vec(), deleted).await?;
         }
+    }
+    Ok(())
+}
+
+async fn finish_expunges(
+    db: &Database,
+    folder_id: i64,
+    uids: Vec<u32>,
+    deleted: bool,
+) -> AppResult<()> {
+    let db = db.clone();
+    blocking(move || {
+        let mut conn = db.conn()?;
+        if deleted {
+            pending::finish_expunges(&mut conn, folder_id, &uids)
+        } else {
+            pending::refuse_expunges(&mut conn, folder_id, &uids)
+        }
+    })
+    .await
+}
+
+/// Moves drafts from the selected folder to the trash and deletes them there. This can be
+/// repeated after a failure: drafts already in the trash are found by Message-ID.
+async fn delete_through_trash(
+    conn: &mut ImapConnection,
+    db: &Database,
+    folder_id: i64,
+    uids: &[u32],
+    trash: &FolderRef,
+) -> AppResult<()> {
+    let message_ids = {
+        let db = db.clone();
+        blocking(move || draft_sync::deleted_message_ids(&*db.conn()?, folder_id)).await?
+    };
+    let mut moved = Vec::new();
+    for chunk in uids.chunks(UIDS_PER_COMMAND) {
+        moved.push(conn.uid_move(&uid_set(chunk), &trash.path).await?);
+    }
+    let uid_validity = conn.select(&trash.path).await?.uid_validity;
+    let new_uids: HashMap<u32, u32> = moved
+        .into_iter()
+        .filter(|m| m.uid_validity.is_some() && m.uid_validity == uid_validity)
+        .flat_map(|m| m.uids)
+        .collect();
+    let mut trashed = Vec::new();
+    for uid in uids {
+        if let Some(new_uid) = new_uids.get(uid) {
+            trashed.push(*new_uid);
+        } else if let Some(message_id) = message_ids.get(uid) {
+            trashed.extend(conn.find_message(message_id).await?);
+        }
+    }
+    for chunk in trashed.chunks(UIDS_PER_COMMAND) {
+        conn.uid_delete(&uid_set(chunk)).await?;
     }
     Ok(())
 }

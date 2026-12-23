@@ -49,8 +49,12 @@ struct State {
     downloads: usize,
     /// Subject of a message whose content the server can't deliver.
     corrupt: Option<String>,
+    /// Subject of a message that claims to be huge.
+    huge: Option<String>,
     /// Set to refuse all changes.
     read_only: bool,
+    /// Set to not report the new UIDs of moved messages.
+    hides_new_uids: bool,
 }
 
 impl State {
@@ -174,6 +178,9 @@ impl State {
                                 to.push(m.uid.to_string());
                             }
                         }
+                        if self.hides_new_uids {
+                            return ok(String::new());
+                        }
                         ok(format!("* OK [COPYUID 7 {} {}] moved\r\n", from.join(","), to.join(",")))
                     }
                     "EXPUNGE" => {
@@ -206,9 +213,12 @@ impl State {
                 .iter()
                 .map(|l| format!("\"{}\"", l.replace('\\', "\\\\")))
                 .collect();
+            let is_huge = self.huge.as_ref()
+                .is_some_and(|s| m.raw.contains(&format!("Subject: {s}\r\n")));
+            let size = if is_huge { 100_000_000 } else { m.raw.len() };
             out.push_str(&format!(
                 "* {} FETCH (X-GM-THRID {} X-GM-LABELS ({}) UID {} FLAGS ({}) MODSEQ ({}) RFC822.SIZE {}",
-                n + 1, m.thread, labels.join(" "), m.uid, flags.join(" "), m.modseq, m.raw.len()
+                n + 1, m.thread, labels.join(" "), m.uid, flags.join(" "), m.modseq, size
             ));
             if items.contains("BODY.PEEK[]") {
                 let corrupt = self.corrupt.as_ref();
@@ -1243,4 +1253,47 @@ async fn replaced_drafts_do_not_pile_up_in_gmail() {
     sync(&mut conn, &env).await;
     assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
     assert_eq!((env.drafts().as_str(), env.shown("Trash").as_str()), ("", ""));
+
+    // The new UID isn't reported.
+    server.state.lock().unwrap().hides_new_uids = true;
+    let id = env.write_draft("plan", "one");
+    sync(&mut conn, &env).await;
+    env.write_draft("plan", "two");
+    sync(&mut conn, &env).await;
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("plan", ""));
+    // The connection broke after an earlier attempt had moved it.
+    env.discard_draft(id);
+    server.state.lock().unwrap().find("plan").folder = TRASH.to_string();
+    sync(&mut conn, &env).await;
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
+}
+
+#[tokio::test]
+async fn drafts_that_cannot_be_downloaded_do_not_hold_up_others() {
+    let server = FakeGmail::start().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    sync(&mut conn, &env).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        for subject in ["oldest", "old", "broken", "large"] {
+            state.deliver(subject, 1, &["\\Draft"], &["\\Draft"]);
+            state.find(subject).folder = DRAFTS.to_string();
+        }
+        state.corrupt = Some("broken".to_string());
+        state.huge = Some("large".to_string());
+    }
+    // Two at a time. The large one counts only once, the broken one never.
+    for (expected, more) in [("old", true), ("old,oldest", false), ("old,oldest", false)] {
+        let pulled = drafts::pull(&mut conn, &env.db, env.account_id, 2, Arc::default())
+            .await
+            .unwrap();
+        let drafts = queries::list_drafts(&env.db.conn().unwrap(), None).unwrap();
+        assert_eq!(sorted(drafts.into_iter().map(|d| d.subject)), expected);
+        assert_eq!(pulled.more, more);
+    }
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM unusable_drafts"), "1");
+    server.state.lock().unwrap().corrupt = None;
+    sync(&mut conn, &env).await;
+    assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "3");
 }

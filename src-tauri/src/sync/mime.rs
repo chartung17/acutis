@@ -163,16 +163,33 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
 }
 
 /// Whether HTML has more than the plain paragraphs and line breaks that some apps always use.
+/// Styles that don't change how text looks, such as line breaking rules, are ignored.
 fn has_formatting(html: &str) -> bool {
     const TAGS: &[&str] = &[
         "a", "b", "strong", "i", "em", "u", "s", "strike", "font", "img", "table", "ul", "ol", "h1",
-        "h2", "h3", "h4", "pre", "code", "hr",
+        "h2", "h3", "h4", "h5", "h6", "pre", "code", "hr", "blockquote", "center", "big", "small",
+        "sub", "sup", "del", "ins", "mark", "tt",
+    ];
+    const STYLES: &[&str] = &[
+        "font", "color", "background", "text-decoration", "text-align", "text-indent",
+        "margin-left", "padding-left", "border",
     ];
     html.split('<').skip(1).any(|rest| {
         let end = rest
             .find(|c: char| !c.is_ascii_alphanumeric())
             .unwrap_or(rest.len());
-        TAGS.iter().any(|tag| rest[..end].eq_ignore_ascii_case(tag))
+        let name = rest[..end].to_ascii_lowercase();
+        // A style sheet is the text after its tag.
+        let details = if name == "style" {
+            &rest[end..]
+        } else {
+            rest[end..].split('>').next().unwrap_or_default()
+        }
+        .to_ascii_lowercase();
+        let is_styled = name == "style" || details.contains("style=");
+        TAGS.contains(&name.as_str())
+            || is_styled && STYLES.iter().any(|style| details.contains(style))
+            || !name.is_empty() && (details.contains(" align=") || details.contains("bgcolor="))
     })
 }
 
@@ -414,7 +431,15 @@ mod tests {
         let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
         assert!(!plain.loses_formatting);
         assert!(plain.body_text.contains("hello") && plain.body_text.contains("there"));
-        assert!(html("<div>an <B>important</B> word</div>").loses_formatting);
+        assert!(!html("<body style=\"line-break: after-white-space;\">hi</body>").loses_formatting);
+        for formatted in [
+            "<div>an <B>important</B> word</div>",
+            "<div STYLE=\"font-weight:bold\">important</div>",
+            "<style>p { color: red }</style><p>important</p>",
+            "<p align=\"center\">hello</p>",
+        ] {
+            assert!(html(formatted).loses_formatting, "{formatted}");
+        }
     }
 
     #[test]
