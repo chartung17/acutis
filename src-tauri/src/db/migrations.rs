@@ -1,0 +1,104 @@
+//! Versioned schema upgrades, tracked with `PRAGMA user_version`.
+//!
+//! `schema.sql` is the frozen Phase 1 baseline and always runs first. Every later change is an
+//! entry in `MIGRATIONS`; released entries must never be edited, only appended to.
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::error::{AppError, AppResult};
+
+const MIGRATIONS: &[&str] = &[
+    // 1: live IMAP sync
+    "
+    ALTER TABLE accounts ADD COLUMN username TEXT NOT NULL DEFAULT '';
+    ALTER TABLE accounts ADD COLUMN imap_security TEXT NOT NULL DEFAULT 'tls';
+    ALTER TABLE accounts ADD COLUMN smtp_security TEXT NOT NULL DEFAULT 'starttls';
+    ALTER TABLE accounts ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+    -- Phase 1 could only create seeded accounts, so every existing one is demo data.
+    UPDATE accounts SET is_demo = 1;
+
+    -- 0 = placeholder for a folder that does not exist on the server yet.
+    ALTER TABLE folders ADD COLUMN exists_remote INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE folders ADD COLUMN remote_exists_count INTEGER;
+
+    -- `folder_id` is where the message is shown; `remote_folder_id` + `imap_uid` say where it
+    -- lives on the server. Demo messages have no remote folder.
+    ALTER TABLE messages ADD COLUMN remote_folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE;
+    -- 1 = only the first part of a large message has been downloaded.
+    ALTER TABLE messages ADD COLUMN is_partial INTEGER NOT NULL DEFAULT 0;
+    CREATE UNIQUE INDEX idx_messages_remote_uid
+        ON messages(remote_folder_id, imap_uid)
+        WHERE remote_folder_id IS NOT NULL AND imap_uid IS NOT NULL;
+
+    -- Finds replies that were downloaded before the message they answer.
+    CREATE INDEX idx_messages_in_reply_to ON messages(account_id, in_reply_to)
+        WHERE in_reply_to IS NOT NULL;
+
+    ALTER TABLE attachments ADD COLUMN part_index INTEGER;
+
+    -- Message ids are never reused, so an open tab can't end up pointing at a different message.
+    CREATE TABLE message_id_seq (last_id INTEGER NOT NULL);
+    INSERT INTO message_id_seq SELECT COALESCE(MAX(id), 0) FROM messages;
+
+    -- Ids whose documents must still be purged from Tantivy.
+    CREATE TABLE index_deletions (message_id INTEGER PRIMARY KEY);
+    CREATE TRIGGER messages_queue_index_deletion AFTER DELETE ON messages
+    BEGIN
+        INSERT OR IGNORE INTO index_deletions(message_id) VALUES (OLD.id);
+    END;
+    ",
+];
+
+pub fn run(conn: &mut Connection) -> AppResult<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let current = usize::try_from(current).unwrap_or(0);
+    if current > MIGRATIONS.len() {
+        return Err(AppError::InvalidInput(
+            "This mail database was created by a newer version of Acutis Mail".to_string(),
+        ));
+    }
+    for sql in &MIGRATIONS[current..] {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", MIGRATIONS.len() as i64)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_a_phase_1_database_and_is_idempotent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("schema.sql")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, email, created_at, updated_at) VALUES (1, 'a@example.com', 0, 0);
+             INSERT INTO folders (id, account_id, name, imap_path, role) VALUES (1, 1, 'Inbox', 'INBOX', 'inbox');
+             INSERT INTO messages (id, account_id, folder_id, imap_uid, thread_id, from_addr, date, created_at)
+             VALUES (41, 1, 1, 7, 't', 'b@example.com', 0, 0);",
+        )
+        .unwrap();
+
+        run(&mut conn).unwrap();
+        run(&mut conn).unwrap();
+
+        let demo: i64 = conn
+            .query_row("SELECT is_demo FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(demo, 1);
+        let seq: i64 = conn
+            .query_row("SELECT last_id FROM message_id_seq", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 41);
+    }
+
+    #[test]
+    fn refuses_a_database_from_a_newer_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "user_version", 9999).unwrap();
+        assert!(run(&mut conn).is_err());
+    }
+}

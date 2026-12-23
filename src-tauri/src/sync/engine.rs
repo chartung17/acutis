@@ -1,0 +1,306 @@
+//! Makes local folders match the server.
+//!
+//! Work is done in bounded slices so a large first download never delays new inbox mail: each
+//! round visits every folder, inbox first, and downloads only the newest missing messages.
+
+use std::collections::HashSet;
+
+use super::folders::plan_folders;
+use super::imap::{uid_set, FetchedMessage, ImapConnection};
+use super::mime::parse_message;
+use crate::db::sync_store::{self, IncomingMessage, SyncFolder};
+use crate::db::Database;
+use crate::error::{blocking, AppError, AppResult};
+
+/// Messages larger than this are stored from their first part and completed when opened.
+const PARTIAL_THRESHOLD: u32 = 512 * 1024;
+const BATCH_MESSAGES: usize = 50;
+const BATCH_BYTES: u64 = 4 * 1024 * 1024;
+const SIZE_CHUNK: usize = 500;
+
+/// Receives progress: called after each change to local mail.
+pub trait Progress: Send + Sync {
+    /// `remaining` is how many messages are still to be downloaded in this folder.
+    fn mail_changed(&self, remaining: usize);
+}
+
+/// Refreshes the folder list from the server.
+pub async fn sync_folder_list(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+) -> AppResult<()> {
+    let mailboxes = conn.list_mailboxes().await?;
+    // Every server has an inbox. Without one the listing is broken, and acting on it would
+    // delete local folders.
+    if !mailboxes
+        .iter()
+        .any(|m| m.path.eq_ignore_ascii_case("INBOX"))
+    {
+        return Err(AppError::Protocol(
+            "the server did not list an inbox".to_string(),
+        ));
+    }
+    let plans = plan_folders(&mailboxes);
+    let db = db.clone();
+    blocking(move || {
+        let mut conn = db.conn()?;
+        sync_store::reconcile_folders(&mut conn, account_id, &plans)
+    })
+    .await
+}
+
+/// Syncs every folder, downloading at most `budget` new messages from each.
+/// Returns `true` if there is more to download.
+pub async fn sync_round(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<bool> {
+    let folders = {
+        let db = db.clone();
+        blocking(move || sync_store::syncable_folders(&*db.conn()?, account_id)).await?
+    };
+    let mut more = false;
+    for folder in folders {
+        match sync_folder(conn, db, account_id, &folder, budget, progress).await {
+            Ok(folder_has_more) => more |= folder_has_more,
+            // One broken or forbidden folder must not block the others.
+            Err(AppError::Protocol(e)) if folder.role != "inbox" => {
+                tracing::warn!(folder_id = folder.id, error = %e, "skipping folder");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(more)
+}
+
+async fn sync_folder(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    folder: &SyncFolder,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<bool> {
+    let folder_id = folder.id;
+    let mailbox = conn.select(&folder.path).await?;
+    let mut complete_state = folder.remote_exists.zip(Some(folder.last_uid));
+    let mut known_modseq = folder.highest_modseq;
+
+    if mailbox.uid_validity != folder.uid_validity {
+        let db = db.clone();
+        let uid_validity = mailbox.uid_validity;
+        blocking(move || sync_store::reset_folder(&mut *db.conn()?, folder_id, uid_validity))
+            .await?;
+        complete_state = None;
+        known_modseq = None;
+        if folder.uid_validity.is_some() {
+            progress.mail_changed(0);
+        }
+    }
+
+    let last_uid = mailbox.uid_next.map_or(0, |n| n.saturating_sub(1));
+    // Without CONDSTORE there is no cheap way to know whether flags changed.
+    let unchanged = complete_state == Some((mailbox.exists, last_uid))
+        && mailbox.uid_next.is_some()
+        && mailbox.highest_modseq.is_some()
+        && mailbox.highest_modseq == known_modseq;
+    if unchanged {
+        return Ok(false);
+    }
+
+    let remote: HashSet<u32> = if mailbox.exists == 0 {
+        HashSet::new()
+    } else {
+        conn.live_uids().await?.into_iter().collect()
+    };
+    let local = {
+        let db = db.clone();
+        blocking(move || sync_store::local_uids(&*db.conn()?, folder_id)).await?
+    };
+
+    let gone: Vec<u32> = local.difference(&remote).copied().collect();
+    if !gone.is_empty() {
+        let db = db.clone();
+        blocking(move || sync_store::delete_uids(&mut *db.conn()?, folder_id, &gone)).await?;
+        progress.mail_changed(0);
+    }
+
+    // Newest first, so recent mail is usable long before a big mailbox finishes.
+    let mut missing: Vec<u32> = remote.difference(&local).copied().collect();
+    missing.sort_unstable_by(|a, b| b.cmp(a));
+    let total_missing = missing.len();
+    missing.truncate(budget);
+    let mut remaining = total_missing;
+    let mut failed = 0;
+    for chunk in missing.chunks(SIZE_CHUNK) {
+        failed += download(conn, db, account_id, folder_id, chunk, &mut remaining, progress).await?;
+    }
+    if total_missing > budget {
+        return Ok(true);
+    }
+
+    // New messages arrived with their flags, so only previously known ones can be stale.
+    if !local.is_empty() {
+        let query = match (conn.caps.condstore, known_modseq) {
+            (true, Some(modseq)) => format!("(UID FLAGS) (CHANGEDSINCE {modseq})"),
+            _ => "(UID FLAGS)".to_string(),
+        };
+        let updates: Vec<_> = conn
+            .uid_fetch("1:*", &query)
+            .await?
+            .into_iter()
+            .filter_map(|m| m.flags.map(|f| (m.uid, f)))
+            .collect();
+        let db = db.clone();
+        let changed =
+            blocking(move || sync_store::apply_flags(&mut *db.conn()?, folder_id, &updates))
+                .await?;
+        if changed > 0 {
+            progress.mail_changed(0);
+        }
+    }
+
+    // Saved only now: an interrupted sync resumes by comparing UIDs again. Values are from
+    // SELECT, so anything that changed since is picked up next time.
+    let db = db.clone();
+    let modseq = mailbox.highest_modseq;
+    // Without the count the folder never looks unchanged, so failed messages are tried again.
+    let exists = (failed == 0).then_some(mailbox.exists);
+    blocking(move || {
+        sync_store::save_folder_state(&*db.conn()?, folder_id, modseq, last_uid, exists)
+    })
+    .await?;
+    Ok(false)
+}
+
+/// Downloads `uids` (newest first), counting down `remaining`. Returns how many the server failed
+/// to deliver.
+async fn download(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    folder_id: i64,
+    uids: &[u32],
+    remaining: &mut usize,
+    progress: &dyn Progress,
+) -> AppResult<usize> {
+    // Servers may add unrequested flag updates, which have no size.
+    let mut sized: Vec<(u32, u32)> = conn
+        .uid_fetch(&uid_set(uids), "(UID RFC822.SIZE)")
+        .await?
+        .into_iter()
+        .filter_map(|m| Some((m.uid, m.size?)))
+        .filter(|(uid, _)| uids.contains(uid))
+        .collect();
+    sized.sort_unstable_by(|a, b| b.cmp(a));
+    sized.dedup_by_key(|(uid, _)| *uid);
+    let mut delivered = 0;
+
+    for (batch, partial) in batches(&sized) {
+        let fetched = fetch_batch(conn, &batch, partial).await?;
+        delivered += fetched.iter().filter(|m| m.body.is_some()).count();
+        let db = db.clone();
+        let stored = blocking(move || {
+            let messages: Vec<IncomingMessage> = fetched
+                .into_iter()
+                .filter_map(|m| to_incoming(m, partial))
+                .collect();
+            sync_store::insert_messages(&mut *db.conn()?, account_id, folder_id, &messages)
+        })
+        .await?;
+        *remaining = remaining.saturating_sub(batch.len());
+        if stored > 0 {
+            progress.mail_changed(*remaining);
+        }
+    }
+    Ok(uids.len().saturating_sub(delivered))
+}
+
+/// Groups messages into fetches bounded by count and bytes. The flag marks partial downloads.
+fn batches(sized: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
+    let mut out: Vec<(Vec<u32>, bool)> = Vec::new();
+    let mut bytes = 0u64;
+    for (uid, size) in sized {
+        let partial = *size > PARTIAL_THRESHOLD;
+        let cost = u64::from((*size).min(PARTIAL_THRESHOLD));
+        match out.last_mut() {
+            Some((batch, p))
+                if *p == partial && batch.len() < BATCH_MESSAGES && bytes + cost <= BATCH_BYTES =>
+            {
+                batch.push(*uid);
+                bytes += cost;
+            }
+            _ => {
+                out.push((vec![*uid], partial));
+                bytes = cost;
+            }
+        }
+    }
+    out
+}
+
+async fn fetch_batch(
+    conn: &mut ImapConnection,
+    uids: &[u32],
+    partial: bool,
+) -> AppResult<Vec<FetchedMessage>> {
+    let body = if partial {
+        format!("BODY.PEEK[]<0.{PARTIAL_THRESHOLD}>")
+    } else {
+        "BODY.PEEK[]".to_string()
+    };
+    let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE {body})");
+    match conn.uid_fetch(&uid_set(uids), &items).await {
+        // The server refused the batch, usually over one corrupt message: isolate it.
+        Err(AppError::Protocol(_)) => {
+            let mut out = Vec::new();
+            for uid in uids {
+                match conn.uid_fetch(&uid.to_string(), &items).await {
+                    Ok(messages) => out.extend(messages),
+                    Err(AppError::Protocol(e)) => {
+                        tracing::warn!(uid, error = %e, "the server can't return this message");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(out)
+        }
+        other => other,
+    }
+}
+
+fn to_incoming(m: FetchedMessage, partial: bool) -> Option<IncomingMessage> {
+    let body = m.body?;
+    Some(IncomingMessage {
+        uid: m.uid,
+        flags: m.flags.unwrap_or_default(),
+        size_bytes: i64::from(m.size.unwrap_or(body.len() as u32)),
+        is_partial: partial,
+        parsed: parse_message(&body, m.internal_date),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batches_are_bounded_and_separate_large_messages() {
+        let mut sized: Vec<(u32, u32)> = (1..=120).map(|u| (u, 1000)).collect();
+        sized.push((121, 30_000_000));
+        sized.push((122, 500));
+        let result = batches(&sized);
+        assert!(result.iter().all(|(b, _)| b.len() <= BATCH_MESSAGES));
+        assert_eq!(result.iter().map(|(b, _)| b.len()).sum::<usize>(), 122);
+        let partial: Vec<_> = result.iter().filter(|(_, p)| *p).collect();
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].0, [121]);
+
+        let heavy: Vec<(u32, u32)> = (1..=20).map(|u| (u, 500 * 1024)).collect();
+        assert!(batches(&heavy).iter().all(|(b, _)| b.len() <= 8));
+    }
+}

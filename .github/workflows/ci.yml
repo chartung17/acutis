@@ -38,7 +38,8 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            libssl-dev
+            libssl-dev \
+            dovecot-imapd
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -47,6 +48,9 @@ jobs:
           workspaces: src-tauri
       - name: Run cargo test
         working-directory: src-tauri
+        env:
+          # Dovecot backs the IMAP integration tests; fail rather than skip them on Linux.
+          ACUTIS_REQUIRE_DOVECOT: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test -- --nocapture
       - name: Run cargo clippy
         working-directory: src-tauri

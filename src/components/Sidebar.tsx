@@ -4,17 +4,28 @@ import {
   FileEdit,
   Inbox,
   Mail,
+  Plus,
   Send,
+  Settings,
   Star,
   Trash2,
 } from "lucide-react";
-import type { Account, ActiveMailbox, Folder } from "../types/mail";
+import type {
+  Account,
+  AccountSyncStatus,
+  ActiveMailbox,
+  Folder,
+} from "../types/mail";
 
 interface SidebarProps {
   accounts: Account[];
   folders: Folder[];
   activeMailbox: ActiveMailbox;
+  syncStatuses: Record<number, AccountSyncStatus>;
   onSelectMailbox: (mailbox: ActiveMailbox) => void;
+  onAddAccount: () => void;
+  onManageAccount: (accountId: number) => void;
+  onRemoveDemoData: () => void;
   onSeedMessages: (count: number) => void;
   isSeeding: boolean;
 }
@@ -36,11 +47,40 @@ function folderIcon(role: string) {
   }
 }
 
+const SYNC_LABELS: Record<
+  AccountSyncStatus["state"],
+  { text: string; dot: string }
+> = {
+  connecting: { text: "Connecting", dot: "bg-slate-400" },
+  syncing: { text: "Syncing", dot: "bg-blue-500 animate-pulse" },
+  idle: { text: "Up to date", dot: "bg-emerald-500" },
+  offline: { text: "Offline, retrying", dot: "bg-amber-500" },
+  authError: { text: "Sign-in needed", dot: "bg-red-500" },
+};
+
+function SyncDot({ status }: { status: AccountSyncStatus | undefined }) {
+  if (!status) return null;
+  const { text, dot } = SYNC_LABELS[status.state];
+  const label = status.message ? `${text}: ${status.message}` : text;
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      title={label}
+      className={`h-1.5 w-1.5 shrink-0 rounded-full ${dot}`}
+    />
+  );
+}
+
 export function Sidebar({
   accounts,
   folders,
   activeMailbox,
+  syncStatuses,
   onSelectMailbox,
+  onAddAccount,
+  onManageAccount,
+  onRemoveDemoData,
   onSeedMessages,
   isSeeding,
 }: SidebarProps) {
@@ -139,10 +179,26 @@ export function Sidebar({
           return (
             <div key={account.id}>
               <div
-                className="mb-1 flex items-center justify-between px-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500"
+                className="mb-1 flex items-center gap-1.5 px-2 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500"
                 title={account.email}
               >
-                <span className="truncate">{account.email}</span>
+                <span className="flex-1 truncate">{account.email}</span>
+                {account.isDemo ? (
+                  <span className="font-medium normal-case">demo</span>
+                ) : (
+                  <>
+                    <SyncDot status={syncStatuses[account.id]} />
+                    <button
+                      type="button"
+                      aria-label={`Manage ${account.email}`}
+                      title="Manage account"
+                      onClick={() => onManageAccount(account.id)}
+                      className="rounded p-0.5 hover:bg-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Settings className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
               </div>
               <nav className="space-y-0.5">
                 {accFolders.map((folder) => {
@@ -182,9 +238,19 @@ export function Sidebar({
             </div>
           );
         })}
+
+        <button
+          type="button"
+          onClick={onAddAccount}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-slate-600 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800/70"
+        >
+          <Plus className="h-3.5 w-3.5 shrink-0" />
+          <span>Add account</span>
+        </button>
       </div>
 
-      {/* Phase 1 Benchmark / Seed Controls */}
+      {/* Benchmark controls only make sense while sample data is loaded */}
+      {accounts.some((a) => a.isDemo) && (
       <div className="border-t border-slate-200 p-2.5 dark:border-slate-800">
         <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500">
           <Database className="h-3 w-3" />
@@ -203,7 +269,16 @@ export function Sidebar({
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          disabled={isSeeding}
+          onClick={onRemoveDemoData}
+          className="mt-1.5 w-full rounded px-1.5 py-1 text-[11px] text-slate-500 hover:bg-slate-200/60 disabled:opacity-50 dark:text-slate-400 dark:hover:bg-slate-800"
+        >
+          Remove sample data
+        </button>
       </div>
+      )}
     </aside>
   );
 }

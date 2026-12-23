@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
+  AttachmentInfo,
   Account,
+  AccountSyncStatus,
   AddressSuggestion,
   Draft,
   DraftInput,
@@ -9,7 +12,9 @@ import type {
   MessageDetail,
   MessageListPage,
   MessageListQuery,
+  NewAccount,
   SearchQueryRequest,
+  ServerSettings,
 } from "../types/mail";
 
 export const api = {
@@ -74,4 +79,40 @@ export const api = {
 
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
+
+  suggestServerSettings: (email: string) =>
+    invoke<ServerSettings | null>("suggest_server_settings", { email }),
+
+  addAccount: (account: NewAccount) =>
+    invoke<number>("add_account", { account }),
+
+  updateAccountPassword: (accountId: number, password: string) =>
+    invoke<void>("update_account_password", { accountId, password }),
+
+  removeAccount: (accountId: number) =>
+    invoke<void>("remove_account", { accountId }),
+
+  removeDemoData: () => invoke<number>("remove_demo_data"),
+
+  syncNow: (accountId: number | null = null) =>
+    invoke<void>("sync_now", { accountId }),
+
+  getSyncStatuses: () => invoke<AccountSyncStatus[]>("get_sync_statuses"),
+
+  loadFullMessage: (messageId: number) =>
+    invoke<MessageDetail>("load_full_message", { messageId }),
+
+  /** Asks first if the file is risky. Resolves to its path, or null if the user declined. */
+  saveAttachment: (att: AttachmentInfo) =>
+    invoke<string | null>("save_attachment", {
+      messageId: att.messageId,
+      attachmentId: att.id,
+      filename: att.filename,
+    }),
+
+  onSyncStatus: (handler: (status: AccountSyncStatus) => void) =>
+    listen<AccountSyncStatus>("sync-status", (e) => handler(e.payload)),
+
+  onMailChanged: (handler: (accountId: number) => void) =>
+    listen<number>("mail-changed", (e) => handler(e.payload)),
 };

@@ -17,6 +17,47 @@ struct PendingRow {
     from: String,
     to: String,
     body: String,
+    is_partial: bool,
+}
+
+/// Purges documents of messages that no longer exist, so deleted mail leaves the disk.
+/// Runs on the same task as indexing: a queued id is always gone from SQLite and, because ids
+/// are never reused, can't belong to a newer message.
+pub fn purge_deleted(db: &Database, search: &SearchEngine) -> AppResult<usize> {
+    let ids: Vec<i64> = {
+        let conn = db.conn()?;
+        let mut stmt = conn.prepare_cached("SELECT message_id FROM index_deletions")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        ids
+    };
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    {
+        let mut writer = search
+            .writer
+            .lock()
+            .expect("Tantivy IndexWriter mutex poisoned");
+        for id in &ids {
+            writer.delete_term(Term::from_field_u64(search.fields.message_id, *id as u64));
+        }
+        writer.commit()?;
+    }
+    search.reader.reload()?;
+
+    // Forget the queue entries only after Tantivy committed, as with `needs_index`.
+    let mut conn = db.conn()?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached("DELETE FROM index_deletions WHERE message_id = ?1")?;
+        for id in &ids {
+            stmt.execute([id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(ids.len())
 }
 
 /// Indexes up to `batch_size` rows where `needs_index = 1` into Tantivy, commits,
@@ -33,7 +74,7 @@ pub fn index_pending_batch(
         let mut stmt = conn.prepare_cached(
             "SELECT id, account_id, date, subject,
                     TRIM(from_name || ' ' || from_addr) AS from_full,
-                    to_addrs, body_text
+                    to_addrs, body_text, is_partial
              FROM messages
              WHERE needs_index = 1
              ORDER BY id ASC
@@ -49,6 +90,7 @@ pub fn index_pending_batch(
                     from: r.get(4)?,
                     to: r.get(5)?,
                     body: r.get(6)?,
+                    is_partial: r.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -93,9 +135,12 @@ pub fn index_pending_batch(
         let tx = conn.transaction()?;
         {
             let mut stmt =
-                tx.prepare_cached("UPDATE messages SET needs_index = 0 WHERE id = ?1")?;
+                // A message completed since it was read has a longer body still to be indexed.
+                tx.prepare_cached(
+                    "UPDATE messages SET needs_index = 0 WHERE id = ?1 AND is_partial = ?2",
+                )?;
             for row in &rows {
-                stmt.execute([row.id])?;
+                stmt.execute(rusqlite::params![row.id, row.is_partial])?;
             }
         }
         tx.commit()?;
@@ -125,6 +170,7 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
             let search_clone = search.clone();
 
             let res = tauri::async_runtime::spawn_blocking(move || {
+                purge_deleted(&db_clone, &search_clone)?;
                 index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
             })
             .await;

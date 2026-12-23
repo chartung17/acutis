@@ -1,6 +1,6 @@
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::error::AppResult;
 
@@ -85,7 +85,7 @@ pub struct SeedAccountFolders {
 
 /// Ensures the default demo accounts and folders exist.
 pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccountFolders>> {
-    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
+    let existing: i64 = conn.query_row("SELECT COUNT(*) FROM accounts WHERE is_demo = 1", [], |r| r.get(0))?;
     let now = chrono::Utc::now().timestamp();
 
     if existing == 0 {
@@ -116,13 +116,18 @@ pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccou
         for (email, name, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type) in
             accounts_def
         {
-            tx.execute(
+            let added = tx.execute(
                 "INSERT INTO accounts (
                     email, display_name, provider, imap_host, imap_port,
-                    smtp_host, smtp_port, auth_type, is_enabled, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+                    smtp_host, smtp_port, auth_type, is_enabled, is_demo, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1, ?9, ?9)
+                 ON CONFLICT(email) DO NOTHING",
                 params![email, name, provider, imap_host, imap_port, smtp_host, smtp_port, auth_type, now],
             )?;
+            if added == 0 {
+                // The user has a real account with this address.
+                continue;
+            }
             let account_id = tx.last_insert_rowid();
 
             let folders_def = [
@@ -148,7 +153,7 @@ pub fn ensure_default_accounts(conn: &mut Connection) -> AppResult<Vec<SeedAccou
         tx.commit()?;
     }
 
-    let mut stmt = conn.prepare("SELECT id, email FROM accounts ORDER BY id ASC")?;
+    let mut stmt = conn.prepare("SELECT id, email FROM accounts WHERE is_demo = 1 ORDER BY id ASC")?;
     let accounts: Vec<(i64, String)> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -183,24 +188,29 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
         return Ok(0);
     }
 
-    let existing_max: i64 =
-        conn.query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |r| r.get(0))?;
+    // Taken before reading the last id, so a sync can't use the same ids meanwhile.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Ids of deleted messages may still be queued for removal from the search index.
+    let existing_max: i64 = tx.query_row(
+        "SELECT MAX((SELECT COALESCE(MAX(id), 0) FROM messages), last_id) FROM message_id_seq",
+        [],
+        |r| r.get(0),
+    )?;
     let now = chrono::Utc::now().timestamp();
     let mut rng = StdRng::seed_from_u64(42 + existing_max as u64);
 
-    let tx = conn.transaction()?;
     {
         let mut insert_msg = tx.prepare_cached(
             "INSERT INTO messages (
                 account_id, folder_id, imap_uid, message_id_header, in_reply_to, references_header,
                 thread_id, from_name, from_addr, to_addrs, cc_addrs, subject, snippet,
                 body_text, body_html, date, size_bytes, is_read, is_starred, is_deleted,
-                has_attachments, needs_index, created_at
+                has_attachments, needs_index, created_at, id
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9, ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17, ?18, ?19, 0,
-                ?20, 1, ?21
+                ?20, 1, ?21, ?22
              )",
         )?;
 
@@ -336,10 +346,11 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
                     if is_read { 1i64 } else { 0i64 },
                     if is_starred { 1i64 } else { 0i64 },
                     if has_attachments { 1i64 } else { 0i64 },
-                    now
+                    now,
+                    seq
                 ])?;
 
-                let inserted_id = tx.last_insert_rowid();
+                let inserted_id = seq;
                 if has_attachments {
                     let (fname, ctype, fsize) = ATTACHMENTS[rng.gen_range(0..ATTACHMENTS.len())];
                     insert_att.execute(params![inserted_id, fname, ctype, fsize])?;
@@ -351,6 +362,10 @@ pub fn seed_messages(conn: &mut Connection, count: usize) -> AppResult<usize> {
             }
         }
     }
+    tx.execute(
+        "UPDATE message_id_seq SET last_id = MAX(last_id, (SELECT COALESCE(MAX(id), 0) FROM messages))",
+        [],
+    )?;
     tx.commit()?;
     Ok(count)
 }

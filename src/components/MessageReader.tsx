@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -38,10 +38,13 @@ interface MessageReaderProps {
   themeOverride: TabThemeOverride;
   onChangeThemeOverride: (override: TabThemeOverride) => void;
   onReply: (msg: MessageDetail, mode: "reply" | "reply_all" | "forward") => void;
-  onToggleRead: (msg: MessageDetail) => void;
-  onToggleStar: (msg: MessageDetail) => void;
+  /** Flag changes are saved when these settle. */
+  onToggleRead: (msg: MessageDetail) => void | Promise<void>;
+  onToggleStar: (msg: MessageDetail) => void | Promise<void>;
   onArchive: (msgId: number) => void;
   onDelete: (msgId: number, folderId: number) => void;
+  /** Changes whenever synced mail may have changed. */
+  refreshKey?: number;
 }
 
 function EmailBodyFrame({
@@ -56,14 +59,6 @@ function EmailBodyFrame({
     useState<ExtractedLink | null>(null);
   const [hoveredHref, setHoveredHref] = useState<string | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
-
-  // Reset image permission & warnings when switching messages
-  useEffect(() => {
-    setAllowImages(false);
-    setPendingSpoofedLink(null);
-    setHoveredHref(null);
-    setLinkError(null);
-  }, [msg.id]);
 
   const sanitized = useMemo(() => {
     if (!msg.bodyHtml) return null;
@@ -241,6 +236,11 @@ function EmailBodyFrame({
   );
 }
 
+/** New content for a message on screen, keeping flags the user may just have changed. */
+function withContentOf(current: MessageDetail, next: MessageDetail) {
+  return { ...next, isRead: current.isRead, isStarred: current.isStarred };
+}
+
 export function MessageReader({
   messageId,
   accountId,
@@ -254,18 +254,96 @@ export function MessageReader({
   onToggleStar,
   onArchive,
   onDelete,
+  refreshKey = 0,
 }: MessageReaderProps) {
   const [messages, setMessages] = useState<MessageDetail[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [warningAttachment, setWarningAttachment] =
-    useState<AttachmentInfo | null>(null);
+
+  const [completingIds, setCompletingIds] = useState<Set<number>>(new Set());
+  const [notice, setNotice] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
+
+  const saveAttachment = async (att: AttachmentInfo) => {
+    setNotice({ text: `Saving ${att.filename}...`, isError: false });
+    try {
+      const path = await api.saveAttachment(att);
+      setNotice(path === null ? null : { text: `Saved to ${path}`, isError: false });
+    } catch (err) {
+      setNotice({
+        text: `Couldn't save ${att.filename}: ${String(err)}`,
+        isError: true,
+      });
+    }
+  };
+
+  // Messages whose remainder has been requested, so a refresh doesn't ask again.
+  const requestedRef = useRef(new Set<number>());
+  // Flag changes being saved, and a count of all starts and finishes. Together they recognize
+  // data that may have been read before a change was saved.
+  const pendingFlagsRef = useRef(0);
+  const flagChangesRef = useRef(0);
+  const saveFlag = (saved: void | Promise<void>) => {
+    flagChangesRef.current += 1;
+    pendingFlagsRef.current += 1;
+    void Promise.resolve(saved).finally(() => {
+      flagChangesRef.current += 1;
+      pendingFlagsRef.current -= 1;
+    });
+  };
+  const refreshKeyRef = useRef(refreshKey);
+  refreshKeyRef.current = refreshKey;
+  // The refresh that the messages on screen already include.
+  const shownKeyRef = useRef(refreshKey);
+  const completeRef = useRef<(loaded: MessageDetail[]) => void>(() => {});
 
   useEffect(() => {
     let cancelled = false;
+    requestedRef.current = new Set();
+    shownKeyRef.current = refreshKeyRef.current;
     setLoading(true);
     setError(null);
-    setWarningAttachment(null);
+    setNotice(null);
+    setCompletingIds(new Set());
+
+    // Large messages are synced from their first part; fetch the rest when one is opened.
+    const completePartial = (loaded: MessageDetail[]) => {
+      const partial = loaded.filter(
+        (m) => m.isPartial && !requestedRef.current.has(m.id)
+      );
+      if (partial.length === 0) return;
+      setCompletingIds((prev) => new Set([...prev, ...partial.map((m) => m.id)]));
+      for (const msg of partial) {
+        requestedRef.current.add(msg.id);
+        api
+          .loadFullMessage(msg.id)
+          .then((full) => {
+            if (cancelled) return;
+            setMessages((prev) =>
+              prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
+            );
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setNotice({
+              text: `Couldn't download the rest of this message: ${String(err)}`,
+              isError: true,
+            });
+          })
+          .finally(() => {
+            if (cancelled) return;
+            setCompletingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(msg.id);
+              return next;
+            });
+          });
+      }
+    };
+
+    completeRef.current = completePartial;
 
     const load = threaded
       ? api.getThreadMessages(accountId, threadId)
@@ -276,6 +354,7 @@ export function MessageReader({
         if (!cancelled) {
           setMessages(res);
           setLoading(false);
+          completePartial(res);
         }
       })
       .catch((err) => {
@@ -289,6 +368,39 @@ export function MessageReader({
       cancelled = true;
     };
   }, [messageId, accountId, threadId, threaded]);
+
+  // Pick up new replies and changes made elsewhere, without disturbing what is on screen.
+  useEffect(() => {
+    // A refresh during the first load waits for it, as its result could be older.
+    if (loading || error || refreshKey === shownKeyRef.current) return;
+    let cancelled = false;
+    const flagChanges = flagChangesRef.current;
+    const load = threaded
+      ? api.getThreadMessages(accountId, threadId)
+      : api.getMessageDetail(messageId).then((m) => [m]);
+    load
+      .then((latest) => {
+        // A message deleted elsewhere stays readable until the reader is closed.
+        if (cancelled) return;
+        shownKeyRef.current = refreshKey;
+        if (latest.length === 0) return;
+        const flagsSaved =
+          pendingFlagsRef.current === 0 && flagChanges === flagChangesRef.current;
+        setMessages((prev) =>
+          latest.map((next) => {
+            const current = prev.find((m) => m.id === next.id);
+            if (!current) return next;
+            if (next.isPartial && !current.isPartial) return current;
+            return flagsSaved ? next : withContentOf(current, next);
+          })
+        );
+        completeRef.current(latest);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshKey, loading, error, messageId, accountId, threadId, threaded]);
 
   const effectiveTheme: ThemeMode =
     themeOverride === "inherit" ? globalTheme : themeOverride;
@@ -375,7 +487,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
-              onToggleRead(primaryMsg);
+              saveFlag(onToggleRead(primaryMsg));
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === primaryMsg.id ? { ...m, isRead: !m.isRead } : m
@@ -394,7 +506,7 @@ export function MessageReader({
           <button
             type="button"
             onClick={() => {
-              onToggleStar(primaryMsg);
+              saveFlag(onToggleStar(primaryMsg));
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === primaryMsg.id ? { ...m, isStarred: !m.isStarred } : m
@@ -452,27 +564,16 @@ export function MessageReader({
           )}
         </div>
 
-        {warningAttachment && (
+        {notice && (
           <div
-            role="alert"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-900 dark:border-red-800 dark:bg-red-950/60 dark:text-red-200"
+            role={notice.isError ? "alert" : "status"}
+            className={`rounded-md border px-3 py-1.5 text-xs break-all ${
+              notice.isError
+                ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
+                : "border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300"
+            }`}
           >
-            <div className="flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-red-600 dark:text-red-400" />
-              <span>
-                <strong>High-risk attachment:</strong>{" "}
-                <span className="font-mono">{warningAttachment.filename}</span>{" "}
-                may contain executable code or active scripts. Only open files
-                from senders you trust.
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setWarningAttachment(null)}
-              className="rounded border border-red-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-red-800 hover:bg-red-100 dark:border-red-700 dark:bg-slate-900 dark:text-red-200"
-            >
-              Dismiss
-            </button>
+            {notice.text}
           </div>
         )}
 
@@ -501,6 +602,11 @@ export function MessageReader({
               </div>
             </header>
 
+            {completingIds.has(msg.id) && (
+              <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                Downloading the rest of this large message...
+              </p>
+            )}
             <EmailBodyFrame msg={msg} effectiveTheme={effectiveTheme} />
 
             {msg.attachments.length > 0 && (
@@ -509,15 +615,11 @@ export function MessageReader({
                   <button
                     key={att.id}
                     type="button"
-                    onClick={() => {
-                      if (att.isHighRisk) {
-                        setWarningAttachment(att);
-                      }
-                    }}
+                    onClick={() => void saveAttachment(att)}
                     title={
                       att.isHighRisk
-                        ? "High-risk file type — click to inspect warning"
-                        : att.filename
+                        ? "High-risk file type — asks before saving"
+                        : `Save ${att.filename} to Downloads`
                     }
                     className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors ${
                       att.isHighRisk

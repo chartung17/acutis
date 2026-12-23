@@ -21,6 +21,18 @@ pub enum AppError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("Sign-in failed: {0}")]
+    Auth(String),
+
+    #[error("Connection problem: {0}")]
+    Network(String),
+
+    #[error("Mail server error: {0}")]
+    Protocol(String),
+
+    #[error("System keychain error: {0}")]
+    Keychain(String),
+
     #[error("Not found: {0}")]
     NotFound(String),
 
@@ -35,6 +47,17 @@ impl Serialize for AppError {
     {
         serializer.serialize_str(&self.to_string())
     }
+}
+
+/// Runs blocking work (SQLite, keychain, filesystem) off the async runtime.
+pub async fn blocking<T, F>(f: F) -> AppResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> AppResult<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::InvalidInput(e.to_string()))?
 }
 
 pub type AppResult<T> = Result<T, AppError>;

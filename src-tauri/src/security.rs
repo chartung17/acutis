@@ -64,8 +64,8 @@ pub fn restrict_dir_files_permissions(dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Strips path traversal sequences, path separators, null bytes, control chars,
-/// and Windows reserved device names from an untrusted attachment filename.
+/// Strips path traversal sequences, path separators, null bytes, control chars, text direction
+/// overrides (which can disguise the extension), and Windows reserved device names from an untrusted attachment filename.
 pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Take only the final path segment across both Unix and Windows separators
     let last_segment = raw
@@ -78,32 +78,54 @@ pub fn sanitize_attachment_filename(raw: &str) -> String {
     // Strip control characters and Windows-forbidden filename characters
     let mut cleaned: String = last_segment
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .filter(|c| !c.is_control() && !is_direction_control(*c) && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
         .collect();
 
-    // Trim leading/trailing dots & whitespace, then collapse any embedded traversal markers
-    cleaned = cleaned.trim().trim_matches('.').trim().to_string();
+    // Trim leading/trailing dots & whitespace, then collapse any embedded traversal markers.
+    // Windows drops trailing ones itself, so "a.exe." would be saved as "a.exe".
+    let dot_or_space = |c: char| c == '.' || c.is_whitespace();
+    cleaned = cleaned.trim_matches(dot_or_space).to_string();
     while cleaned.contains("..") {
         cleaned = cleaned.replace("..", "_");
     }
-    cleaned = cleaned.trim().trim_matches('.').trim().to_string();
 
     if cleaned.is_empty() {
         return "attachment.bin".to_string();
     }
 
-    // Prefix Windows reserved device names (e.g. CON, NUL.txt)
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
-        cleaned = format!("_{cleaned}");
-    }
+    // Enforce a reasonable max length
+    let shorten = |name: String| {
+        let short: String = name.chars().take(200).collect();
+        short.trim_end_matches(dot_or_space).to_string()
+    };
+    cleaned = shorten(cleaned);
 
-    // Enforce a reasonable max length while preserving extension when possible
-    if cleaned.chars().count() > 200 {
-        cleaned = cleaned.chars().take(200).collect();
+    // Prefix Windows reserved device names (e.g. CON, NUL.txt), which shortening can produce
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_RESERVED_NAMES.contains(&stem.to_ascii_uppercase().as_str()) {
+        cleaned = shorten(format!("_{cleaned}"));
     }
 
     cleaned
+}
+
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Tags a saved attachment as coming from the internet, so Windows warns before running it.
+/// Best effort: some filesystems don't support the tag.
+pub fn mark_as_downloaded(path: &Path) {
+    #[cfg(windows)]
+    {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
 }
 
 /// Returns true if the filename has a high-risk executable, script, HTML/SVG, or macro extension.
@@ -201,6 +223,26 @@ mod tests {
         assert_eq!(sanitize_attachment_filename("nul"), "_nul");
         assert_eq!(sanitize_attachment_filename("foo\0bar.pdf"), "foobar.pdf");
         assert_eq!(sanitize_attachment_filename("..."), "attachment.bin");
+        let hidden = format!("CON{}x", " ".repeat(197));
+        assert_eq!(sanitize_attachment_filename(&hidden), "_CON");
+        for raw in [
+            "a.exe. . .".to_string(),
+            ". .a.exe".to_string(),
+            format!("{}.exe x", "a".repeat(195)),
+        ] {
+            let name = sanitize_attachment_filename(&raw);
+            assert!(name.ends_with("a.exe"), "{name}");
+            assert!(is_high_risk_attachment(&raw));
+        }
+
+        // Sanitizing again changes nothing, so every check sees the same name.
+        let (long, spaces) = ("a".repeat(194), " ".repeat(194));
+        let pieces = [".", " ", "_", "/", ":", "CON", "exe", &long, &spaces];
+        for n in 0..pieces.len().pow(5) {
+            let raw: String = (0..5).map(|i| pieces[n / pieces.len().pow(i) % pieces.len()]).collect();
+            let name = sanitize_attachment_filename(&raw);
+            assert_eq!(sanitize_attachment_filename(&name), name, "from {raw:?}");
+        }
         assert_eq!(sanitize_attachment_filename("Q4-Report.pdf"), "Q4-Report.pdf");
     }
 

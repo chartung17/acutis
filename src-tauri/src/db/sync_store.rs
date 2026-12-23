@@ -1,0 +1,639 @@
+//! SQLite persistence for the sync engine. Every write is one short immediate transaction, so
+//! WAL readers and user actions are never starved.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+
+use crate::db::accounts::min_new_id;
+use crate::error::{AppError, AppResult};
+use crate::sync::folders::FolderPlan;
+use crate::sync::imap::MessageFlags;
+use crate::sync::mime::ParsedMessage;
+
+#[derive(Debug, Clone)]
+pub struct SyncFolder {
+    pub id: i64,
+    pub path: String,
+    pub role: String,
+    pub uid_validity: Option<u32>,
+    pub highest_modseq: Option<u64>,
+    /// `UIDNEXT - 1` at the end of the last complete sync.
+    pub last_uid: u32,
+    /// `EXISTS` at the end of the last complete sync; `None` until the first one finishes.
+    pub remote_exists: Option<u32>,
+}
+
+#[derive(Debug)]
+pub struct IncomingMessage {
+    pub uid: u32,
+    pub flags: MessageFlags,
+    pub size_bytes: i64,
+    pub is_partial: bool,
+    pub parsed: ParsedMessage,
+}
+
+/// Where a message lives on the server.
+#[derive(Debug, Clone)]
+pub struct RemoteLocation {
+    pub account_id: i64,
+    pub folder_path: String,
+    pub uid_validity: Option<u32>,
+    pub uid: u32,
+}
+
+fn immediate(conn: &mut Connection) -> AppResult<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// Makes the account's folders match the server's.
+pub fn reconcile_folders(
+    conn: &mut Connection,
+    account_id: i64,
+    plans: &[FolderPlan],
+) -> AppResult<()> {
+    let tx = immediate(conn)?;
+    let existing: HashMap<String, i64> = {
+        let mut stmt = tx.prepare("SELECT imap_path, id FROM folders WHERE account_id = ?1")?;
+        let rows = stmt
+            .query_map([account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    let wanted: HashSet<&str> = plans.iter().map(|p| p.path.as_str()).collect();
+    for (path, id) in &existing {
+        if !wanted.contains(path.as_str()) {
+            tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        }
+    }
+    for plan in plans {
+        tx.execute(
+            "INSERT INTO folders (account_id, name, imap_path, role, exists_remote, id)
+             VALUES (?1, ?2, ?3, ?4, ?5,
+                MAX(?6, (SELECT COALESCE(MAX(id), 0) + 1 FROM folders)))
+             ON CONFLICT(account_id, imap_path) DO UPDATE SET
+                name = excluded.name, role = excluded.role, exists_remote = excluded.exists_remote",
+            params![
+                account_id,
+                plan.name,
+                plan.path,
+                plan.role,
+                plan.exists_remote,
+                min_new_id()
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Folders to download, inbox first. Drafts are local-only, so the server's are left alone.
+pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<SyncFolder>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, imap_path, role, uid_validity, highest_modseq, last_uid, remote_exists_count
+         FROM folders
+         WHERE account_id = ?1 AND exists_remote = 1 AND role <> 'drafts'
+         ORDER BY CASE role
+            WHEN 'inbox' THEN 0 WHEN 'sent' THEN 1 WHEN 'archive' THEN 2
+            WHEN 'custom' THEN 3 ELSE 4 END, id",
+    )?;
+    let rows = stmt
+        .query_map([account_id], |r| {
+            Ok(SyncFolder {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                role: r.get(2)?,
+                uid_validity: r.get(3)?,
+                highest_modseq: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                last_uid: r.get(5)?,
+                remote_exists: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// The server renumbered the folder, so every stored UID is meaningless: start over.
+pub fn reset_folder(conn: &mut Connection, folder_id: i64, uid_validity: Option<u32>) -> AppResult<()> {
+    let tx = immediate(conn)?;
+    tx.execute("DELETE FROM messages WHERE remote_folder_id = ?1", [folder_id])?;
+    tx.execute(
+        "UPDATE folders SET uid_validity = ?2, highest_modseq = NULL, last_uid = 0,
+                remote_exists_count = NULL
+         WHERE id = ?1",
+        params![folder_id, uid_validity],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn local_uids(conn: &Connection, folder_id: i64) -> AppResult<HashSet<u32>> {
+    let mut stmt = conn.prepare(
+        "SELECT imap_uid FROM messages WHERE remote_folder_id = ?1 AND imap_uid IS NOT NULL",
+    )?;
+    let uids = stmt
+        .query_map([folder_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(uids)
+}
+
+pub fn delete_uids(conn: &mut Connection, folder_id: i64, uids: &[u32]) -> AppResult<usize> {
+    let mut deleted = 0;
+    for chunk in uids.chunks(1000) {
+        let tx = immediate(conn)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2",
+            )?;
+            for uid in chunk {
+                deleted += stmt.execute(params![folder_id, uid])?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(deleted)
+}
+
+/// Applies server flags. Returns how many messages actually changed.
+pub fn apply_flags(
+    conn: &mut Connection,
+    folder_id: i64,
+    updates: &[(u32, MessageFlags)],
+) -> AppResult<usize> {
+    let mut changed = 0;
+    for chunk in updates.chunks(2000) {
+        let tx = immediate(conn)?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE messages SET is_read = ?3, is_starred = ?4
+                 WHERE remote_folder_id = ?1 AND imap_uid = ?2
+                   AND (is_read <> ?3 OR is_starred <> ?4)",
+            )?;
+            for (uid, flags) in chunk {
+                changed += stmt.execute(params![folder_id, uid, flags.seen, flags.flagged])?;
+            }
+        }
+        tx.commit()?;
+    }
+    Ok(changed)
+}
+
+/// Records that the folder matches the server as of this state. `remote_exists` is `None` if some
+/// messages could not be downloaded, so the next sync looks for them again.
+pub fn save_folder_state(
+    conn: &Connection,
+    folder_id: i64,
+    highest_modseq: Option<u64>,
+    last_uid: u32,
+    remote_exists: Option<u32>,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE folders SET highest_modseq = ?2, last_uid = ?3, remote_exists_count = ?4,
+                synced_at = ?5
+         WHERE id = ?1",
+        params![
+            folder_id,
+            highest_modseq.map(|v| v as i64),
+            last_uid,
+            remote_exists,
+            chrono::Utc::now().timestamp()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Stores downloaded messages. Already-known UIDs are ignored, so retries are harmless.
+pub fn insert_messages(
+    conn: &mut Connection,
+    account_id: i64,
+    folder_id: i64,
+    messages: &[IncomingMessage],
+) -> AppResult<usize> {
+    let tx = immediate(conn)?;
+    let now = chrono::Utc::now().timestamp();
+    let mut inserted = 0;
+    for m in messages {
+        let known = tx
+            .prepare_cached("SELECT 1 FROM messages WHERE remote_folder_id = ?1 AND imap_uid = ?2")?
+            .exists(params![folder_id, m.uid])?;
+        if known {
+            continue;
+        }
+        let id = next_message_id(&tx)?;
+        let p = &m.parsed;
+        let thread_id = resolve_thread(&tx, account_id, id, p)?;
+        tx.prepare_cached(
+            "INSERT INTO messages (
+                id, account_id, folder_id, remote_folder_id, imap_uid, message_id_header,
+                in_reply_to, references_header, thread_id, from_name, from_addr, to_addrs,
+                cc_addrs, subject, snippet, body_text, body_html, date, size_bytes, is_read,
+                is_starred, has_attachments, is_partial, needs_index, created_at
+             ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                       ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23)",
+        )?
+        .execute(params![
+            id,
+            account_id,
+            folder_id,
+            m.uid,
+            p.message_id,
+            p.in_reply_to.as_ref().or(p.references.last()),
+            (!p.references.is_empty()).then(|| p.references.join(" ")),
+            thread_id,
+            p.from_name,
+            p.from_addr,
+            p.to_addrs,
+            p.cc_addrs,
+            p.subject,
+            p.snippet,
+            p.body_text,
+            p.body_html,
+            p.date,
+            m.size_bytes,
+            m.flags.seen,
+            m.flags.flagged,
+            p.has_attachments(),
+            m.is_partial,
+            now
+        ])?;
+        insert_attachments(&tx, id, p)?;
+        inserted += 1;
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+fn next_message_id(tx: &Transaction<'_>) -> AppResult<i64> {
+    // Seeded demo rows don't use the sequence, hence the MAX.
+    Ok(tx
+        .prepare_cached(
+            "UPDATE message_id_seq
+             SET last_id = MAX(last_id, (SELECT COALESCE(MAX(id), 0) FROM messages)) + 1
+             RETURNING last_id",
+        )?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn insert_attachments(tx: &Transaction<'_>, message_id: i64, p: &ParsedMessage) -> AppResult<()> {
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO attachments
+            (message_id, part_index, filename, content_type, size_bytes, content_id, is_inline)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for a in &p.attachments {
+        stmt.execute(params![
+            message_id,
+            a.part_index,
+            a.filename,
+            a.content_type,
+            a.size_bytes,
+            a.content_id,
+            a.is_inline
+        ])?;
+    }
+    Ok(())
+}
+
+/// Finds the conversation a message belongs to, regardless of the order mail is downloaded in.
+///
+/// A thread is named after the oldest message its members refer to. A reply downloaded before
+/// its parent uses the parent's id; when the parent turns out to belong to an older thread, the
+/// replies already filed under it are moved there too.
+fn resolve_thread(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    id: i64,
+    p: &ParsedMessage,
+) -> AppResult<String> {
+    let mut parents: Vec<&String> = p.references.iter().collect();
+    if let Some(reply_to) = &p.in_reply_to {
+        if !parents.contains(&reply_to) {
+            parents.push(reply_to);
+        }
+    }
+    parents.retain(|r| Some(*r) != p.message_id.as_ref());
+
+    let own = match &p.message_id {
+        Some(mid) => format!("ref:{mid}"),
+        None => format!("msg:{id}"),
+    };
+    let mut known = None;
+    let mut stmt = tx.prepare_cached(
+        "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2 LIMIT 1",
+    )?;
+    // Nearest ancestor first: some mailing lists trim the oldest references.
+    for parent in parents.iter().rev() {
+        known = stmt
+            .query_row(params![account_id, parent], |r| r.get::<_, String>(0))
+            .optional()?;
+        if known.is_some() {
+            break;
+        }
+    }
+    let thread = known.unwrap_or_else(|| match parents.first() {
+        Some(oldest) => format!("ref:{oldest}"),
+        None => own.clone(),
+    });
+    if thread != own {
+        tx.prepare_cached(
+            "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND thread_id = ?2",
+        )?
+        .execute(params![account_id, own, thread])?;
+    }
+    // Replies that arrived earlier may know ancestors this message doesn't mention.
+    if let Some(mid) = &p.message_id {
+        tx.prepare_cached(
+            "UPDATE messages SET thread_id = ?3
+             WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
+                (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+        )?
+        .execute(params![account_id, mid, thread])?;
+    }
+    Ok(thread)
+}
+
+/// Replaces a partially downloaded message's content with the complete version.
+pub fn complete_message(conn: &mut Connection, message_id: i64, p: &ParsedMessage) -> AppResult<()> {
+    let tx = immediate(conn)?;
+    let updated = tx.execute(
+        "UPDATE messages SET body_text = ?2, body_html = ?3, snippet = ?4, has_attachments = ?5,
+                is_partial = 0, needs_index = 1
+         WHERE id = ?1",
+        params![
+            message_id,
+            p.body_text,
+            p.body_html,
+            p.snippet,
+            p.has_attachments()
+        ],
+    )?;
+    if updated > 0 {
+        tx.execute("DELETE FROM attachments WHERE message_id = ?1", [message_id])?;
+        insert_attachments(&tx, message_id, p)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn remote_location(conn: &Connection, message_id: i64) -> AppResult<RemoteLocation> {
+    conn.query_row(
+        "SELECT m.account_id, f.imap_path, f.uid_validity, m.imap_uid
+         FROM messages m JOIN folders f ON f.id = m.remote_folder_id
+         WHERE m.id = ?1 AND m.imap_uid IS NOT NULL",
+        [message_id],
+        |r| {
+            Ok(RemoteLocation {
+                account_id: r.get(0)?,
+                folder_path: r.get(1)?,
+                uid_validity: r.get(2)?,
+                uid: r.get(3)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| AppError::NotFound("This message is not available on a mail server".to_string()))
+}
+
+/// Returns the position within the message, and original filename. Attachment ids can be reused
+/// after a sync, so the message and the (sanitized) name the user saw must match too.
+pub fn attachment_source(
+    conn: &Connection,
+    attachment_id: i64,
+    message_id: i64,
+    shown_name: &str,
+) -> AppResult<(i64, String)> {
+    conn.query_row(
+        "SELECT part_index, filename FROM attachments
+         WHERE id = ?1 AND message_id = ?2 AND part_index IS NOT NULL",
+        [attachment_id, message_id],
+        |r| Ok((r.get(0)?, r.get::<_, String>(1)?)),
+    )
+    .optional()?
+    .filter(|(_, name)| crate::security::sanitize_attachment_filename(name) == shown_name)
+    .ok_or_else(|| AppError::NotFound("This attachment has no downloadable content".to_string()))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::db::accounts::{insert_account, AccountConfig};
+    use crate::db::Database;
+    use tempfile::TempDir;
+
+    pub(crate) fn account(email: &str) -> AccountConfig {
+        AccountConfig {
+            id: 0,
+            email: email.to_string(),
+            display_name: "Test".to_string(),
+            provider: "imap".to_string(),
+            username: email.to_string(),
+            imap_host: "localhost".to_string(),
+            imap_port: 993,
+            imap_security: "tls".to_string(),
+            smtp_host: "localhost".to_string(),
+            smtp_port: 465,
+            smtp_security: "tls".to_string(),
+            auth_type: "password".to_string(),
+        }
+    }
+
+    pub(crate) fn plan(path: &str, role: &str) -> FolderPlan {
+        FolderPlan {
+            path: path.to_string(),
+            name: path.to_string(),
+            role: role.to_string(),
+            exists_remote: true,
+        }
+    }
+
+    fn setup() -> (TempDir, Database, i64, i64) {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(&dir.path().join("t.db")).unwrap();
+        let mut conn = db.conn().unwrap();
+        let account_id = insert_account(&conn, &account("me@example.com")).unwrap();
+        reconcile_folders(&mut conn, account_id, &[plan("INBOX", "inbox")]).unwrap();
+        let folder_id = syncable_folders(&conn, account_id).unwrap()[0].id;
+        drop(conn);
+        (dir, db, account_id, folder_id)
+    }
+
+    #[test]
+    fn accounts_sharing_a_keychain_entry_are_refused() {
+        let (_dir, db, _, _) = setup();
+        let conn = db.conn().unwrap();
+        assert!(insert_account(&conn, &account("Me@Example.com")).is_err());
+        insert_account(&conn, &account("jos\u{e9}@example.com")).unwrap();
+        assert!(insert_account(&conn, &account("JOS\u{c9}@example.com")).is_err());
+    }
+
+    fn message(uid: u32, id: &str, references: &[&str], reply_to: Option<&str>) -> IncomingMessage {
+        IncomingMessage {
+            uid,
+            flags: MessageFlags::default(),
+            size_bytes: 10,
+            is_partial: false,
+            parsed: ParsedMessage {
+                message_id: Some(id.to_string()),
+                in_reply_to: reply_to.map(str::to_string),
+                references: references.iter().map(|r| r.to_string()).collect(),
+                from_addr: "a@example.com".to_string(),
+                ..ParsedMessage::default()
+            },
+        }
+    }
+
+    fn thread_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(DISTINCT thread_id) FROM messages", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn threads_are_the_same_in_any_download_order() {
+        // c -> b -> a, where c only names its direct parent.
+        let make = || {
+            vec![
+                message(1, "<a>", &[], None),
+                message(2, "<b>", &["<a>"], Some("<a>")),
+                message(3, "<c>", &[], Some("<b>")),
+            ]
+        };
+        for order in [[0, 1, 2], [2, 1, 0], [2, 0, 1], [1, 2, 0], [0, 2, 1], [1, 0, 2]] {
+            let (_dir, db, account_id, folder_id) = setup();
+            let mut conn = db.conn().unwrap();
+            for idx in order {
+                let mut all = make();
+                let m = all.swap_remove(idx);
+                insert_messages(&mut conn, account_id, folder_id, &[m]).unwrap();
+            }
+            assert_eq!(thread_count(&conn), 1, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn late_work_for_a_removed_account_cannot_reach_its_replacement() {
+        let (_dir, db, old_account, old_folder) = setup();
+        let mut conn = db.conn().unwrap();
+        crate::db::accounts::delete_account(&conn, old_account).unwrap();
+        let new_account = insert_account(&conn, &account("me@example.com")).unwrap();
+        reconcile_folders(&mut conn, new_account, &[plan("INBOX", "inbox")]).unwrap();
+        let new_folder = syncable_folders(&conn, new_account).unwrap()[0].id;
+        assert_ne!(old_account, new_account);
+        assert_ne!(old_folder, new_folder);
+
+        let late = [message(1, "<a>", &[], None)];
+        assert!(insert_messages(&mut conn, old_account, old_folder, &late).is_err());
+        assert!(reconcile_folders(&mut conn, old_account, &[plan("X", "custom")]).is_err());
+        assert!(local_uids(&conn, new_folder).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_late_parent_joins_replies_that_know_older_ancestors() {
+        for order in [[0, 1], [1, 0]] {
+            let (_dir, db, account_id, folder_id) = setup();
+            let mut conn = db.conn().unwrap();
+            for idx in order {
+                let mut both = vec![
+                    message(1, "<c>", &["<b>"], None),
+                    message(2, "<d>", &["<a>", "<b>", "<c>"], None),
+                ];
+                let m = both.swap_remove(idx);
+                insert_messages(&mut conn, account_id, folder_id, &[m]).unwrap();
+            }
+            assert_eq!(thread_count(&conn), 1, "order {order:?}");
+        }
+    }
+
+    #[test]
+    fn attachments_are_found_only_as_shown() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn
+            .query_row("SELECT id FROM messages", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes,
+                is_inline, part_index) VALUES (5, ?1, 'a.pdf', 'application/pdf', 1, 0, 2)",
+            [id],
+        )
+        .unwrap();
+        assert_eq!(attachment_source(&conn, 5, id, "a.pdf").unwrap().0, 2);
+        assert!(attachment_source(&conn, 5, id + 1, "a.pdf").is_err());
+        assert!(attachment_source(&conn, 5, id, "b.pdf").is_err());
+    }
+
+    #[test]
+    fn unrelated_messages_are_not_threaded() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        let mut anonymous = message(3, "", &[], None);
+        anonymous.parsed.message_id = None;
+        let mut anonymous2 = message(4, "", &[], None);
+        anonymous2.parsed.message_id = None;
+        insert_messages(
+            &mut conn,
+            account_id,
+            folder_id,
+            &[
+                message(1, "<a>", &[], None),
+                message(2, "<b>", &[], None),
+                anonymous,
+                anonymous2,
+            ],
+        )
+        .unwrap();
+        assert_eq!(thread_count(&conn), 4);
+    }
+
+    #[test]
+    fn inserts_are_idempotent_and_ids_are_never_reused() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        let batch = [message(1, "<a>", &[], None), message(2, "<b>", &[], None)];
+        assert_eq!(insert_messages(&mut conn, account_id, folder_id, &batch).unwrap(), 2);
+        assert_eq!(insert_messages(&mut conn, account_id, folder_id, &batch).unwrap(), 0);
+
+        let max = |c: &Connection| -> i64 {
+            c.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0)).unwrap()
+        };
+        let before = max(&conn);
+        delete_uids(&mut conn, folder_id, &[2]).unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(3, "<c>", &[], None)]).unwrap();
+        assert!(max(&conn) > before);
+    }
+
+    #[test]
+    fn removing_an_account_queues_its_mail_for_index_removal() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let email = crate::db::accounts::delete_account(&conn, account_id).unwrap();
+        assert_eq!(email.as_deref(), Some("me@example.com"));
+        let (messages, queued): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM messages), (SELECT COUNT(*) FROM index_deletions)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((messages, queued), (0, 1));
+    }
+
+    #[test]
+    fn folders_removed_on_the_server_are_removed_locally() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        reconcile_folders(
+            &mut conn,
+            account_id,
+            &[plan("INBOX", "inbox"), plan("Old", "custom")],
+        )
+        .unwrap();
+        reconcile_folders(&mut conn, account_id, &[plan("INBOX", "inbox")]).unwrap();
+        let folders = syncable_folders(&conn, account_id).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, folder_id, "surviving folders keep their id");
+    }
+}
