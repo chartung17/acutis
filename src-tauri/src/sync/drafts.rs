@@ -139,7 +139,7 @@ pub async fn pull(
         }
         // Without the count, the folder is compared again next time.
         let exists = (complete && settled).then_some(exists);
-        sync_store::save_folder_state(&mut conn, folder_id, modseq, last_uid, exists)
+        sync_store::save_folder_state(&mut conn, folder_id, modseq, last_uid, exists, None)
     })
     .await?;
     Ok(result)

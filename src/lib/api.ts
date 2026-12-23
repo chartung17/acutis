@@ -154,14 +154,15 @@ export const api = {
 
   getSettings: () => invoke<SettingsView>("get_settings"),
 
-  saveSettings: (settings: Settings) =>
-    invoke<void>("save_settings", { settings }),
+  changeSetting: (setting: keyof Settings, on: boolean) =>
+    invoke<void>("change_setting", { setting, on }),
 
   setStartAtLogin: (enabled: boolean) =>
     invoke<void>("set_start_at_login", { enabled }),
 
   /** Lets the app quit after `onQuitRequested`. */
-  draftsSaved: () => invoke<void>("drafts_saved"),
+  /** Resolves to whether the app is closing now. */
+  draftsSaved: (saved: boolean) => invoke<boolean>("drafts_saved", { saved }),
 
   getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
 

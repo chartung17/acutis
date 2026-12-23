@@ -186,7 +186,7 @@ async fn sync_folder(
     let mut complete_state = folder.remote_exists.zip(Some(folder.last_uid));
     let mut known_modseq = folder.highest_modseq;
     // Mail after this is new. Only the folder that receives new mail is announced.
-    let mut announce_after = (folder.is_primary && folder.was_synced).then_some(folder.last_uid);
+    let mut announce_after = folder.announce_after.filter(|_| folder.is_primary);
 
     if mailbox.uid_validity != folder.uid_validity {
         let db = db.clone();
@@ -246,7 +246,7 @@ async fn sync_folder(
     let mut missing: Vec<u32> = remote.difference(&local).copied().collect();
     missing.sort_unstable_by(|a, b| b.cmp(a));
     let mut remaining = missing.len();
-    let mut failed = 0;
+    let mut failed: Vec<u32> = Vec::new();
     let mut handled = 0;
     let mut rest = missing.as_slice();
     while !rest.is_empty() && handled < budget {
@@ -259,7 +259,7 @@ async fn sync_folder(
         let result = download(conn, db, target, chunk, &mut remaining, progress).await?;
         // Drafts don't count: they are found missing every time, and would use up the budget.
         handled += chunk.len() - result.drafts;
-        failed += result.failed;
+        failed.extend(result.failed);
         rest = later;
     }
     if !rest.is_empty() {
@@ -299,9 +299,12 @@ async fn sync_folder(
     let db = db.clone();
     let modseq = mailbox.highest_modseq;
     // Without the count the folder never looks unchanged, so failed messages are tried again.
-    let exists = (failed == 0).then_some(mailbox.exists);
+    let exists = failed.is_empty().then_some(mailbox.exists);
+    let unannounced =
+        announce_after.and_then(|after| failed.into_iter().filter(|uid| *uid > after).min());
     blocking(move || {
-        sync_store::save_folder_state(&mut *db.conn()?, folder_id, modseq, last_uid, exists)
+        let conn = &mut *db.conn()?;
+        sync_store::save_folder_state(conn, folder_id, modseq, last_uid, exists, unannounced)
     })
     .await?;
     Ok(false)
@@ -309,7 +312,7 @@ async fn sync_folder(
 
 struct Downloaded {
     /// Messages the server failed to deliver.
-    failed: usize,
+    failed: Vec<u32>,
     /// Messages skipped because Gmail labels them as drafts. Not all of them have the draft flag.
     drafts: usize,
 }
@@ -352,11 +355,11 @@ async fn download(
     *remaining = remaining.saturating_sub(drafts.len());
     sized.sort_unstable_by(|a, b| b.cmp(a));
     sized.dedup_by_key(|(uid, _)| *uid);
-    let mut delivered = 0;
+    let mut delivered: HashSet<u32> = HashSet::new();
 
     for (batch, partial) in batches(&sized) {
         let fetched = fetch_batch(conn, &batch, partial).await?;
-        delivered += fetched.iter().filter(|m| m.body.is_some()).count();
+        delivered.extend(fetched.iter().filter(|m| m.body.is_some()).map(|m| m.uid));
         let db = db.clone();
         let count = batch.len();
         let (stored, arrived) = blocking(move || {
@@ -387,8 +390,12 @@ async fn download(
         }
     }
     Ok(Downloaded {
-        failed: uids.len().saturating_sub(delivered + drafts.len()),
         drafts: drafts.len(),
+        failed: uids
+            .iter()
+            .filter(|uid| !delivered.contains(uid) && !drafts.contains(uid))
+            .copied()
+            .collect(),
     })
 }
 

@@ -24,8 +24,8 @@ pub struct SyncFolder {
     pub last_uid: u32,
     /// `EXISTS` at the end of the last complete sync; `None` until the first one finishes.
     pub remote_exists: Option<u32>,
-    /// Whether a sync has ever finished, so that messages after `last_uid` are new mail.
-    pub was_synced: bool,
+    /// Messages after this are new mail. `None` until a sync has finished.
+    pub announce_after: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -239,7 +239,7 @@ pub fn reconcile_folders(
     )?;
     tx.execute(
         "UPDATE folders SET uid_validity = NULL, highest_modseq = NULL, last_uid = 0,
-                remote_exists_count = NULL, synced_at = NULL
+                remote_exists_count = NULL, synced_at = NULL, unannounced_uid = NULL
          WHERE account_id = ?1 AND is_synced = 0",
         [account_id],
     )?;
@@ -251,7 +251,8 @@ pub fn reconcile_folders(
 pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<SyncFolder>> {
     let mut stmt = conn.prepare(
         "SELECT id, imap_path, uid_validity, highest_modseq, last_uid, remote_exists_count,
-                synced_at IS NOT NULL
+                CASE WHEN synced_at IS NOT NULL
+                     THEN MIN(last_uid, COALESCE(unannounced_uid - 1, last_uid)) END
          FROM folders
          WHERE account_id = ?1 AND exists_remote = 1 AND is_synced = 1 AND role <> 'drafts'
          ORDER BY CASE role
@@ -268,7 +269,7 @@ pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<Syn
                 highest_modseq: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                 last_uid: r.get(4)?,
                 remote_exists: r.get(5)?,
-                was_synced: r.get(6)?,
+                announce_after: r.get(6)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -296,7 +297,7 @@ pub fn reset_folder(conn: &mut Connection, folder_id: i64, uid_validity: Option<
     )?;
     tx.execute(
         "UPDATE folders SET uid_validity = ?2, highest_modseq = NULL, last_uid = 0,
-                remote_exists_count = NULL, synced_at = NULL
+                remote_exists_count = NULL, synced_at = NULL, unannounced_uid = NULL
          WHERE id = ?1",
         params![folder_id, uid_validity],
     )?;
@@ -546,6 +547,7 @@ pub fn save_folder_state(
     highest_modseq: Option<u64>,
     last_uid: u32,
     remote_exists: Option<u32>,
+    unannounced: Option<u32>,
 ) -> AppResult<()> {
     let tx = immediate(conn)?;
     if remote_exists.is_some() {
@@ -558,14 +560,15 @@ pub fn save_folder_state(
     }
     tx.execute(
         "UPDATE folders SET highest_modseq = ?2, last_uid = ?3, remote_exists_count = ?4,
-                synced_at = ?5
+                synced_at = ?5, unannounced_uid = ?6
          WHERE id = ?1",
         params![
             folder_id,
             highest_modseq.map(|v| v as i64),
             last_uid,
             remote_exists,
-            chrono::Utc::now().timestamp()
+            chrono::Utc::now().timestamp(),
+            unannounced
         ],
     )?;
     tx.commit()?;
@@ -1048,7 +1051,7 @@ pub(crate) mod tests {
 
         // Renumbering keeps messages with local changes, even if a download fails.
         reset_folder(&mut conn, folder_id, Some(2)).unwrap();
-        save_folder_state(&mut conn, folder_id, None, 9, None).unwrap();
+        save_folder_state(&mut conn, folder_id, None, 9, None, None).unwrap();
         assert_eq!(row(&conn, id), Some((None, true, false)));
 
         // Another message with the same Message-ID is not it.
@@ -1064,7 +1067,7 @@ pub(crate) mod tests {
 
         // One that isn't on the server is removed once everything has been downloaded.
         reset_folder(&mut conn, folder_id, Some(3)).unwrap();
-        save_folder_state(&mut conn, folder_id, None, 9, Some(0)).unwrap();
+        save_folder_state(&mut conn, folder_id, None, 9, Some(0), None).unwrap();
         assert_eq!(row(&conn, id), None);
     }
 

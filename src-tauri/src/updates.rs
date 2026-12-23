@@ -9,11 +9,12 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, Url};
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
+use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::db::settings;
 use crate::error::{blocking, AppError, AppResult};
-use crate::shell::{self, Shell};
+use crate::shell::Shell;
 use crate::AppState;
 
 const ENDPOINT: &str =
@@ -22,6 +23,8 @@ const PUBLIC_KEY: Option<&str> = option_env!("ACUTIS_UPDATER_PUBKEY");
 const STATUS_CHANGED: &str = "update-status";
 const FIRST_CHECK: Duration = Duration::from_secs(30);
 const CHECK_PERIOD: Duration = Duration::from_secs(12 * 60 * 60);
+/// A download that makes no progress for this long has failed.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -167,10 +170,17 @@ pub async fn download(app: &AppHandle) -> AppResult<()> {
     }
     let found = app.state::<Updates>().0.lock().unwrap().found.clone();
     let bytes = match found {
-        Some(update) => update
-            .download(|_, _| {}, || {})
-            .await
-            .map_err(|e| failed("download the update", e)),
+        Some(update) => {
+            let progress = Notify::new();
+            tokio::select! {
+                result = update.download(|_, _| progress.notify_one(), || {}) => {
+                    result.map_err(|e| failed("download the update", e))
+                }
+                _ = stalled(&progress) => {
+                    Err(failed("download the update", "the server stopped responding"))
+                }
+            }
+        }
         None => Err(AppError::App("There is no update".to_string())),
     };
     match bytes {
@@ -185,6 +195,11 @@ pub async fn download(app: &AppHandle) -> AppResult<()> {
     }
 }
 
+/// Resolves once nothing has been reported for `STALL_TIMEOUT`.
+async fn stalled(progress: &Notify) {
+    while tokio::time::timeout(STALL_TIMEOUT, progress.notified()).await.is_ok() {}
+}
+
 /// Installs the downloaded update and restarts the app. Open drafts must be saved first.
 pub async fn install(app: &AppHandle) -> AppResult<()> {
     if !begin(app, &[Phase::Ready], Phase::Installing) {
@@ -192,7 +207,9 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
             "The update isn't downloaded yet".to_string(),
         ));
     }
-    if shell::is_sending(app) {
+    // Nothing new may be sent until the app has restarted.
+    let sync = app.state::<AppState>().sync().ok().cloned();
+    if sync.as_ref().is_some_and(|s| !s.block_sending()) {
         let error = AppError::App("A message is still being sent. Try again soon".to_string());
         return Err(give_up(app, Phase::Ready, error));
     }
@@ -217,7 +234,12 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     .await;
     match result {
         Ok(()) => app.restart(),
-        Err(e) => Err(give_up(app, Phase::Ready, e)),
+        Err(e) => {
+            if let Some(sync) = sync {
+                sync.allow_sending();
+            }
+            Err(give_up(app, Phase::Ready, e))
+        }
     }
 }
 

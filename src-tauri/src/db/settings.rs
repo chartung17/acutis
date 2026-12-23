@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppResult;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     /// Closing the window keeps the app running in the system tray.
     pub close_to_tray: bool,
@@ -47,13 +47,22 @@ pub fn load(conn: &Connection) -> AppResult<Settings> {
     })
 }
 
-pub fn save(conn: &mut Connection, settings: Settings) -> AppResult<()> {
-    let tx = conn.transaction()?;
-    set_flag(&tx, CLOSE_TO_TRAY, settings.close_to_tray)?;
-    set_flag(&tx, NOTIFY_NEW_MAIL, settings.notify_new_mail)?;
-    set_flag(&tx, CHECK_FOR_UPDATES, settings.check_for_updates)?;
-    tx.commit()?;
-    Ok(())
+/// One setting to change. Changes are never sent as a whole set, which could undo others.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Setting {
+    CloseToTray,
+    NotifyNewMail,
+    CheckForUpdates,
+}
+
+pub fn save(conn: &Connection, setting: Setting, on: bool) -> AppResult<()> {
+    let key = match setting {
+        Setting::CloseToTray => CLOSE_TO_TRAY,
+        Setting::NotifyNewMail => NOTIFY_NEW_MAIL,
+        Setting::CheckForUpdates => CHECK_FOR_UPDATES,
+    };
+    set_flag(conn, key, on)
 }
 
 #[cfg(test)]
@@ -65,7 +74,7 @@ mod tests {
     fn everything_is_on_until_changed() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("test.db")).unwrap();
-        let mut conn = db.conn().unwrap();
+        let conn = db.conn().unwrap();
         let defaults = load(&conn).unwrap();
         assert!(defaults.close_to_tray && defaults.notify_new_mail && defaults.check_for_updates);
 
@@ -73,7 +82,7 @@ mod tests {
             notify_new_mail: false,
             ..defaults
         };
-        save(&mut conn, changed).unwrap();
+        save(&conn, Setting::NotifyNewMail, false).unwrap();
         assert_eq!(load(&conn).unwrap(), changed);
     }
 }

@@ -101,10 +101,10 @@ export function SettingsDialog({
     }
   };
 
-  const set = (patch: Partial<Settings>) => {
+  const set = (setting: keyof Settings) => (on: boolean) => {
     if (!view) return;
-    const settings = { ...view.settings, ...patch };
-    void change({ ...view, settings }, () => api.saveSettings(settings));
+    const settings = { ...view.settings, [setting]: on };
+    void change({ ...view, settings }, () => api.changeSetting(setting, on));
   };
 
   const isUpdating =
@@ -120,7 +120,7 @@ export function SettingsDialog({
               label="Notify me about new mail"
               checked={view.settings.notifyNewMail}
               disabled={isSaving}
-              onChange={(notifyNewMail) => set({ notifyNewMail })}
+              onChange={set("notifyNewMail")}
             />
             {view.hasTray && (
               <Option
@@ -128,7 +128,7 @@ export function SettingsDialog({
                 help="Acutis stays in the system tray and keeps checking for mail."
                 checked={view.settings.closeToTray}
                 disabled={isSaving}
-                onChange={(closeToTray) => set({ closeToTray })}
+                onChange={set("closeToTray")}
               />
             )}
             {view.startAtLogin !== null && (
@@ -149,7 +149,7 @@ export function SettingsDialog({
                 label="Check for updates automatically"
                 checked={view.settings.checkForUpdates}
                 disabled={isSaving}
-                onChange={(checkForUpdates) => set({ checkForUpdates })}
+                onChange={set("checkForUpdates")}
               />
             )}
           </div>
