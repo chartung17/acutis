@@ -299,7 +299,9 @@ impl SyncManager {
             let db = self.inner.db.clone();
             let (due, next) = blocking(move || {
                 let conn = db.conn()?;
-                Ok((draft_sync::accounts_with_uploads(&conn)?, draft_sync::next_due(&conn)?))
+                // In this order, a draft that becomes due in between is in both, not in neither.
+                let next = draft_sync::next_due(&conn)?;
+                Ok((draft_sync::accounts_with_uploads(&conn)?, next))
             })
             .await?;
             // First, as the timer this one replaced may not have got to it.
