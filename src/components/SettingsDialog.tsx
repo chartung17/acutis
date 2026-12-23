@@ -54,6 +54,7 @@ function Link({ page, children }: { page: string; children: ReactNode }) {
   return (
     <button
       type="button"
+      title={WEBSITE + page}
       onClick={() => void api.openExternalUrl(WEBSITE + page).catch(() => {})}
       className="text-blue-600 hover:underline dark:text-blue-400"
     >
@@ -112,7 +113,7 @@ export function SettingsDialog({
     updateStatus?.phase === "installing";
 
   return (
-    <Dialog title="Settings" onClose={onClose}>
+    <Dialog title="Settings" busy={isSaving} onClose={onClose}>
       <div className="space-y-4">
         {view && (
           <div className="space-y-2.5">
@@ -200,6 +201,8 @@ export function SettingsDialog({
           <button
             type="button"
             className={secondaryButtonClass}
+            // Opened again too early, the dialog would show the old value.
+            disabled={isSaving}
             onClick={onClose}
           >
             Close

@@ -42,7 +42,9 @@ describe("SettingsDialog", () => {
     show(null);
     const notify = await screen.findByLabelText("Notify me about new mail");
     fireEvent.click(notify);
+    expect(screen.getByRole("button", { name: "Close" })).toBeDisabled();
     await waitFor(() => expect(notify).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Close" })).toBeEnabled();
     expect(save).toHaveBeenCalledWith("notifyNewMail", false);
     expect(notify).not.toBeChecked();
 

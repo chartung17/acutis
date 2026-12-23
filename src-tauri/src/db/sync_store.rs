@@ -170,6 +170,8 @@ fn rehome(
              WHERE id = ?1",
             params![m.message_id, home, shown],
         )?;
+        // Otherwise the copy waits until something changes in that folder.
+        conn.execute("UPDATE folders SET remote_exists_count = NULL WHERE id = ?1", [home])?;
         if !to_views {
             conn.execute("DELETE FROM message_labels WHERE message_id = ?1", [m.message_id])?;
         } else if moved_to.is_some_and(|p| p.role == "archive") {

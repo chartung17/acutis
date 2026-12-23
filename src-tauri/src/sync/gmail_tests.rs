@@ -797,16 +797,18 @@ async fn archiving_waits_until_copies_are_combined() {
     let mut conn = server.connect().await;
     sync(&mut conn, &env).await;
     let id = env.id("inbox");
-    // A copy that was deleted, and hasn't been combined with the message yet.
+    // A copy that was deleted, from when the inbox was downloaded separately.
     let sql = format!(
-        "INSERT INTO messages (id, account_id, folder_id, remote_folder_id, message_id_header,
-            thread_id, from_name, from_addr, to_addrs, subject, snippet, body_text, date, created_at)
+        "UPDATE folders SET is_synced = 1 WHERE role = 'inbox';
+         INSERT INTO messages (id, account_id, folder_id, remote_folder_id, imap_uid,
+            message_id_header, thread_id, from_name, from_addr, to_addrs, subject, snippet,
+            body_text, date, created_at)
          SELECT id + 1000, account_id, (SELECT id FROM folders WHERE role = 'trash'),
-            remote_folder_id, message_id_header, thread_id, from_name, from_addr, to_addrs, subject,
-            snippet, body_text, date, created_at FROM messages WHERE id = {id};
+            (SELECT id FROM folders WHERE role = 'inbox'), 1, message_id_header, thread_id,
+            from_name, from_addr, to_addrs, subject, snippet, body_text, date, created_at
+         FROM messages WHERE id = {id};
          INSERT INTO pending_changes (message_id, account_id, read_changed, star_changed)
-         VALUES ({id} + 1000, {}, 0, 0);
-         UPDATE folders SET remote_exists_count = NULL;",
+         VALUES ({id} + 1000, {}, 0, 0);",
         env.account_id
     );
     env.db.conn().unwrap().execute_batch(&sql).unwrap();

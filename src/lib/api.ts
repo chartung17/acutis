@@ -160,9 +160,9 @@ export const api = {
   setStartAtLogin: (enabled: boolean) =>
     invoke<void>("set_start_at_login", { enabled }),
 
-  /** Lets the app quit after `onQuitRequested`. */
-  /** Resolves to whether the app is closing now. */
-  draftsSaved: (saved: boolean) => invoke<boolean>("drafts_saved", { saved }),
+  /** Answers `onQuitRequested`. Resolves to whether the app is closing now. */
+  draftsSaved: (request: number, saved: boolean) =>
+    invoke<boolean>("drafts_saved", { request, saved }),
 
   getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
 
@@ -176,8 +176,12 @@ export const api = {
   onUpdateStatus: (handler: (status: UpdateStatus) => void) =>
     listen<UpdateStatus>("update-status", (e) => handler(e.payload)),
 
-  onQuitRequested: (handler: () => void) =>
-    listen<null>("quit-requested", () => handler()),
+  onQuitRequested: (handler: (request: number) => void) =>
+    listen<number>("quit-requested", (e) => handler(e.payload)),
+
+  /** The app doesn't wait for the answer to this request any more. */
+  onQuitCancelled: (handler: (request: number) => void) =>
+    listen<number>("quit-cancelled", (e) => handler(e.payload)),
 
   /** The user clicked a notification about one message, or about several (`null`). */
   onOpenMail: (handler: (messageId: number | null) => void) =>
