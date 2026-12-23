@@ -345,7 +345,7 @@ export function ComposerTab({
         saved = await saveBeforeClose();
         // Files can be added while this saves.
       } while (queued !== filesQueueRef.current);
-      return saved && !filesFailedRef.current;
+      return saved && !filesFailedRef.current && !sendingRef.current;
     };
     registerCloseGuardRef.current?.(beforeClose);
     return () => {

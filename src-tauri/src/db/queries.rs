@@ -927,7 +927,8 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
              SET account_id = ?1, reply_to_message_id = ?2, mode = ?3,
                  to_addrs = ?4, cc_addrs = ?5, bcc_addrs = ?6,
                  subject = ?7, body_html = ?8, body_text = ?9, updated_at = ?10,
-                 forward_files_from = ?11
+                 -- Only ever cleared: this may have been read before the files were attached.
+                 forward_files_from = CASE WHEN ?11 IS NOT NULL THEN forward_files_from END
              WHERE id = ?12",
             params![
                 input.account_id,
@@ -988,7 +989,11 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         body_html: input.body_html.clone(),
         body_text: input.body_text.clone(),
         attachments: draft_files::list(conn, id)?,
-        forward_files_from: input.forward_files_from,
+        forward_files_from: conn.query_row(
+            "SELECT forward_files_from FROM drafts WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )?,
         updated_at: now,
     })
 }

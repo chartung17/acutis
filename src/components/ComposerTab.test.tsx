@@ -232,6 +232,32 @@ describe("ComposerTab", () => {
     expect(closed).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it("stays open when sending starts while closing", async () => {
+    let save: () => void = () => {};
+    vi.mocked(api.saveDraft).mockImplementationOnce(
+      (input) =>
+        new Promise((resolve) => {
+          save = () => resolve({ ...input, id: 7, attachments: [], updatedAt: 0 });
+        })
+    );
+    let sent: (outcome: "sent") => void = () => {};
+    vi.spyOn(api, "sendDraft").mockReturnValue(
+      new Promise((resolve) => (sent = resolve))
+    );
+    let close: (() => Promise<boolean>) | null = null;
+    renderComposer({ registerCloseGuard: (guard) => (close = guard) });
+    const closing = close!();
+    await waitFor(() => expect(api.saveDraft).toHaveBeenCalled());
+    send();
+    await act(async () => {
+      save();
+      expect(await closing).toBe(false);
+    });
+    await waitFor(() => expect(api.sendDraft).toHaveBeenCalled());
+    await act(async () => sent("sent"));
+    expect(onClose).toHaveBeenCalled();
+  });
+
   it("carries the original's files along when forwarding", async () => {
     const attach = vi
       .spyOn(api, "attachFromMessage")
