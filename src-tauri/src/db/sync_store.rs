@@ -87,13 +87,7 @@ fn find_rehomed(
                        OR shown.role = 'archive' AND (shown.id <> home.id OR EXISTS
                             (SELECT 1 FROM message_labels ml
                              WHERE ml.message_id = m.id AND ml.label = ?2))
-                     THEN shown.role END,
-                (SELECT v.imap_path
-                 FROM message_labels ml
-                 JOIN folders v ON v.label = ml.label OR (v.role = 'inbox' AND ml.label = ?2)
-                 WHERE ml.message_id = m.id AND v.account_id = m.account_id AND v.is_synced = 0
-                 ORDER BY v.role = 'inbox' DESC, v.role = 'sent' DESC
-                 LIMIT 1)
+                     THEN shown.role END
          FROM pending_changes p
          JOIN messages m ON m.id = p.message_id
          JOIN folders home ON home.id = m.remote_folder_id
@@ -101,7 +95,6 @@ fn find_rehomed(
          WHERE p.account_id = ?1 AND m.message_id_header IS NOT NULL",
     )?;
     let rows = stmt.query_map(params![account_id, INBOX_LABEL], |r| {
-        let labelled: Option<String> = r.get(5)?;
         Ok((
             Rehomed {
                 message_id: r.get(0)?,
@@ -110,19 +103,30 @@ fn find_rehomed(
                 moved_to: r.get(4)?,
             },
             r.get::<_, String>(3)?,
-            labelled,
         ))
     })?;
+    let mut labelled = conn.prepare(
+        "SELECT v.imap_path
+         FROM message_labels ml
+         JOIN folders v ON v.label = ml.label OR (v.role = 'inbox' AND ml.label = ?3)
+         WHERE ml.message_id = ?1 AND v.account_id = ?2 AND v.is_synced = 0
+         ORDER BY v.role = 'inbox' DESC, v.role = 'sent' DESC, v.imap_path",
+    )?;
     let mut found = Vec::new();
     for row in rows {
-        let (mut message, role, labelled) = row?;
+        let (mut message, role) = row?;
         let current = plan(&message.home);
         if current.is_some_and(|p| p.is_synced) {
             continue;
         }
         let home = match all_mail {
             Some(all_mail) => current.map(|_| all_mail.path.clone()),
-            None => labelled.filter(|path| role == "archive" && plan(path).is_some()),
+            None if role == "archive" => labelled
+                .query_map(params![message.message_id, account_id, INBOX_LABEL], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?
+                .into_iter()
+                .find(|path| plan(path).is_some()),
+            None => None,
         };
         if let Some(home) = home {
             message.home = home;

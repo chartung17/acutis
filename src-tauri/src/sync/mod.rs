@@ -293,6 +293,10 @@ impl SyncManager {
         open: impl FnOnce(&str) -> AppResult<()> + Send + 'static,
     ) -> AppResult<i64> {
         let client = self.inner.google()?;
+        // Only one can wait for the browser at a time.
+        self.cancel_google_sign_in();
+        // Before anything is awaited, so that cancelling is never missed.
+        let cancelled = self.inner.cancel_sign_in.notified();
         let expected = match existing {
             Some(id) => {
                 let db = self.inner.db.clone();
@@ -301,9 +305,6 @@ impl SyncManager {
             }
             None => None,
         };
-        // Only one can wait for the browser at a time.
-        self.cancel_google_sign_in();
-        let cancelled = self.inner.cancel_sign_in.notified();
         let prepare = async {
             let hint = expected.as_ref().map(|a| a.email.as_str());
             let signed_in = oauth::sign_in(client, &self.inner.tls, hint, open).await?;
@@ -379,22 +380,12 @@ impl SyncManager {
             let conn = inner.db.conn()?;
             let known = accounts::find_live_account(&conn, &account.email)?;
             let (new_key, old_key) = (oauth_key(&account.email), password_key(&account.email));
-            inner.secrets.set(&new_key, &refresh_token)?;
-            let saved = match &known {
-                // The password goes first, so that a keychain failure can't leave it behind.
-                Some(known) => inner
-                    .secrets
-                    .delete(&old_key)
-                    .and_then(|()| accounts::update_connection(&conn, known.id, &account))
-                    .map(|()| known.id),
-                None => accounts::insert_account(&conn, &account),
-            };
-            if saved.is_err() && known.is_none_or(|k| k.auth_type != OAUTH) {
-                if let Err(e) = inner.secrets.delete(&new_key) {
-                    tracing::warn!(error = %e, "could not delete an unused Google sign-in");
+            inner.replace_secret(&new_key, &refresh_token, &old_key, || match &known {
+                Some(known) => {
+                    accounts::update_connection(&conn, known.id, &account).map(|()| known.id)
                 }
-            }
-            saved
+                None => accounts::insert_account(&conn, &account),
+            })
         })
         .await?;
         self.inner.remember_token(id, signed_in.access).await;
@@ -439,19 +430,16 @@ impl SyncManager {
         blocking(move || {
             let _guard = inner.accounts_lock.lock().unwrap();
             inner.check_unchanged(&account)?;
-            if account.auth_type == OAUTH {
-                // First, so that a keychain failure can't leave it behind unnoticed.
-                inner.secrets.delete(&oauth_key(&account.email))?;
-            }
-            inner
-                .secrets
-                .set(&password_key(&account.email), &password)?;
-            if account.auth_type == OAUTH {
+            let conn = inner.db.conn()?;
+            let (new_key, old_key) = (password_key(&account.email), oauth_key(&account.email));
+            inner.replace_secret(&new_key, &password, &old_key, || {
+                if account.auth_type != OAUTH {
+                    return Ok(());
+                }
                 let mut switched = account.clone();
                 switched.auth_type = "password".to_string();
-                accounts::update_connection(&*inner.db.conn()?, account.id, &switched)?;
-            }
-            Ok(())
+                accounts::update_connection(&conn, account.id, &switched)
+            })
         })
         .await?;
         self.inner.access_tokens.lock().await.remove(&id);
@@ -644,6 +632,38 @@ pub fn imap_server(account: &AccountConfig) -> AppResult<ServerConfig> {
 }
 
 impl Inner {
+    /// Saves a sign-in, deletes the one it replaces, and then runs `save`. If any of that fails,
+    /// both are put back as they were, so the account can still sign in.
+    fn replace_secret<T>(
+        &self,
+        new_key: &str,
+        secret: &str,
+        old_key: &str,
+        save: impl FnOnce() -> AppResult<T>,
+    ) -> AppResult<T> {
+        let before = [
+            (new_key, self.secrets.get(new_key)?),
+            (old_key, self.secrets.get(old_key)?),
+        ];
+        let result = self
+            .secrets
+            .set(new_key, secret)
+            .and_then(|()| self.secrets.delete(old_key))
+            .and_then(|()| save());
+        if result.is_err() {
+            for (key, previous) in before {
+                let restored = match previous {
+                    Some(previous) => self.secrets.set(key, &previous),
+                    None => self.secrets.delete(key),
+                };
+                if let Err(e) = restored {
+                    tracing::warn!(error = %e, "could not restore a saved sign-in");
+                }
+            }
+        }
+        result
+    }
+
     /// Fails if the account was removed or replaced since `account` was loaded. Call with
     /// `accounts_lock` held.
     fn check_unchanged(&self, account: &AccountConfig) -> AppResult<()> {

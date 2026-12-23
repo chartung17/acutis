@@ -614,7 +614,7 @@ async fn local_changes_survive_switching_between_folders_and_labels() {
         selectable: true,
         special_use,
     };
-    // All Mail hidden from IMAP: every folder is downloaded separately.
+    // All Mail and one label hidden from IMAP: every other folder is downloaded separately.
     let plain = super::folders::plan_folders(&[
         mailbox("INBOX", None),
         mailbox("[Gmail]/Sent Mail", Some("sent")),
@@ -624,6 +624,17 @@ async fn local_changes_survive_switching_between_folders_and_labels() {
 
     // Each made offline: archive from the inbox, star a labelled message, delete a sent one.
     let ids = ["inbox", "archived", "sent"].map(|s| env.id(s));
+    // Also has a label whose folder is hidden, and comes first.
+    env.db
+        .conn()
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO folders (account_id, name, role, imap_path, label, is_synced)
+             VALUES ({}, 'A', 'custom', 'A', 'A', 0);
+             INSERT INTO message_labels (message_id, label) VALUES ({}, 'A');",
+            env.account_id, ids[1]
+        ))
+        .unwrap();
     env.mutate(|c| queries::archive_messages(c, &ids[..1]));
     env.mutate(|c| queries::set_messages_starred(c, &ids[1..2], true));
     env.mutate(|c| queries::delete_messages(c, &ids[2..], false));
@@ -770,6 +781,18 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
     };
     let (result, ()) = tokio::join!(waiting, cancel);
     assert!(result.unwrap_err().to_string().contains("cancelled"));
+
+    // Cancelled while still looking up the account.
+    let waiting = m.manager.sign_in_with_google(
+        Some(env.account_id),
+        String::new(),
+        providers::gmail(),
+        |_| Ok(()),
+    );
+    let cancel = async { m.manager.cancel_google_sign_in() };
+    let both = async { tokio::join!(biased; waiting, cancel) };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), both).await.unwrap();
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
     assert_eq!(m.secrets.get(&oauth_key("other@example.com")).unwrap(), None);
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM accounts"), "1");
 }
@@ -884,6 +907,22 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     };
     assert!(matches!(save("wrong").await, Err(AppError::Auth(_))));
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
+    // If the account can't be changed, it keeps its working sign-in.
+    let fail_updates = |fail: bool| {
+        let sql = match fail {
+            true => {
+                "CREATE TRIGGER fail BEFORE UPDATE OF auth_type ON accounts
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            }
+            false => "DROP TRIGGER fail",
+        };
+        env.db.conn().unwrap().execute_batch(sql).unwrap();
+    };
+    fail_updates(true);
+    assert!(save("access-1").await.unwrap_err().to_string().contains("disk full"));
+    assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
+    assert_eq!(m.secrets.get(&password_key(USER)).unwrap().unwrap(), "app password");
+    fail_updates(false);
     assert_eq!(save("access-1").await.unwrap(), env.account_id);
     assert_eq!(env.text("SELECT auth_type FROM accounts"), OAUTH);
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap().unwrap(), "refresh-1");
@@ -903,6 +942,12 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     // Without Google, the account can go back to a password.
     let config = accounts::get_live_account(&env.db.conn().unwrap(), env.account_id);
     let config = config.unwrap().unwrap();
+    fail_updates(true);
+    let failed = m.manager.replace_password(config.clone(), "secret".to_string()).await;
+    assert!(failed.unwrap_err().to_string().contains("disk full"));
+    assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap().unwrap(), "refresh-1");
+    assert_eq!(m.secrets.get(&password_key(USER)).unwrap(), None);
+    fail_updates(false);
     m.manager.replace_password(config, "secret".to_string()).await.unwrap();
     assert_eq!(env.text("SELECT auth_type FROM accounts"), "password");
     assert_eq!(m.secrets.get(&oauth_key(USER)).unwrap(), None);
