@@ -15,7 +15,7 @@ use crate::db::queries;
 use crate::db::settings::{self, Setting, Settings};
 use crate::error::{blocking, AppResult};
 use crate::sync::SendingBlock;
-use crate::{notifier, AppState};
+use crate::{notifier, updates, AppState};
 
 const MAIN_WINDOW: &str = "main";
 /// Passed when the app starts at login, so that it starts hidden.
@@ -47,11 +47,15 @@ struct Refused {
     at: Instant,
     /// Drafts that were being sent. Sending others isn't interrupted.
     sending: HashSet<i64>,
+    /// Whether an update was being installed. One started later isn't interrupted.
+    installing: bool,
 }
 
 impl Refused {
-    fn can_force(&self, sending: &HashSet<i64>) -> bool {
-        self.at.elapsed() < FORCE_PERIOD && sending.is_subset(&self.sending)
+    fn can_force(&self, sending: &HashSet<i64>, installing: bool) -> bool {
+        self.at.elapsed() < FORCE_PERIOD
+            && sending.is_subset(&self.sending)
+            && (self.installing || !installing)
     }
 }
 
@@ -224,7 +228,7 @@ async fn first_time_hidden(app: &AppHandle) -> AppResult<bool> {
 pub fn request_quit(app: &AppHandle) {
     let shell = app.state::<Shell>();
     let refused = shell.refused.lock().unwrap().take();
-    if refused.is_some_and(|r| r.can_force(&drafts_being_sent(app))) {
+    if refused.is_some_and(|r| r.can_force(&drafts_being_sent(app), updates::is_installing(app))) {
         app.exit(0);
         return;
     }
@@ -245,6 +249,7 @@ pub fn request_quit(app: &AppHandle) {
                 *shell.refused.lock().unwrap() = Some(Refused {
                     at: Instant::now(),
                     sending: drafts_being_sent(&app),
+                    installing: updates::is_installing(&app),
                 });
                 shell.is_quitting.store(false, Ordering::SeqCst);
                 show_window(&app);
@@ -327,16 +332,20 @@ mod tests {
     }
 
     #[test]
-    fn quitting_is_not_forced_while_something_else_is_sent() {
+    fn quitting_is_not_forced_once_something_else_is_sent_or_installed() {
         let mut refused = Refused {
             at: Instant::now(),
             sending: HashSet::from([1]),
+            installing: false,
         };
-        assert!(refused.can_force(&HashSet::new()));
-        assert!(refused.can_force(&HashSet::from([1])));
-        assert!(!refused.can_force(&HashSet::from([1, 2])));
+        assert!(refused.can_force(&HashSet::new(), false));
+        assert!(refused.can_force(&HashSet::from([1]), false));
+        assert!(!refused.can_force(&HashSet::from([1, 2]), false));
+        assert!(!refused.can_force(&HashSet::new(), true));
+        refused.installing = true;
+        assert!(refused.can_force(&HashSet::new(), true));
         refused.at -= FORCE_PERIOD;
-        assert!(!refused.can_force(&HashSet::new()));
+        assert!(!refused.can_force(&HashSet::new(), false));
     }
 
     #[test]

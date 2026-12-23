@@ -30,7 +30,7 @@ jobs:
     outputs:
       release-id: ${{ steps.draft.outputs.id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check the versions
@@ -98,7 +98,7 @@ jobs:
       contents: write
     # No caches: another workflow could have written to them, and these builds are signed.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install Tauri Linux dependencies
@@ -112,7 +112,7 @@ jobs:
             patchelf \
             libssl-dev \
             xdg-utils
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -161,7 +161,7 @@ jobs:
       # Only visible with write access while it's a draft.
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Check that every download and update is there
