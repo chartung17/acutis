@@ -266,13 +266,17 @@ impl SyncManager {
             Ok(ids)
         })
         .await?;
+        self.wake(ids);
+        Ok(())
+    }
+
+    fn wake(&self, account_ids: impl IntoIterator<Item = i64>) {
         let runners = self.inner.runners.lock().unwrap();
-        for id in ids {
+        for id in account_ids {
             if let Some(runner) = runners.get(&id) {
                 runner.wake.notify.notify_one();
             }
         }
-        Ok(())
     }
 
     /// Call when drafts were changed. They are uploaded once they are left alone for a while.
@@ -293,10 +297,15 @@ impl SyncManager {
     async fn upload_when_due(&self) -> AppResult<()> {
         loop {
             let db = self.inner.db.clone();
-            let next = blocking(move || draft_sync::next_due(&*db.conn()?)).await?;
+            let (due, next) = blocking(move || {
+                let conn = db.conn()?;
+                Ok((draft_sync::accounts_with_uploads(&conn)?, draft_sync::next_due(&conn)?))
+            })
+            .await?;
+            // First, as the timer this one replaced may not have got to it.
+            self.wake(due);
             let Some(wait) = next else { return Ok(()) };
             tokio::time::sleep(wait).await;
-            self.push_changes().await?;
         }
     }
 

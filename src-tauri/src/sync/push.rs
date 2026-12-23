@@ -139,7 +139,11 @@ async fn delete_through_trash(
         if let Some(new_uid) = new_uids.get(uid) {
             trashed.push(*new_uid);
         } else if let Some(message_id) = message_ids.get(uid) {
-            trashed.extend(conn.find_message(message_id).await?);
+            // Other apps may reuse the Message-ID for another version. Then it isn't clear which
+            // one to delete, and Gmail empties the trash after a while anyway.
+            if let [new_uid] = conn.find_messages(message_id).await?[..] {
+                trashed.push(new_uid);
+            }
         }
     }
     for chunk in trashed.chunks(UIDS_PER_COMMAND) {

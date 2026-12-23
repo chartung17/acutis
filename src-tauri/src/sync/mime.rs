@@ -163,37 +163,58 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
 }
 
 /// Whether HTML has more than the plain paragraphs and line breaks that some apps always use.
-/// Styles that don't change how text looks, such as line breaking rules, are ignored.
 fn has_formatting(html: &str) -> bool {
     const TAGS: &[&str] = &[
         "a", "b", "strong", "i", "em", "u", "s", "strike", "font", "img", "table", "ul", "ol", "h1",
         "h2", "h3", "h4", "h5", "h6", "pre", "code", "hr", "blockquote", "center", "big", "small",
         "sub", "sup", "del", "ins", "mark", "tt",
     ];
-    const STYLES: &[&str] = &[
-        "font", "color", "background", "text-decoration", "text-align", "text-indent",
-        "margin-left", "padding-left", "border",
-    ];
     html.split('<').skip(1).any(|rest| {
         let end = rest
             .find(|c: char| !c.is_ascii_alphanumeric())
             .unwrap_or(rest.len());
         let name = rest[..end].to_ascii_lowercase();
-        // A style sheet is the text after its tag.
-        let details = if name == "style" {
-            &rest[end..]
-        } else {
-            rest[end..].split('>').next().unwrap_or_default()
+        if name == "style" {
+            // The style sheet is the text after the tag.
+            let css = rest.split_once('>').map_or("", |(_, css)| css);
+            return css.split(['{', '}', ';']).any(changes_look);
         }
-        .to_ascii_lowercase()
-        .split_ascii_whitespace()
-        .fold(String::new(), |all, word| all + " " + word)
-        .replace(" =", "=");
-        let is_styled = name == "style" || details.contains("style=");
+        let attributes = rest[end..]
+            .split('>')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .split_ascii_whitespace()
+            .fold(String::new(), |all, word| all + " " + word)
+            .replace(" =", "=");
+        let style = attributes.split_once("style=").map_or("", |(_, value)| {
+            let value = value.trim_start();
+            match value.chars().next() {
+                Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
+                _ => value.split(' ').next().unwrap_or_default(),
+            }
+        });
         TAGS.contains(&name.as_str())
-            || is_styled && STYLES.iter().any(|style| details.contains(style))
-            || !name.is_empty() && (details.contains(" align=") || details.contains("bgcolor="))
+            || style.split(';').any(changes_look)
+            || !name.is_empty()
+                && (attributes.contains(" align=") || attributes.contains("bgcolor="))
     })
+}
+
+/// Whether a CSS declaration changes how text looks. Only what some apps add to all text, such as
+/// rules for breaking lines, is known not to.
+fn changes_look(declaration: &str) -> bool {
+    const PLAIN: &[&str] = &[
+        "line-break", "word-break", "word-wrap", "overflow-wrap", "white-space", "direction",
+    ];
+    let Some((property, value)) = declaration.split_once(':') else {
+        return false;
+    };
+    let property = property.trim().to_ascii_lowercase();
+    let is_spacing = property.starts_with("margin") || property.starts_with("padding");
+    !(PLAIN.contains(&property.as_str())
+        || property.starts_with("-webkit-")
+        || is_spacing && !value.contains(|c: char| ('1'..='9').contains(&c)))
 }
 
 fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
@@ -434,12 +455,21 @@ mod tests {
         let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
         assert!(!plain.loses_formatting);
         assert!(plain.body_text.contains("hello") && plain.body_text.contains("there"));
-        assert!(!html("<body style=\"line-break: after-white-space;\">hi</body>").loses_formatting);
+        for plain in [
+            "<body style=\"overflow-wrap: break-word; -webkit-nbsp-mode: space; \
+             line-break: after-white-space;\">hi</body>",
+            "<style>p { margin: 0 }</style><p style='margin:0px; padding: 0'>hi</p>",
+        ] {
+            assert!(!html(plain).loses_formatting, "{plain}");
+        }
         for formatted in [
             "<div>an <B>important</B> word</div>",
             "<div STYLE=\"font-weight:bold\">important</div>",
             "<div style = \"font-weight:bold\">important</div>",
             "<style>p { color: red }</style><p>important</p>",
+            "<div style='letter-spacing:0.2em'>hello</div>",
+            "<div style=color:red>hello</div>",
+            "<div style=\"margin: 0 0 0 40px\">hello</div>",
             "<p\nalign =\n\"center\">hello</p>",
             "<p align=\"center\">hello</p>",
         ] {

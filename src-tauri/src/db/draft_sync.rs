@@ -289,8 +289,8 @@ pub fn reset(
     in_use: &Mutex<DraftUse>,
 ) -> AppResult<()> {
     for (uid, id) in local_uids(conn, folder_id)? {
-        if !remove_unchanged(conn, id, uid, in_use)? {
-            detach(conn, id, uid)?;
+        if !remove_unchanged(conn, folder_id, id, uid, in_use)? {
+            detach(conn, folder_id, id, uid)?;
         }
     }
     sync_store::reset_folder(conn, folder_id, uid_validity)
@@ -307,9 +307,10 @@ pub fn local_uids(conn: &Connection, folder_id: i64) -> AppResult<HashMap<u32, i
     Ok(uids)
 }
 
-/// Removes a draft here, unless it was changed or is in use.
+/// Removes a draft here, unless it was changed, is in use or has another copy by now.
 fn remove_unchanged(
     conn: &mut Connection,
+    folder_id: i64,
     draft_id: i64,
     uid: u32,
     in_use: &Mutex<DraftUse>,
@@ -323,19 +324,20 @@ fn remove_unchanged(
     }
     let removed = tx.execute(
         "DELETE FROM drafts
-         WHERE id = ?1 AND imap_uid = ?2 AND synced_revision = revision AND send_attempted = 0",
-        params![draft_id, uid],
+         WHERE id = ?1 AND imap_uid = ?2 AND remote_folder_id = ?3
+           AND synced_revision = revision AND send_attempted = 0",
+        params![draft_id, uid, folder_id],
     )?;
     tx.commit()?;
     Ok(removed > 0)
 }
 
 /// Makes a draft one that the server doesn't have.
-fn detach(conn: &Connection, draft_id: i64, uid: u32) -> AppResult<()> {
+fn detach(conn: &Connection, folder_id: i64, draft_id: i64, uid: u32) -> AppResult<()> {
     conn.execute(
         "UPDATE drafts SET imap_uid = NULL, synced_revision = NULL
-         WHERE id = ?1 AND imap_uid = ?2",
-        params![draft_id, uid],
+         WHERE id = ?1 AND imap_uid = ?2 AND remote_folder_id = ?3",
+        params![draft_id, uid, folder_id],
     )?;
     Ok(())
 }
@@ -345,25 +347,29 @@ fn detach(conn: &Connection, draft_id: i64, uid: u32) -> AppResult<()> {
 /// they are deleted when they are closed without changes.
 pub fn remove_gone(
     conn: &mut Connection,
+    folder_id: i64,
     gone: &[(u32, i64)],
     in_use: &Mutex<DraftUse>,
 ) -> AppResult<bool> {
     let mut settled = true;
     for (uid, id) in gone {
-        if remove_unchanged(conn, *id, *uid, in_use)? {
+        if remove_unchanged(conn, folder_id, *id, *uid, in_use)? {
             continue;
         }
         let tx = immediate(conn)?;
-        let changed = tx
-            .prepare(
-                "SELECT 1 FROM drafts
-                 WHERE id = ?1 AND (synced_revision IS NOT revision OR send_attempted = 1)",
-            )?
-            .exists([id])?;
-        if changed {
-            detach(&tx, *id, *uid)?;
-        } else {
-            settled = false;
+        // `None` if it moved to another account, whose copy isn't affected.
+        let changed: Option<bool> = tx
+            .query_row(
+                "SELECT synced_revision IS NOT revision OR send_attempted = 1 FROM drafts
+                 WHERE id = ?1 AND imap_uid = ?2 AND remote_folder_id = ?3",
+                params![id, uid, folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match changed {
+            Some(true) => detach(&tx, folder_id, *id, *uid)?,
+            Some(false) => settled = false,
+            None => {}
         }
         tx.commit()?;
     }

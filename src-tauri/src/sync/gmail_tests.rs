@@ -1266,6 +1266,29 @@ async fn replaced_drafts_do_not_pile_up_in_gmail() {
     server.state.lock().unwrap().find("plan").folder = TRASH.to_string();
     sync(&mut conn, &env).await;
     assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
+
+    // Several versions in the trash have its Message-ID: none is deleted.
+    let id = env.write_draft("plan", "one");
+    sync(&mut conn, &env).await;
+    env.discard_draft(id);
+    {
+        let mut state = server.state.lock().unwrap();
+        state.find("plan").folder = TRASH.to_string();
+        let raw = state.find("plan").raw.clone();
+        state.deliver("copy", 9, &[], &[]);
+        let copy = state.find("copy");
+        (copy.folder, copy.raw) = (TRASH.to_string(), raw);
+    }
+    sync(&mut conn, &env).await;
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", "plan,plan"));
+
+    // Without the trash, old versions couldn't be deleted, so nothing is uploaded.
+    env.write_draft("local", "one");
+    env.db.conn().unwrap()
+        .execute("UPDATE folders SET exists_remote = 0 WHERE role = 'trash'", [])
+        .unwrap();
+    assert!(!drafts::push(&mut conn, &env.db, env.account_id, true).await.unwrap());
+    assert_eq!((stored(DRAFTS).as_str(), env.drafts().as_str()), ("", "local: one!"));
 }
 
 #[tokio::test]

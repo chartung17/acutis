@@ -177,7 +177,7 @@ pub async fn pull(
     let (db, modseq, exists) = (db.clone(), mailbox.highest_modseq, mailbox.exists);
     blocking(move || {
         let mut conn = db.conn()?;
-        let settled = draft_sync::remove_gone(&mut conn, &gone, &in_use)?;
+        let settled = draft_sync::remove_gone(&mut conn, folder_id, &gone, &in_use)?;
         if complete {
             draft_sync::finish_pull(&mut conn, account_id, &discarded)?;
         }
@@ -206,6 +206,15 @@ pub async fn push(
     let Some(folder) = drafts_folder(conn, db, account_id).await? else {
         return Ok(false);
     };
+    if conn.caps.gmail {
+        // Without the trash, every replaced version would stay in All Mail.
+        let (db, folder_id) = (db.clone(), folder.id);
+        let trash = blocking(move || draft_sync::trash_for(&*db.conn()?, folder_id)).await?;
+        if trash.is_none() || !conn.caps.uid_move {
+            tracing::warn!("drafts stay on this computer: Gmail's trash isn't available");
+            return Ok(false);
+        }
+    }
     ensure_exists(conn, &folder).await?;
     let Some(mailbox) = unless_refused(conn.select(&folder.path).await, "open the drafts folder")?
     else {

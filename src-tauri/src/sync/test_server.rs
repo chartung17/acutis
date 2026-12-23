@@ -1327,11 +1327,13 @@ async fn a_draft_opened_while_syncing_is_not_removed() {
     let id = env.write_draft("open", "text");
     sync(&mut conn, &env).await;
     let in_use = Arc::new(Mutex::new(DraftUse::default()));
+    let folder = draft_sync::drafts_folder(&env.db.conn().unwrap(), env.account_id);
+    let folder = folder.unwrap().unwrap().id;
     let mut opening = in_use.lock().unwrap();
     let removal = {
         let (db, in_use) = (env.db.clone(), in_use.clone());
         std::thread::spawn(move || {
-            draft_sync::remove_gone(&mut db.conn().unwrap(), &[(1, id)], &in_use).unwrap()
+            draft_sync::remove_gone(&mut db.conn().unwrap(), folder, &[(1, id)], &in_use).unwrap()
         })
     };
     std::thread::sleep(Duration::from_millis(200));
@@ -1342,7 +1344,11 @@ async fn a_draft_opened_while_syncing_is_not_removed() {
     // Closed again.
     let gone = [(1, id)];
     in_use.lock().unwrap().open.clear();
-    assert!(draft_sync::remove_gone(&mut env.db.conn().unwrap(), &gone, &in_use).unwrap());
+    let conn = &mut *env.db.conn().unwrap();
+    // The same UID in another folder is another copy, such as in an account it moved to.
+    assert!(draft_sync::remove_gone(conn, folder + 1, &gone, &in_use).unwrap());
+    assert_eq!(env.drafts(), "open: text");
+    assert!(draft_sync::remove_gone(conn, folder, &gone, &in_use).unwrap());
     assert_eq!(env.drafts(), "");
 }
 
@@ -1400,13 +1406,8 @@ async fn drafts_changed_just_before_quitting_are_uploaded_after_starting() {
         .execute("UPDATE drafts SET changed_at = unixepoch() - 4", [])
         .unwrap();
     h.manager.start_all().unwrap();
-    let limit = Duration::from_secs(20);
-    eventually("the first sync", limit, || {
-        h.manager.statuses().iter().any(|s| s.state == SyncState::Idle)
-    })
-    .await;
-    assert_eq!(server.on_server("Drafts"), "");
-    eventually("the upload", limit, || server.on_server("Drafts").contains("late")).await;
+    // The first sync normally comes too early for it, and the next would only be minutes later.
+    eventually("the upload", Duration::from_secs(20), || server.on_server("Drafts").contains("late")).await;
 }
 
 #[tokio::test]
