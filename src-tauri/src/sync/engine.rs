@@ -23,6 +23,8 @@ const SIZE_CHUNK: usize = 500;
 pub trait Progress: Send + Sync {
     /// `remaining` is how many messages are still to be downloaded in this folder.
     fn mail_changed(&self, remaining: usize);
+    /// Unread messages arrived since the last sync. They may not be in the inbox.
+    fn mail_arrived(&self, _message_ids: Vec<i64>) {}
 }
 
 /// Refreshes the folder list from the server.
@@ -135,6 +137,8 @@ async fn sync_folder(
     let mailbox = conn.select(&folder.path).await?;
     let mut complete_state = folder.remote_exists.zip(Some(folder.last_uid));
     let mut known_modseq = folder.highest_modseq;
+    // Mail after this is new. Only the folder that receives new mail is announced.
+    let mut announce_after = folder.announce_after.filter(|_| folder.is_primary);
 
     if mailbox.uid_validity != folder.uid_validity {
         let db = db.clone();
@@ -143,6 +147,7 @@ async fn sync_folder(
             .await?;
         complete_state = None;
         known_modseq = None;
+        announce_after = None;
         if folder.uid_validity.is_some() {
             progress.mail_changed(0);
         }
@@ -193,16 +198,20 @@ async fn sync_folder(
     let mut missing: Vec<u32> = remote.difference(&local).copied().collect();
     missing.sort_unstable_by(|a, b| b.cmp(a));
     let mut remaining = missing.len();
-    let mut failed = 0;
+    let mut failed: Vec<u32> = Vec::new();
     let mut handled = 0;
     let mut rest = missing.as_slice();
     while !rest.is_empty() && handled < budget {
         let (chunk, later) = rest.split_at(rest.len().min(SIZE_CHUNK).min(budget));
-        let result =
-            download(conn, db, account_id, folder_id, chunk, &mut remaining, progress).await?;
+        let target = Target {
+            account_id,
+            folder_id,
+            announce_after,
+        };
+        let result = download(conn, db, target, chunk, &mut remaining, progress).await?;
         // Drafts don't count: they are found missing every time, and would use up the budget.
         handled += chunk.len() - result.drafts;
-        failed += result.failed;
+        failed.extend(result.failed);
         rest = later;
     }
     if !rest.is_empty() {
@@ -242,9 +251,12 @@ async fn sync_folder(
     let db = db.clone();
     let modseq = mailbox.highest_modseq;
     // Without the count the folder never looks unchanged, so failed messages are tried again.
-    let exists = (failed == 0).then_some(mailbox.exists);
+    let exists = failed.is_empty().then_some(mailbox.exists);
+    let unannounced =
+        announce_after.and_then(|after| failed.into_iter().filter(|uid| *uid > after).min());
     blocking(move || {
-        sync_store::save_folder_state(&mut *db.conn()?, folder_id, modseq, last_uid, exists)
+        let conn = &mut *db.conn()?;
+        sync_store::save_folder_state(conn, folder_id, modseq, last_uid, exists, unannounced)
     })
     .await?;
     Ok(false)
@@ -252,17 +264,24 @@ async fn sync_folder(
 
 struct Downloaded {
     /// Messages the server failed to deliver.
-    failed: usize,
+    failed: Vec<u32>,
     /// Messages skipped because Gmail labels them as drafts. Not all of them have the draft flag.
     drafts: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    account_id: i64,
+    folder_id: i64,
+    /// Messages with a higher UID are new mail.
+    announce_after: Option<u32>,
 }
 
 /// Downloads `uids` (newest first), counting down `remaining`.
 async fn download(
     conn: &mut ImapConnection,
     db: &Database,
-    account_id: i64,
-    folder_id: i64,
+    target: Target,
     uids: &[u32],
     remaining: &mut usize,
     progress: &dyn Progress,
@@ -288,28 +307,47 @@ async fn download(
     *remaining = remaining.saturating_sub(drafts.len());
     sized.sort_unstable_by(|a, b| b.cmp(a));
     sized.dedup_by_key(|(uid, _)| *uid);
-    let mut delivered = 0;
+    let mut delivered: HashSet<u32> = HashSet::new();
 
     for (batch, partial) in batches(&sized) {
         let fetched = fetch_batch(conn, &batch, partial).await?;
-        delivered += fetched.iter().filter(|m| m.body.is_some()).count();
+        delivered.extend(fetched.iter().filter(|m| m.body.is_some()).map(|m| m.uid));
         let db = db.clone();
-        let stored = blocking(move || {
+        let count = batch.len();
+        let (stored, arrived) = blocking(move || {
             let messages: Vec<IncomingMessage> = fetched
                 .into_iter()
                 .filter_map(|m| to_incoming(m, partial))
                 .collect();
-            sync_store::insert_messages(&mut *db.conn()?, account_id, folder_id, &messages)
+            let conn = &mut *db.conn()?;
+            let Target {
+                account_id,
+                folder_id,
+                announce_after,
+            } = target;
+            let stored = sync_store::insert_messages(conn, account_id, folder_id, &messages)?;
+            let arrived = match announce_after {
+                Some(uid) => sync_store::unread_after(conn, folder_id, uid, &batch)?,
+                None => Vec::new(),
+            };
+            Ok((stored, arrived))
         })
         .await?;
-        *remaining = remaining.saturating_sub(batch.len());
+        *remaining = remaining.saturating_sub(count);
         if stored > 0 {
             progress.mail_changed(*remaining);
         }
+        if !arrived.is_empty() {
+            progress.mail_arrived(arrived);
+        }
     }
     Ok(Downloaded {
-        failed: uids.len().saturating_sub(delivered + drafts.len()),
         drafts: drafts.len(),
+        failed: uids
+            .iter()
+            .filter(|uid| !delivered.contains(uid) && !drafts.contains(uid))
+            .copied()
+            .collect(),
     })
 }
 

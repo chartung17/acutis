@@ -18,6 +18,12 @@ import type {
   DraftAttachment,
 } from "../types/mail";
 
+/**
+ * Saves the draft and resolves to whether the tab can close. It can't while the message is being
+ * sent, unless its draft is in `ignoredSends`.
+ */
+export type CloseGuard = (ignoredSends?: number[]) => Promise<boolean>;
+
 interface ComposerTabProps {
   accounts: Account[];
   initialAccountId: number;
@@ -41,7 +47,7 @@ interface ComposerTabProps {
     initialBody?: string;
   }) => void;
   onDraftSaved?: (draft: Draft) => void;
-  registerCloseGuard?: (guard: (() => Promise<boolean>) | null) => void;
+  registerCloseGuard?: (guard: CloseGuard | null) => void;
   onClose: () => void;
 }
 
@@ -307,8 +313,10 @@ export function ComposerTab({
 
   useEffect(() => {
     mountedRef.current = true;
-    const saveBeforeClose = async (): Promise<boolean> => {
-      if (sendingRef.current) return false;
+    const isSending = (ignoredSends: number[]) =>
+      sendingRef.current && !ignoredSends.includes(draftIdRef.current ?? -1);
+    const saveBeforeClose = async (ignoredSends: number[]): Promise<boolean> => {
+      if (isSending(ignoredSends)) return false;
       if (discardPromiseRef.current) {
         return await discardPromiseRef.current;
       }
@@ -334,7 +342,7 @@ export function ComposerTab({
         saveStateRef.current !== "not_found"
       );
     };
-    const beforeClose = async (): Promise<boolean> => {
+    const beforeClose: CloseGuard = async (ignoredSends = []) => {
       // Reopening the draft must show every file that will be sent.
       filesFailedRef.current = false;
       let queued;
@@ -342,10 +350,12 @@ export function ComposerTab({
       do {
         queued = filesQueueRef.current;
         await queued;
-        saved = await saveBeforeClose();
+        saved = await saveBeforeClose(ignoredSends);
         // Files can be added while this saves.
       } while (queued !== filesQueueRef.current);
-      return saved && !filesFailedRef.current && !sendingRef.current;
+      return (
+        saved && !filesFailedRef.current && !isSending(ignoredSends)
+      );
     };
     registerCloseGuardRef.current?.(beforeClose);
     return () => {

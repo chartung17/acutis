@@ -3,22 +3,30 @@ pub mod credentials;
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod notifier;
 pub mod search;
 pub mod security;
+pub mod shell;
 pub mod sync;
+pub mod updates;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tauri::{Emitter, Manager};
+#[cfg(target_os = "macos")]
+use tauri::RunEvent;
+use tauri::{Emitter, Manager, WindowEvent};
 use tracing::{info, warn};
 
 use crate::credentials::KeychainStore;
-use crate::db::Database;
+use crate::db::{settings, Database};
 use crate::error::{AppError, AppResult};
+use crate::notifier::Notifier;
 use crate::search::indexer::spawn_indexer_worker;
 use crate::search::SearchEngine;
+use crate::shell::Shell;
 use crate::sync::{EventSink, SyncEvent, SyncManager};
+use crate::updates::Updates;
 
 pub struct AppState {
     pub db: Database,
@@ -67,10 +75,15 @@ fn start_sync(
     db: &Database,
     search: &SearchEngine,
 ) -> AppResult<SyncManager> {
+    let notifier = Notifier::new(app.clone());
     let events: EventSink = Arc::new(move |event| {
         let result = match event {
             SyncEvent::Status(status) => app.emit("sync-status", status),
             SyncEvent::MailChanged { account_id } => app.emit("mail-changed", account_id),
+            SyncEvent::MailArrived { message_ids } => {
+                notifier.mail_arrived(message_ids);
+                Ok(())
+            }
         };
         if let Err(e) = result {
             warn!(error = %e, "could not notify the window");
@@ -96,10 +109,25 @@ pub fn run() {
                 .unwrap_or_else(|_| "acutis_mail=info".into()),
         )
         .init();
+    // Libraries bring in several TLS providers, and the updater relies on a default.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    tauri::Builder::default()
-        // Only used from Rust: the capabilities grant the web view no access to it.
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(shell::menu_bar);
+    builder
+        // Must come first, so that a second instance ends before it touches the mail database.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            shell::show_window(app);
+        }))
+        // Only used from Rust: the capabilities grant the web view no access to these.
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![shell::HIDDEN_FLAG]),
+        ))
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -109,6 +137,19 @@ pub fn run() {
             let (db, search) = open_storage(&data_dir)?;
             spawn_indexer_worker(db.clone(), search.clone());
             search.notify_indexer();
+
+            let (settings, show_anyway) = {
+                let conn = db.conn()?;
+                let show = settings::flag(&conn, settings::SHOW_NEXT_START, false)?;
+                if show {
+                    settings::set_flag(&conn, settings::SHOW_NEXT_START, false)?;
+                }
+                (settings::load(&conn)?, show)
+            };
+            let has_tray = shell::build_tray(app.handle());
+            app.manage(Shell::new(settings, has_tray));
+            app.manage(Updates::default());
+            notifier::open_on_click(app.handle());
 
             let sync = start_sync(app.handle().clone(), &db, &search).map_err(|e| {
                 warn!(error = %e, "live mail is unavailable");
@@ -120,7 +161,20 @@ pub fn run() {
                 mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
                 sync,
             });
+            updates::start(app.handle());
+            let start_hidden =
+                has_tray && !show_anyway && std::env::args().any(|a| a == shell::HIDDEN_FLAG);
+            if !start_hidden {
+                shell::show_window(app.handle());
+            }
             Ok(())
+        })
+        .on_menu_event(shell::on_menu_event)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                shell::close_window(window.app_handle());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::accounts::list_accounts,
@@ -157,9 +211,24 @@ pub fn run() {
             commands::sync::get_sync_statuses,
             commands::sync::load_full_message,
             commands::sync::save_attachment,
+            commands::settings::get_settings,
+            commands::settings::change_setting,
+            commands::settings::set_start_at_login,
+            commands::settings::drafts_saved,
+            commands::updates::get_update_status,
+            commands::updates::check_for_update,
+            commands::updates::download_update,
+            commands::updates::install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Acutis Mail");
+        .build(tauri::generate_context!())
+        .expect("error while starting Acutis Mail")
+        .run(|_app, _event| {
+            // Clicking the Dock icon.
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = _event {
+                shell::show_window(_app);
+            }
+        });
 }
 
 #[cfg(test)]

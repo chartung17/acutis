@@ -482,6 +482,68 @@ async fn starts_over_when_the_server_renumbers_a_folder() {
     assert_eq!(env.subjects("Work"), "new");
 }
 
+/// Collects announced messages.
+#[derive(Default)]
+struct Arrivals(Mutex<Vec<i64>>);
+
+impl Progress for Arrivals {
+    fn mail_changed(&self, _remaining: usize) {}
+    fn mail_arrived(&self, message_ids: Vec<i64>) {
+        self.0.lock().unwrap().extend(message_ids);
+    }
+}
+
+/// Syncs, and returns the sorted subjects of the messages a notification would mention.
+pub async fn announced(conn: &mut ImapConnection, env: &Env) -> String {
+    let arrivals = Arrivals::default();
+    engine::sync_folder_list(conn, &env.db, env.account_id).await.unwrap();
+    while engine::sync_round(conn, &env.db, env.account_id, 3, &arrivals).await.unwrap() {}
+    let ids = arrivals.0.into_inner().unwrap();
+    let mail = sync_store::unread_in_inbox(&env.db.conn().unwrap(), &ids).unwrap();
+    let mut subjects: Vec<String> = mail.into_iter().map(|m| m.subject).collect();
+    subjects.sort();
+    subjects.join(",")
+}
+
+#[tokio::test]
+async fn only_new_unread_inbox_mail_is_announced() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    server.admin(&["mailbox", "create"], &["Work"]);
+    let mut conn = server.connect().await;
+    for n in 0..5 {
+        server.deliver("INBOX", &mail(&format!("o{n}"), "old", "", "x"));
+    }
+    // The first download isn't news, even though it takes several rounds.
+    assert_eq!(announced(&mut conn, &env).await, "");
+
+    server.deliver("INBOX", &mail("n1", "new", "", "x"));
+    server.deliver("INBOX", &mail("n2", "newer", "", "x"));
+    server.deliver("Work", &mail("w", "filed", "", "x"));
+    assert_eq!(announced(&mut conn, &env).await, "new,newer");
+    assert_eq!(announced(&mut conn, &env).await, "");
+
+    // Read elsewhere before this computer saw it.
+    server.deliver("INBOX", &mail("r", "read", "", "x"));
+    server.admin(&["flags", "add"], &["\\Seen", "mailbox", "INBOX", "subject", "read"]);
+    assert_eq!(announced(&mut conn, &env).await, "");
+
+    // The server renumbered the inbox, so everything is downloaded again.
+    env.mutate(|c| c.execute("UPDATE folders SET uid_validity = 1", []).map_err(Into::into));
+    assert_eq!(announced(&mut conn, &env).await, "");
+    assert!(env.subjects("Inbox").contains("newer"));
+}
+
+#[tokio::test]
+async fn the_first_message_in_an_empty_inbox_is_announced() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let mut conn = server.connect().await;
+    assert_eq!(announced(&mut conn, &env).await, "");
+    server.deliver("INBOX", &mail("a", "hello", "", "x"));
+    assert_eq!(announced(&mut conn, &env).await, "hello");
+}
+
 struct Harness {
     manager: SyncManager,
     changes: Arc<Mutex<usize>>,
@@ -1029,6 +1091,31 @@ async fn messages_that_may_have_been_sent_are_not_sent_again_unasked() {
     assert_eq!(h.manager.send_draft(unrecorded, true).await.unwrap(), SendOutcome::Sent);
     assert_eq!(received(), 3);
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM drafts"), "1");
+}
+
+#[tokio::test]
+async fn nothing_is_sent_while_the_app_closes() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    let draft = env.draft("sam@example.com", "hi", None);
+    // A message on its way carries on.
+    h.manager.inner.sending.lock().unwrap().drafts.insert(-1);
+    let block = h.manager.block_sending().unwrap();
+    assert_eq!(h.manager.sending(), HashSet::from([-1]));
+    h.manager.inner.sending.lock().unwrap().drafts.clear();
+    // Quitting and installing an update can't both hold it, or one could end it for the other.
+    assert!(h.manager.block_sending().is_none());
+    assert!(!block.was_needed());
+    let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
+    assert!(error.contains("closing"), "{error}");
+    assert!(block.was_needed());
+    drop(block);
+    assert!(!h.manager.block_sending().unwrap().was_needed());
+    // Fails for lack of a password, not because sending is blocked.
+    let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
+    assert!(!error.contains("closing"), "{error}");
+    assert!(h.manager.sending().is_empty());
 }
 
 #[tokio::test]

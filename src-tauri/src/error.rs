@@ -36,6 +36,9 @@ pub enum AppError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    #[error("{0}")]
+    App(String),
+
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 }

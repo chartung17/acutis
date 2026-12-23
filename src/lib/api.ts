@@ -16,6 +16,9 @@ import type {
   NewAccount,
   SearchQueryRequest,
   ServerSettings,
+  Settings,
+  SettingsView,
+  UpdateStatus,
 } from "../types/mail";
 
 export const api = {
@@ -144,6 +147,46 @@ export const api = {
       attachmentId: att.id,
       filename: att.filename,
     }),
+
+  getSettings: () => invoke<SettingsView>("get_settings"),
+
+  changeSetting: (setting: keyof Settings, on: boolean) =>
+    invoke<void>("change_setting", { setting, on }),
+
+  setStartAtLogin: (enabled: boolean) =>
+    invoke<void>("set_start_at_login", { enabled }),
+
+  /** Answers `onQuitRequested`. Resolves to whether the app is closing now. */
+  draftsSaved: (request: number, saved: boolean) =>
+    invoke<boolean>("drafts_saved", { request, saved }),
+
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+
+  checkForUpdate: () => invoke<void>("check_for_update"),
+
+  downloadUpdate: () => invoke<void>("download_update"),
+
+  /** Restarts the app. Save open drafts first. */
+  installUpdate: () => invoke<void>("install_update"),
+
+  onUpdateStatus: (handler: (status: UpdateStatus) => void) =>
+    listen<UpdateStatus>("update-status", (e) => handler(e.payload)),
+
+  /** Drafts in `ignoredSends` needn't be saved even if they are still being sent. */
+  onQuitRequested: (
+    handler: (quit: { request: number; ignoredSends: number[] }) => void
+  ) =>
+    listen<{ request: number; ignoredSends: number[] }>("quit-requested", (e) =>
+      handler(e.payload)
+    ),
+
+  /** The app doesn't wait for the answer to this request any more. */
+  onQuitCancelled: (handler: (request: number) => void) =>
+    listen<number>("quit-cancelled", (e) => handler(e.payload)),
+
+  /** The user clicked a notification about one message, or about several (`null`). */
+  onOpenMail: (handler: (messageId: number | null) => void) =>
+    listen<number | null>("open-mail", (e) => handler(e.payload)),
 
   onSyncStatus: (handler: (status: AccountSyncStatus) => void) =>
     listen<AccountSyncStatus>("sync-status", (e) => handler(e.payload)),

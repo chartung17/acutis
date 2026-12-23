@@ -6,6 +6,7 @@ import {
   Moon,
   PenSquare,
   Search,
+  Settings,
   Sun,
   User,
   X,
@@ -26,6 +27,7 @@ interface TopBarProps {
   theme: ThemeMode;
   onToggleTheme: () => void;
   onCompose: () => void;
+  onOpenSettings: () => void;
 }
 
 export function TopBar({
@@ -42,6 +44,7 @@ export function TopBar({
   theme,
   onToggleTheme,
   onCompose,
+  onOpenSettings,
 }: TopBarProps) {
   return (
     <header className="flex h-11 shrink-0 items-center gap-2 border-b border-slate-200 bg-white px-3 dark:border-slate-800 dark:bg-slate-900">
@@ -161,6 +164,16 @@ export function TopBar({
           ) : (
             <Moon className="h-3.5 w-3.5" />
           )}
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="Settings"
+          aria-label="Settings"
+          className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-600 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <Settings className="h-3.5 w-3.5" />
         </button>
       </div>
     </header>

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { AddAccountDialog } from "./components/AddAccountDialog";
-import { ComposerTab } from "./components/ComposerTab";
+import { ComposerTab, type CloseGuard } from "./components/ComposerTab";
 import { ManageAccountDialog } from "./components/ManageAccountDialog";
 import { MessageList } from "./components/MessageList";
 import { MessageReader } from "./components/MessageReader";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TopBar } from "./components/TopBar";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { Welcome } from "./components/Welcome";
 import { api } from "./lib/api";
 import { replyRecipients } from "./lib/compose";
@@ -24,6 +27,7 @@ import type {
   SortKey,
   TabThemeOverride,
   ThemeMode,
+  UpdateStatus,
 } from "./types/mail";
 
 const PAGE_SIZE = 500;
@@ -36,6 +40,9 @@ export function App() {
     Record<number, AccountSyncStatus>
   >({});
   const [isAddingAccount, setIsAddingAccount] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const [managedAccountId, setManagedAccountId] = useState<number | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [activeMailbox, setActiveMailbox] = useState<ActiveMailbox>({
@@ -555,7 +562,7 @@ export function App() {
     [accounts, activeMailbox.accountId]
   );
 
-  const composeCloseGuardsRef = useRef<Map<string, () => Promise<boolean>>>(
+  const composeCloseGuardsRef = useRef<Map<string, CloseGuard>>(
     new Map()
   );
 
@@ -586,6 +593,160 @@ export function App() {
       return next;
     });
   }, []);
+
+  // While the app is closing, nothing can be edited any more.
+  const [isLocked, setIsLocked] = useState(false);
+  // Quitting and updating can overlap, so each takes back only its own lock.
+  const locksRef = useRef(0);
+  const focusedRef = useRef<HTMLElement | null>(null);
+  const lock = useCallback((on: boolean) => {
+    const wasLocked = locksRef.current > 0;
+    locksRef.current += on ? 1 : -1;
+    if (wasLocked === locksRef.current > 0) return;
+    if (on) {
+      // Otherwise keys that were just pressed still reach the field.
+      focusedRef.current = document.activeElement as HTMLElement | null;
+      focusedRef.current?.blur();
+    }
+    flushSync(() => setIsLocked(on));
+    if (!on) focusedRef.current?.focus();
+  }, []);
+
+  /** Saves every open draft. Resolves to the tab of one that can't be closed yet, if any. */
+  const saveOpenDrafts = useCallback(async (ignoredSends?: number[]) => {
+    const results = await Promise.all(
+      [...composeCloseGuardsRef.current].map(async ([tabId, guard]) => ({
+        tabId,
+        saved: await guard(ignoredSends).catch(() => false),
+      }))
+    );
+    return results.find((r) => !r.saved)?.tabId ?? null;
+  }, []);
+
+  const installUpdate = useCallback(async () => {
+    try {
+      await api.downloadUpdate();
+    } catch {
+      return; // Part of the update status.
+    }
+    // Nothing may change between saving and restarting.
+    lock(true);
+    try {
+      const unsaved = await saveOpenDrafts();
+      if (unsaved !== null) {
+        setIsSettingsOpen(false);
+        setActiveTabId(unsaved);
+        setBackendError(
+          "The update is ready. Finish with this message, then update again."
+        );
+        return;
+      }
+      await api.installUpdate();
+    } catch {
+      // Part of the update status.
+    } finally {
+      lock(false);
+    }
+  }, [saveOpenDrafts, lock]);
+
+  /** Requests to quit that hold a lock. */
+  const quittingRef = useRef(new Set<number>());
+  const cancelQuit = useCallback(
+    (request: number) => {
+      if (quittingRef.current.delete(request)) lock(false);
+    },
+    [lock]
+  );
+  const quitRef = useRef<Parameters<typeof api.onQuitRequested>[0]>(() => {});
+  quitRef.current = async ({ request, ignoredSends }) => {
+    quittingRef.current.add(request);
+    lock(true);
+    const unsaved = await saveOpenDrafts(ignoredSends);
+    // The user may be doing something else by now.
+    if (!quittingRef.current.has(request)) return;
+    if (unsaved !== null) {
+      setIsSettingsOpen(false);
+      setActiveTabId(unsaved);
+      setBackendError("This message isn't saved yet, so Acutis Mail didn't quit.");
+    }
+    const isClosing = await api
+      .draftsSaved(request, unsaved === null)
+      .catch(() => false);
+    if (!isClosing) cancelQuit(request);
+  };
+
+  const openMailRef = useRef<(messageId: number | null) => void>(() => {});
+  openMailRef.current = async (messageId) => {
+    const showInbox = () => {
+      setSearchQuery("");
+      setActiveMailbox({
+        label: "Unified Inbox",
+        accountId: null,
+        folderId: null,
+        folderRole: "inbox",
+      });
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === "inbox" ? { ...t, title: "Unified Inbox" } : t
+        )
+      );
+      setActiveTabId("inbox");
+    };
+    if (messageId === null) return showInbox();
+    try {
+      const message = await api.getMessageDetail(messageId);
+      const tabId = `msg-${message.id}`;
+      setTabs((prev) =>
+        prev.some((t) => t.id === tabId)
+          ? prev
+          : [
+              ...prev,
+              {
+                id: tabId,
+                kind: "message",
+                title: message.subject || "(No subject)",
+                messageId: message.id,
+                accountId: message.accountId,
+                threadId: message.threadId,
+                themeOverride: "inherit",
+              },
+            ]
+      );
+      setActiveTabId(tabId);
+      if (!message.isRead) {
+        await api.setMessagesRead([message.id], true);
+        refreshFromSyncRef.current();
+      }
+    } catch {
+      // It was deleted or moved since.
+      showInbox();
+    }
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    const keep = (pending: Promise<() => void>) => {
+      pending
+        .then((stop) => (disposed ? stop() : unlisten.push(stop)))
+        .catch((err) => setBackendError(String(err)));
+    };
+    keep(api.onOpenMail((id) => openMailRef.current(id)));
+    keep(api.onQuitRequested((quit) => quitRef.current(quit)));
+    keep(api.onQuitCancelled(cancelQuit));
+    keep(api.onUpdateStatus(setUpdateStatus));
+    api
+      .getUpdateStatus()
+      .then((status) => {
+        // An event that came first is newer.
+        if (!disposed) setUpdateStatus((prev) => prev ?? status);
+      })
+      .catch((err) => setBackendError(String(err)));
+    return () => {
+      disposed = true;
+      unlisten.forEach((stop) => stop());
+    };
+  }, [cancelQuit]);
 
   const handleToggleRead = useCallback(
     async (
@@ -725,6 +886,7 @@ export function App() {
   // Gmail-style keyboard shortcuts: j/k, Enter, e (archive), # (delete), / (search), c (compose)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (locksRef.current > 0) return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target &&
@@ -803,7 +965,10 @@ export function App() {
   const showWelcome = accountsLoaded && accounts.length === 0;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+    <div
+      inert={isLocked}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+    >
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -830,7 +995,17 @@ export function App() {
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         onCompose={() => openComposerTab("new")}
+        onOpenSettings={() => setIsSettingsOpen(true)}
       />
+
+      {updateStatus?.newVersion &&
+        updateStatus.newVersion !== dismissedUpdate && (
+          <UpdateBanner
+            status={updateStatus}
+            onInstall={installUpdate}
+            onDismiss={() => setDismissedUpdate(updateStatus.newVersion)}
+          />
+        )}
 
       {backendError && (
         <div className="border-b border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">
@@ -1053,6 +1228,13 @@ export function App() {
             setIsAddingAccount(false);
             refreshMetadata();
           }}
+        />
+      )}
+      {isSettingsOpen && (
+        <SettingsDialog
+          updateStatus={updateStatus}
+          onInstallUpdate={installUpdate}
+          onClose={() => setIsSettingsOpen(false)}
         />
       )}
       {managedAccount && (

@@ -4,6 +4,7 @@ pub mod migrations;
 pub mod pending;
 pub mod queries;
 pub mod seed;
+pub mod settings;
 pub mod sync_store;
 
 use std::path::Path;

@@ -91,6 +91,8 @@ pub struct AccountSyncStatus {
 pub enum SyncEvent {
     Status(AccountSyncStatus),
     MailChanged { account_id: i64 },
+    /// Unread messages arrived since the last sync. They may not be in the inbox.
+    MailArrived { message_ids: Vec<i64> },
 }
 
 pub type EventSink = Arc<dyn Fn(SyncEvent) + Send + Sync>;
@@ -117,6 +119,32 @@ impl Wake {
     }
 }
 
+#[derive(Default)]
+struct Sending {
+    /// Drafts being sent right now, so none can be sent twice.
+    drafts: HashSet<i64>,
+    /// The app is about to close.
+    is_blocked: bool,
+    /// The user tried to send something since then.
+    was_refused: bool,
+}
+
+/// Keeps messages from being sent until it is dropped.
+pub struct SendingBlock(Arc<Inner>);
+
+impl SendingBlock {
+    /// Whether it has kept a message from being sent.
+    pub fn was_needed(&self) -> bool {
+        self.0.sending.lock().unwrap().was_refused
+    }
+}
+
+impl Drop for SendingBlock {
+    fn drop(&mut self) {
+        self.0.sending.lock().unwrap().is_blocked = false;
+    }
+}
+
 struct Runner {
     wake: Arc<Wake>,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -139,8 +167,7 @@ struct Inner {
     events: EventSink,
     /// Serializes sign-ins made outside the background tasks.
     foreground: tokio::sync::Mutex<()>,
-    /// Drafts being sent right now, so none can be sent twice.
-    sending: Mutex<HashSet<i64>>,
+    sending: Mutex<Sending>,
     runners: Mutex<HashMap<i64, Runner>>,
     statuses: Mutex<HashMap<i64, AccountSyncStatus>>,
 }
@@ -170,7 +197,7 @@ impl SyncManager {
                 access_tokens: Default::default(),
                 cancel_sign_in: Notify::new(),
                 events,
-                sending: Mutex::new(HashSet::new()),
+                sending: Default::default(),
                 foreground: tokio::sync::Mutex::new(()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -307,10 +334,10 @@ impl SyncManager {
             None => None,
         };
         // Changes and mail waiting to be sent to one server must never reach another.
-        if expected
-            .as_ref()
-            .is_some_and(|a| !a.imap_host.eq_ignore_ascii_case(&servers.imap_host))
-        {
+        if expected.as_ref().is_some_and(|a| {
+            !a.imap_host.eq_ignore_ascii_case(&servers.imap_host)
+                || !a.smtp_host.eq_ignore_ascii_case(&servers.smtp_host)
+        }) {
             return Err(AppError::InvalidInput(
                 "this account uses a different mail server. Remove it and add it again to sign in \
                  with Google"
@@ -477,9 +504,15 @@ impl SyncManager {
                 OAUTH => (password, oauth),
                 _ => (oauth, password),
             };
+            let secret = inner.secrets.get(&used)?;
             inner.secrets.delete(&unused)?;
             inner.secrets.delete(&used)?;
-            accounts::delete_account(&conn, account_id)?;
+            if let Err(e) = accounts::delete_account(&conn, account_id) {
+                if let Some(secret) = secret {
+                    inner.secrets.set(&used, &secret)?;
+                }
+                return Err(e);
+            }
             inner.search.notify_indexer();
             Ok(())
         })
@@ -490,17 +523,41 @@ impl SyncManager {
         result
     }
 
+    /// Drafts being sent right now.
+    pub fn sending(&self) -> HashSet<i64> {
+        self.inner.sending.lock().unwrap().drafts.clone()
+    }
+
+    /// For quitting and installing an update. Messages that are being sent already carry on, see
+    /// `sending`. `None` if sending is blocked already.
+    pub fn block_sending(&self) -> Option<SendingBlock> {
+        let mut sending = self.inner.sending.lock().unwrap();
+        if sending.is_blocked {
+            return None;
+        }
+        sending.is_blocked = true;
+        sending.was_refused = false;
+        Some(SendingBlock(self.inner.clone()))
+    }
+
     /// Sends a draft. If it was sent, the draft is gone and a copy is on its way to the Sent
     /// folder. An error means it was not sent. A draft that may have been sent before is only sent
     /// again with `resend`.
     pub async fn send_draft(&self, draft_id: i64, resend: bool) -> AppResult<SendOutcome> {
-        if !self.inner.sending.lock().unwrap().insert(draft_id) {
-            return Err(AppError::InvalidInput(
-                "this message is already being sent".to_string(),
-            ));
+        {
+            let mut sending = self.inner.sending.lock().unwrap();
+            if sending.is_blocked {
+                sending.was_refused = true;
+                return Err(AppError::App("Acutis Mail is closing".to_string()));
+            }
+            if !sending.drafts.insert(draft_id) {
+                return Err(AppError::InvalidInput(
+                    "this message is already being sent".to_string(),
+                ));
+            }
         }
         let result = self.send_draft_once(draft_id, resend).await;
-        self.inner.sending.lock().unwrap().remove(&draft_id);
+        self.inner.sending.lock().unwrap().drafts.remove(&draft_id);
         result
     }
 
@@ -541,7 +598,7 @@ impl SyncManager {
         let copy = (!is_gmail).then(|| outgoing.sent_copy());
         // Most problems show up here, where it is certain that nothing has been sent.
         if let Err(e) = smtp::test(&transport).await {
-            return Err(self.not_sent(account.id, e).await);
+            return Err(self.not_sent(account.id, &auth, e).await);
         }
 
         // Saved first, so that a crash can't make a sent message look unsent.
@@ -553,7 +610,7 @@ impl SyncManager {
                 if let Err(e) = self.set_send_attempted(draft_id, false).await {
                     tracing::warn!(error = %e, "could not record that a message was not sent");
                 }
-                return Err(self.not_sent(account.id, e).await);
+                return Err(self.not_sent(account.id, &auth, e).await);
             }
         }
 
@@ -574,10 +631,10 @@ impl SyncManager {
         Ok(SendOutcome::Sent)
     }
 
-    async fn not_sent(&self, account_id: i64, error: AppError) -> AppError {
+    async fn not_sent(&self, account_id: i64, auth: &MailAuth, error: AppError) -> AppError {
         if matches!(error, AppError::Auth(_)) {
             // Trying again then gets a new token.
-            self.inner.forget_token(account_id);
+            self.inner.forget_rejected(account_id, auth);
         }
         error
     }
@@ -770,6 +827,18 @@ impl Inner {
         self.access_tokens.lock().unwrap().remove(&account_id);
     }
 
+    /// Forgets a token the server rejected, unless a newer one has replaced it.
+    fn forget_rejected(&self, account_id: i64, auth: &MailAuth) {
+        let mut tokens = self.access_tokens.lock().unwrap();
+        if let (MailAuth::OAuth { access_token, .. }, Some((cached, _))) =
+            (auth, tokens.get(&account_id))
+        {
+            if cached == access_token {
+                tokens.remove(&account_id);
+            }
+        }
+    }
+
     fn smtp(&self, account: &AccountConfig, auth: &MailAuth) -> AppResult<smtp::Transport> {
         let server = ServerConfig {
             host: account.smtp_host.clone(),
@@ -798,7 +867,7 @@ impl Inner {
             return result;
         }
         // The token may have been withdrawn early, so try once with a new one.
-        self.forget_token(account.id);
+        self.forget_rejected(account.id, &auth);
         let auth = self.auth(account).await?;
         ImapConnection::connect(&server, &self.tls.config, &auth).await
     }
@@ -841,6 +910,10 @@ impl Progress for AccountProgress<'_> {
         (self.inner.events)(SyncEvent::MailChanged {
             account_id: self.account_id,
         });
+    }
+
+    fn mail_arrived(&self, message_ids: Vec<i64>) {
+        (self.inner.events)(SyncEvent::MailArrived { message_ids });
     }
 }
 
@@ -1127,6 +1200,17 @@ mod tests {
         let password = secrets.get(&password_key("me@example.com")).unwrap();
         assert_eq!(password.unwrap(), "secret");
         secrets.locked.store(false, Ordering::Relaxed);
+
+        // Nor does a failing database cost the account its password.
+        let trigger = "CREATE TRIGGER fail BEFORE DELETE ON accounts
+                       BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        db.conn().unwrap().execute_batch(trigger).unwrap();
+        assert!(manager.remove_account(id).await.is_err());
+        assert!(exists());
+        let password = secrets.get(&password_key("me@example.com")).unwrap();
+        assert_eq!(password.unwrap(), "secret");
+        db.conn().unwrap().execute_batch("DROP TRIGGER fail").unwrap();
+
         manager.remove_account(id).await.unwrap();
         assert!(!exists());
         assert_eq!(secrets.get(&password_key("me@example.com")).unwrap(), None);
