@@ -247,7 +247,7 @@ pub fn reconcile_folders(
     Ok(())
 }
 
-/// Folders to download, the one receiving new mail first. Drafts are local-only, so the server's are left alone.
+/// Folders whose mail to download, the one receiving new mail first. Drafts are synced separately.
 pub fn syncable_folders(conn: &Connection, account_id: i64) -> AppResult<Vec<SyncFolder>> {
     let mut stmt = conn.prepare(
         "SELECT id, imap_path, uid_validity, highest_modseq, last_uid, remote_exists_count,
@@ -526,8 +526,20 @@ fn merge_copies(conn: &Connection, folder_id: i64) -> AppResult<()> {
     Ok(())
 }
 
+pub fn folder_state(
+    conn: &Connection,
+    folder_id: i64,
+) -> AppResult<(Option<u64>, u32, Option<u32>)> {
+    Ok(conn.query_row(
+        "SELECT highest_modseq, last_uid, remote_exists_count FROM folders WHERE id = ?1",
+        [folder_id],
+        |r| Ok((r.get::<_, Option<i64>>(0)?.map(|v| v as u64), r.get(1)?, r.get(2)?)),
+    )?)
+}
+
 /// Records that the folder matches the server as of this state. `remote_exists` is `None` if some
 /// messages could not be downloaded, so the next sync looks for them again.
+/// What `save_folder_state` saved last.
 pub fn save_folder_state(
     conn: &mut Connection,
     folder_id: i64,

@@ -29,6 +29,7 @@ interface ComposerTabProps {
   initialBcc: string;
   initialAttachments: DraftAttachment[];
   forwardFilesFrom: number | null;
+  losesFormatting?: boolean;
   initialSubject: string;
   initialBody: string;
   onDraftChange?: (patch: {
@@ -99,6 +100,7 @@ export function ComposerTab({
   initialBcc,
   initialAttachments,
   forwardFilesFrom,
+  losesFormatting = false,
   initialSubject,
   initialBody,
   onDraftChange,
@@ -671,6 +673,16 @@ export function ComposerTab({
         >
           {composeError}
         </div>
+      )}
+
+      {losesFormatting && (
+        <p
+          role="note"
+          className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-900/50 dark:bg-amber-950/50 dark:text-amber-200"
+        >
+          This draft was formatted in another app. Changing or sending it here
+          keeps the text and files, but not the formatting.
+        </p>
       )}
 
       {filesMissing && filesFrom !== null && (

@@ -7,6 +7,7 @@
 //! - New rows are stored with `needs_index = 1`, handing them to the Tantivy indexer.
 
 pub mod compose;
+pub mod drafts;
 pub mod engine;
 pub mod folders;
 pub mod imap;
@@ -32,7 +33,7 @@ use tokio::sync::Notify;
 
 use crate::credentials::{oauth_key, password_key, SecretStore};
 use crate::db::accounts::{self, AccountConfig};
-use crate::db::{draft_files, pending, queries, sync_store, Database};
+use crate::db::{draft_files, draft_sync, pending, queries, sync_store, Database};
 use crate::error::{blocking, AppError, AppResult};
 use crate::search::SearchEngine;
 use engine::Progress;
@@ -143,6 +144,10 @@ struct Inner {
     foreground: tokio::sync::Mutex<()>,
     /// Drafts being sent right now, so none can be sent twice.
     sending: Mutex<HashSet<i64>>,
+    /// Drafts open in the composer.
+    open_drafts: Mutex<HashSet<i64>>,
+    /// Uploads drafts once they haven't been changed for a while.
+    draft_timer: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
     runners: Mutex<HashMap<i64, Runner>>,
     statuses: Mutex<HashMap<i64, AccountSyncStatus>>,
 }
@@ -173,6 +178,8 @@ impl SyncManager {
                 cancel_sign_in: Notify::new(),
                 events,
                 sending: Mutex::new(HashSet::new()),
+                open_drafts: Mutex::new(HashSet::new()),
+                draft_timer: Mutex::new(None),
                 foreground: tokio::sync::Mutex::new(()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -237,7 +244,13 @@ impl SyncManager {
     /// Sends local changes to their servers soon.
     pub async fn push_changes(&self) -> AppResult<()> {
         let db = self.inner.db.clone();
-        let ids = blocking(move || pending::accounts_with_changes(&*db.conn()?)).await?;
+        let ids = blocking(move || {
+            let conn = db.conn()?;
+            let mut ids: HashSet<i64> = pending::accounts_with_changes(&conn)?.into_iter().collect();
+            ids.extend(draft_sync::accounts_with_uploads(&conn)?);
+            Ok(ids)
+        })
+        .await?;
         let runners = self.inner.runners.lock().unwrap();
         for id in ids {
             if let Some(runner) = runners.get(&id) {
@@ -245,6 +258,35 @@ impl SyncManager {
             }
         }
         Ok(())
+    }
+
+    /// Call when drafts were changed. They are uploaded once they are left alone for a while.
+    pub fn drafts_changed(&self) {
+        let mut timer = self.inner.draft_timer.lock().unwrap();
+        if let Some(running) = timer.take() {
+            running.abort();
+        }
+        let manager = self.clone();
+        *timer = Some(tauri::async_runtime::spawn(async move {
+            if let Err(e) = manager.upload_when_due().await {
+                // The next sync uploads them.
+                tracing::warn!(error = %e, "could not schedule uploading drafts");
+            }
+        }));
+    }
+
+    async fn upload_when_due(&self) -> AppResult<()> {
+        loop {
+            let db = self.inner.db.clone();
+            let next = blocking(move || draft_sync::next_due(&*db.conn()?)).await?;
+            let Some(wait) = next else { return Ok(()) };
+            tokio::time::sleep(wait).await;
+            self.push_changes().await?;
+        }
+    }
+
+    pub fn set_open_drafts(&self, ids: HashSet<i64>) {
+        *self.inner.open_drafts.lock().unwrap() = ids;
     }
 
     pub fn statuses(&self) -> Vec<AccountSyncStatus> {
@@ -504,10 +546,7 @@ impl SyncManager {
             }
             let account = accounts::get_live_account(&conn, draft.account_id)?
                 .ok_or_else(|| AppError::InvalidInput("sample accounts can't send mail".into()))?;
-            let reply = match draft.reply_to_message_id {
-                Some(id) if draft.mode != "forward" => queries::reply_context(&conn, id)?,
-                _ => None,
-            };
+            let reply = queries::reply_context(&conn, draft_id)?;
             let files = draft_files::load(&conn, draft_id)?;
             let outgoing = compose::build(
                 &account.display_name,
@@ -833,6 +872,12 @@ impl Progress for AccountProgress<'_> {
         });
     }
 
+    fn drafts_in_use(&self) -> HashSet<i64> {
+        let mut ids = self.inner.open_drafts.lock().unwrap().clone();
+        ids.extend(self.inner.sending.lock().unwrap().iter());
+        ids
+    }
+
     fn mail_arrived(&self, message_ids: Vec<i64>) {
         (self.inner.events)(SyncEvent::MailArrived { message_ids });
     }
@@ -934,11 +979,7 @@ async fn run_session(
                 }
                 // The user changed something: push it and only refresh the folders involved.
                 Wait::Requested => {
-                    let touched = push::push_changes(&mut conn, &inner.db, account_id, false).await?;
-                    engine::sync_only(
-                        &mut conn, &inner.db, account_id, &touched, BUDGET, &progress,
-                    )
-                    .await?;
+                    engine::push_local(&mut conn, &inner.db, account_id, BUDGET, &progress).await?;
                     // Finishing a folder can remove messages without reporting progress.
                     (inner.events)(SyncEvent::MailChanged { account_id });
                 }

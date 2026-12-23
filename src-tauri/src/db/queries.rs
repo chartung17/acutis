@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use rusqlite::{params, Connection, OptionalExtension, ToSql};
+use rusqlite::{
+    params, Connection, OptionalExtension, ToSql, Transaction, TransactionBehavior,
+};
 
 use crate::db::accounts::min_new_id;
-use crate::db::draft_files;
+use crate::db::{draft_files, draft_sync};
 use crate::db::pending::{enqueue, Change};
 use crate::error::{AppError, AppResult};
 use crate::sync::compose::ReplyContext;
@@ -979,8 +981,21 @@ pub fn delete_messages(conn: &mut Connection, ids: &[i64], from_trash: bool) -> 
 }
 
 pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let draft = save_draft_in(&tx, input)?;
+    tx.commit()?;
+    Ok(draft)
+}
+
+fn save_draft_in(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
     let now = chrono::Utc::now().timestamp();
     let id = if let Some(existing_id) = input.id {
+        let moved = conn.prepare("SELECT 1 FROM drafts WHERE id = ?1 AND account_id <> ?2")?
+            .exists([existing_id, input.account_id])?;
+        if moved {
+            // The new account's server gets its own copy.
+            draft_sync::abandon_copy(conn, existing_id)?;
+        }
         let affected = conn.execute(
             "UPDATE drafts
              SET account_id = ?1, reply_to_message_id = ?2, mode = ?3,
@@ -1014,8 +1029,8 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         conn.execute(
             "INSERT INTO drafts (
                 account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at, forward_files_from, id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                subject, body_html, body_text, updated_at, changed_at, forward_files_from, id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11,
                 -- Never reused, so finishing a send can't delete a newer draft.
                 MAX(?12, (SELECT COALESCE(MAX(id), 0) + 1 FROM drafts)))",
             params![
@@ -1036,35 +1051,17 @@ pub fn save_draft(conn: &Connection, input: &DraftInput) -> AppResult<Draft> {
         conn.last_insert_rowid()
     };
 
-    Ok(Draft {
-        id,
-        account_id: input.account_id,
-        reply_to_message_id: input.reply_to_message_id,
-        mode: input.mode.clone(),
-        to_addrs: input.to_addrs.clone(),
-        cc_addrs: input.cc_addrs.clone(),
-        bcc_addrs: input.bcc_addrs.clone(),
-        subject: input.subject.clone(),
-        body_html: input.body_html.clone(),
-        body_text: input.body_text.clone(),
-        attachments: draft_files::list(conn, id)?,
-        forward_files_from: conn.query_row(
-            "SELECT forward_files_from FROM drafts WHERE id = ?1",
-            [id],
-            |r| r.get(0),
-        )?,
-        updated_at: now,
-    })
+    get_draft(conn, id)
 }
 
 pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<Draft>> {
     let sql = if account_id.is_some() {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at, forward_files_from
+                subject, body_html, body_text, updated_at, forward_files_from, loses_formatting
          FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC"
     } else {
         "SELECT id, account_id, reply_to_message_id, mode, to_addrs, cc_addrs, bcc_addrs,
-                subject, body_html, body_text, updated_at, forward_files_from
+                subject, body_html, body_text, updated_at, forward_files_from, loses_formatting
          FROM drafts ORDER BY updated_at DESC"
     };
     let mut stmt = conn.prepare(sql)?;
@@ -1083,6 +1080,7 @@ pub fn list_drafts(conn: &Connection, account_id: Option<i64>) -> AppResult<Vec<
             attachments: Vec::new(),
             updated_at: row.get(10)?,
             forward_files_from: row.get(11)?,
+            loses_formatting: row.get(12)?,
         })
     };
     let mut rows = if let Some(aid) = account_id {
@@ -1108,13 +1106,17 @@ pub fn get_draft(conn: &Connection, draft_id: i64) -> AppResult<Draft> {
         .ok_or_else(|| AppError::NotFound(format!("Draft {draft_id} not found")))
 }
 
-/// What a reply to this message must refer to. `None` if the message has no Message-ID or is gone.
-pub fn reply_context(conn: &Connection, message_id: i64) -> AppResult<Option<ReplyContext>> {
+/// What a draft replies to. `None` if it isn't a reply, or the original has no Message-ID.
+pub fn reply_context(conn: &Connection, draft_id: i64) -> AppResult<Option<ReplyContext>> {
     Ok(conn
         .query_row(
-            "SELECT message_id_header, COALESCE(references_header, in_reply_to, '')
-             FROM messages WHERE id = ?1 AND message_id_header IS NOT NULL",
-            [message_id],
+            "SELECT COALESCE(m.message_id_header, d.in_reply_to),
+                    CASE WHEN m.message_id_header IS NULL THEN d.references_header
+                         ELSE COALESCE(m.references_header, m.in_reply_to, '') END
+             FROM drafts d LEFT JOIN messages m ON m.id = d.reply_to_message_id
+             WHERE d.id = ?1 AND d.mode <> 'forward'
+               AND COALESCE(m.message_id_header, d.in_reply_to) IS NOT NULL",
+            [draft_id],
             |r| {
                 Ok(ReplyContext {
                     message_id: r.get(0)?,
@@ -1126,7 +1128,9 @@ pub fn reply_context(conn: &Connection, message_id: i64) -> AppResult<Option<Rep
 }
 
 pub fn delete_draft(conn: &Connection, draft_id: i64) -> AppResult<()> {
-    conn.execute("DELETE FROM drafts WHERE id = ?1", [draft_id])?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    draft_sync::delete(&tx, draft_id)?;
+    tx.commit()?;
     Ok(())
 }
 

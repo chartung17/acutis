@@ -427,6 +427,7 @@ export function App() {
                   initialBcc: draft.bccAddrs,
                   initialAttachments: draft.attachments,
                   forwardFilesFrom: draft.forwardFilesFrom,
+                  losesFormatting: draft.losesFormatting,
                   initialSubject: draft.subject,
                   initialBody: draft.bodyText,
                 },
@@ -552,6 +553,7 @@ export function App() {
             mode === "forward" && sourceMsg?.hasAttachments && !isDemo
               ? sourceMsg.id
               : null,
+          losesFormatting: false,
           initialSubject,
           initialBody,
         },
@@ -592,6 +594,15 @@ export function App() {
       return next;
     });
   }, []);
+
+  const openDrafts = tabs
+    .flatMap((t) => (t.kind === "compose" && t.draftId !== null ? [t.draftId] : []))
+    .sort((a, b) => a - b)
+    .join(",");
+  useEffect(() => {
+    const ids = openDrafts === "" ? [] : openDrafts.split(",").map(Number);
+    api.setOpenDrafts(ids).catch((err) => setBackendError(String(err)));
+  }, [openDrafts]);
 
   /** Saves every open draft. Resolves to the tab of one that can't be closed yet, if any. */
   const saveOpenDrafts = useCallback(async () => {
@@ -1110,6 +1121,7 @@ export function App() {
                 initialBcc={tab.initialBcc}
                 initialAttachments={tab.initialAttachments}
                 forwardFilesFrom={tab.forwardFilesFrom}
+                losesFormatting={tab.losesFormatting}
                 initialSubject={tab.initialSubject}
                 initialBody={tab.initialBody}
                 onDraftChange={(patch) =>

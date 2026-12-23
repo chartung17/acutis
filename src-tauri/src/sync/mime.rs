@@ -6,6 +6,9 @@ use mail_parser::{
     Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
 };
 
+use super::compose::render_html;
+use crate::db::draft_files::DraftFile;
+
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
 
@@ -98,8 +101,96 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
     }
 }
 
+/// A message from the drafts folder, as the composer shows it.
+#[derive(Default)]
+pub struct ParsedDraft {
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub bcc_addrs: String,
+    pub subject: String,
+    pub body_text: String,
+    pub date: i64,
+    /// Includes images from the text, which the composer can't show in place.
+    pub files: Vec<DraftFile>,
+    /// The text has formatting that the composer can't show.
+    pub loses_formatting: bool,
+}
+
+pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
+    let parsed = parse_message(raw, internal_date);
+    let Some(msg) = MessageParser::default().parse(raw) else {
+        return ParsedDraft {
+            subject: parsed.subject,
+            date: parsed.date,
+            ..ParsedDraft::default()
+        };
+    };
+    // Every part, as some apps put text after an attachment.
+    let mut body_text = (0..msg.text_body_count())
+        .filter_map(|i| msg.body_text(i))
+        .map(|t| t.replace("\r\n", "\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A message ends with a line break that isn't part of its text, unless a boundary follows.
+    if msg.parts.len() == 1 && body_text.ends_with('\n') {
+        body_text.pop();
+    }
+    let loses_formatting = parsed.body_html.is_some_and(|html| {
+        let ours = render_html(&body_text).unwrap_or_default();
+        html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
+    });
+    let files = attachments(&msg)
+        .into_iter()
+        .zip(msg.attachments())
+        .map(|(info, part)| draft_file(&msg, info, part))
+        .collect();
+    ParsedDraft {
+        message_id: parsed.message_id,
+        in_reply_to: parsed.in_reply_to,
+        references: parsed.references,
+        to_addrs: parsed.to_addrs,
+        cc_addrs: parsed.cc_addrs,
+        bcc_addrs: format_addresses(msg.bcc()),
+        subject: parsed.subject,
+        body_text,
+        date: parsed.date,
+        files,
+        loses_formatting,
+    }
+}
+
+/// Whether HTML has more than the plain paragraphs and line breaks that some apps always use.
+fn has_formatting(html: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "a", "b", "strong", "i", "em", "u", "s", "strike", "font", "img", "table", "ul", "ol", "h1",
+        "h2", "h3", "h4", "pre", "code", "hr",
+    ];
+    html.split('<').skip(1).any(|rest| {
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rest.len());
+        TAGS.iter().any(|tag| rest[..end].eq_ignore_ascii_case(tag))
+    })
+}
+
+fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
+    let mut content_type = info.content_type;
+    let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
+    if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
+        content_type = format!("{content_type}; charset={charset}");
+    }
+    DraftFile {
+        filename: info.filename,
+        content_type,
+        data: original_bytes(msg, part),
+    }
+}
+
 /// Returns every file attached to a message, with its contents. Inline images are left out.
-pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
+pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return Vec::new();
     };
@@ -107,13 +198,7 @@ pub fn attached_files(raw: &[u8]) -> Vec<(ParsedAttachment, Vec<u8>)> {
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
-        .map(|(mut info, part)| {
-            let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
-            if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
-                info.content_type = format!("{}; charset={charset}", info.content_type);
-            }
-            (info, original_bytes(&msg, part))
-        })
+        .map(|(info, part)| draft_file(&msg, info, part))
         .collect()
 }
 
@@ -310,10 +395,26 @@ mod tests {
             part("base64", b"Y2Fm6TsxDQp4"),
         ] {
             let files = attached_files(&raw);
-            assert_eq!(files[0].1, b"caf\xe9;1\r\nx");
-            assert_eq!(files[0].0.content_type, "text/csv; charset=iso-8859-1");
+            assert_eq!(files[0].data, b"caf\xe9;1\r\nx");
+            assert_eq!(files[0].content_type, "text/csv; charset=iso-8859-1");
             assert_eq!(attachment_bytes(&raw, 0).unwrap(), b"caf\xe9;1\r\nx");
         }
+    }
+
+    #[test]
+    fn a_draft_from_another_app_keeps_its_files_and_warns_about_formatting() {
+        let d = parse_draft(MULTIPART.as_bytes(), None);
+        assert!(d.loses_formatting);
+        assert_eq!(d.files.len(), parse_message(MULTIPART.as_bytes(), None).attachments.len());
+
+        let html = |body: &str| {
+            let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}\r\n");
+            parse_draft(raw.as_bytes(), None)
+        };
+        let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
+        assert!(!plain.loses_formatting);
+        assert!(plain.body_text.contains("hello") && plain.body_text.contains("there"));
+        assert!(html("<div>an <B>important</B> word</div>").loses_formatting);
     }
 
     #[test]

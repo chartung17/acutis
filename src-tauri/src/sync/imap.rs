@@ -458,14 +458,20 @@ impl ImapConnection {
         }
     }
 
-    /// Whether the selected folder has a message with this Message-ID.
-    pub async fn contains_message(&mut self, message_id: &str) -> AppResult<bool> {
+    /// UID of the message with this Message-ID in the selected folder.
+    pub async fn find_message(&mut self, message_id: &str) -> AppResult<Option<u32>> {
         let criteria = format!("HEADER Message-ID {}", quote(message_id)?);
-        Ok(!self.uid_search(&criteria).await?.is_empty())
+        Ok(self.uid_search(&criteria).await?.into_iter().max())
     }
 
-    /// Stores a message in a folder.
-    pub async fn append(&mut self, path: &str, flags: &str, message: &[u8]) -> AppResult<()> {
+    /// Stores a message in a folder. Returns the folder's UIDVALIDITY and the message's UID, if
+    /// the server tells.
+    pub async fn append(
+        &mut self,
+        path: &str,
+        flags: &str,
+        message: &[u8],
+    ) -> AppResult<Option<(u32, u32)>> {
         let command = format!("APPEND {} {flags} {{{}}}", quote(path)?, message.len());
         let session = self.session()?;
         let id = session.run_command(&command).await?;
@@ -490,7 +496,16 @@ impl ImapConnection {
         stream.write_all(message).await.map_err(network)?;
         stream.write_all(b"\r\n").await.map_err(network)?;
         stream.flush().await.map_err(network)?;
-        Self::finish_command(session, &id, |_| {}).await
+        let mut stored = None;
+        Self::finish_command(session, &id, |r| {
+            if let Response::Done { outcome, .. } = r {
+                if let Some(ResponseCode::AppendUid(validity, uids)) = &outcome.code {
+                    stored = expand(uids).first().map(|uid| (*validity, *uid));
+                }
+            }
+        })
+        .await?;
+        Ok(stored)
     }
 
     /// Selects a folder without affecting its state, for one-off reads.

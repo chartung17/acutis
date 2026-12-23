@@ -111,6 +111,50 @@ const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
     ",
+    // 5: draft syncing. `drafts.imap_uid` is the draft's copy in `remote_folder_id`.
+    "
+    ALTER TABLE drafts ADD COLUMN remote_folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL;
+    -- Counts changes to the content. The server has the revision in `synced_revision`, if any.
+    ALTER TABLE drafts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE drafts ADD COLUMN synced_revision INTEGER;
+    ALTER TABLE drafts ADD COLUMN changed_at INTEGER NOT NULL DEFAULT 0;
+    -- Message-ID and revision of an upload that hasn't been confirmed.
+    ALTER TABLE drafts ADD COLUMN upload_message_id TEXT;
+    ALTER TABLE drafts ADD COLUMN upload_revision INTEGER;
+    ALTER TABLE drafts ADD COLUMN upload_attempts INTEGER NOT NULL DEFAULT 0;
+    -- What a downloaded draft replies to, in case that message isn't on this computer.
+    ALTER TABLE drafts ADD COLUMN in_reply_to TEXT;
+    ALTER TABLE drafts ADD COLUMN references_header TEXT NOT NULL DEFAULT '';
+    -- 1 = written in another app with formatting that the composer can't show.
+    ALTER TABLE drafts ADD COLUMN loses_formatting INTEGER NOT NULL DEFAULT 0;
+    UPDATE drafts SET imap_uid = NULL;
+
+    CREATE TRIGGER drafts_changed
+    AFTER UPDATE OF to_addrs, cc_addrs, bcc_addrs, subject, body_text ON drafts
+    WHEN (old.to_addrs, old.cc_addrs, old.bcc_addrs, old.subject, old.body_text)
+        IS NOT (new.to_addrs, new.cc_addrs, new.bcc_addrs, new.subject, new.body_text)
+    BEGIN
+        UPDATE drafts SET revision = revision + 1, changed_at = unixepoch(), upload_attempts = 0,
+                          loses_formatting = 0
+        WHERE id = new.id;
+    END;
+    CREATE TRIGGER draft_file_added AFTER INSERT ON draft_attachments BEGIN
+        UPDATE drafts SET revision = revision + 1, changed_at = unixepoch(), upload_attempts = 0
+        WHERE id = new.draft_id;
+    END;
+    CREATE TRIGGER draft_file_removed AFTER DELETE ON draft_attachments BEGIN
+        UPDATE drafts SET revision = revision + 1, changed_at = unixepoch(), upload_attempts = 0
+        WHERE id = old.draft_id;
+    END;
+
+    -- Message-IDs of unconfirmed uploads that are no longer wanted. If they turn up on the
+    -- server, they are deleted there.
+    CREATE TABLE discarded_uploads (
+        account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        PRIMARY KEY (account_id, message_id_header)
+    ) WITHOUT ROWID;
+    ",
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {

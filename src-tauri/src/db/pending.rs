@@ -5,6 +5,7 @@
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
+use super::draft_sync;
 use super::sync_store::{place_message, INBOX_LABEL};
 use crate::error::{AppError, AppResult};
 
@@ -340,7 +341,7 @@ pub fn record_sent(
     sent_copy: Option<(&str, &[u8])>,
 ) -> AppResult<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM drafts WHERE id = ?1", [draft_id])?;
+    draft_sync::delete(&tx, draft_id)?;
     if let Some((message_id_header, raw)) = sent_copy {
         tx.execute(
             "INSERT INTO pending_appends (account_id, message_id_header, raw) VALUES (?1, ?2, ?3)",

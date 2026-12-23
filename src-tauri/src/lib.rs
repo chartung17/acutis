@@ -189,6 +189,7 @@ pub fn run() {
             commands::drafts::save_draft,
             commands::drafts::list_drafts,
             commands::drafts::delete_draft,
+            commands::drafts::set_open_drafts,
             commands::drafts::send_draft,
             commands::drafts::add_draft_attachment,
             commands::drafts::remove_draft_attachment,

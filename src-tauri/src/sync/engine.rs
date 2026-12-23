@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use super::drafts;
 use super::folders::{plan_folders, plan_gmail_folders};
 use super::imap::{uid_set, FetchedMessage, ImapConnection};
 use super::mime::parse_message;
@@ -25,6 +26,10 @@ pub trait Progress: Send + Sync {
     fn mail_changed(&self, remaining: usize);
     /// Unread messages arrived since the last sync. They may not be in the inbox.
     fn mail_arrived(&self, _message_ids: Vec<i64>) {}
+    /// Drafts being edited or sent right now.
+    fn drafts_in_use(&self) -> HashSet<i64> {
+        HashSet::new()
+    }
 }
 
 /// Refreshes the folder list from the server.
@@ -76,9 +81,52 @@ pub async fn sync_round(
         more |= sync_only(conn, db, account_id, &only, budget, progress).await?;
         changed.remove(&folder.id);
     }
+    more |= sync_drafts(conn, db, account_id, budget, progress).await?;
     changed.extend(push_changes(conn, db, account_id, false).await?);
     more |= sync_only(conn, db, account_id, &changed, budget, progress).await?;
     Ok(more)
+}
+
+/// Syncs drafts both ways. As with folders, a refusal must not block the rest.
+async fn sync_drafts(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<bool> {
+    let in_use = progress.drafts_in_use();
+    let more = match drafts::pull(conn, db, account_id, budget, in_use).await {
+        Ok(pulled) => {
+            if pulled.changed {
+                progress.mail_changed(0);
+            }
+            pulled.more
+        }
+        Err(AppError::Protocol(e)) => {
+            tracing::warn!(error = %e, "skipping drafts");
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    drafts::push(conn, db, account_id, true).await?;
+    Ok(more)
+}
+
+/// Sends local changes, then refreshes only the folders involved.
+pub async fn push_local(
+    conn: &mut ImapConnection,
+    db: &Database,
+    account_id: i64,
+    budget: usize,
+    progress: &dyn Progress,
+) -> AppResult<()> {
+    let mut touched = push_changes(conn, db, account_id, false).await?;
+    if drafts::push(conn, db, account_id, false).await? {
+        touched.extend(push_changes(conn, db, account_id, false).await?);
+    }
+    sync_only(conn, db, account_id, &touched, budget, progress).await?;
+    Ok(())
 }
 
 /// Like `sync_round`, but only for the given folders.

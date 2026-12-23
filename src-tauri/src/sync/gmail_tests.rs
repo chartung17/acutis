@@ -9,7 +9,7 @@ use base64::Engine;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use super::imap::{ImapConnection, MailAuth};
 use super::net::{Security, ServerConfig, TlsSettings};
@@ -23,6 +23,7 @@ use crate::models::{Folder, MessageListQuery};
 const USER: &str = "me@example.com";
 const ALL: &str = "[Gmail]/All Mail";
 const TRASH: &str = "[Gmail]/Trash";
+const DRAFTS: &str = "[Gmail]/Drafts";
 
 struct Stored {
     folder: String,
@@ -110,7 +111,7 @@ impl State {
             "SELECT" | "EXAMINE" => {
                 *selected = command.split('"').nth(1).unwrap().to_string();
                 assert!(
-                    [ALL, TRASH, "[Gmail]/Spam"].contains(&selected.as_str()),
+                    [ALL, TRASH, DRAFTS, "[Gmail]/Spam"].contains(&selected.as_str()),
                     "{selected} must not be opened"
                 );
                 let count = self.messages.iter().filter(|m| m.folder == *selected).count();
@@ -124,12 +125,23 @@ impl State {
             "UID" => {
                 let (sub, set, rest) =
                     (words.next().unwrap(), words.next().unwrap(), words.next().unwrap_or(""));
+                if let Some(id) = command.strip_prefix("UID SEARCH HEADER Message-ID ") {
+                    let id = id.trim_matches('"');
+                    let found = self
+                        .messages
+                        .iter()
+                        .filter(|m| m.folder == *selected && m.raw.contains(id))
+                        .map(|m| format!(" {}", m.uid));
+                    return ok(format!("* SEARCH{}\r\n", found.collect::<String>()));
+                }
                 if sub == "SEARCH" {
-                    assert_eq!(command, "UID SEARCH UNDELETED UNDRAFT");
+                    let expected = if *selected == DRAFTS { "UNDELETED" } else { "UNDELETED UNDRAFT" };
+                    assert_eq!(command, format!("UID SEARCH {expected}"));
                     let uids: String = self
                         .messages
                         .iter()
-                        .filter(|m| m.folder == *selected && !m.flags.contains("\\Draft"))
+                        .filter(|m| m.folder == *selected)
+                        .filter(|m| *selected == DRAFTS || !m.flags.contains("\\Draft"))
                         .map(|m| format!(" {}", m.uid))
                         .collect();
                     return ok(format!("* SEARCH{uids}\r\n"));
@@ -162,6 +174,8 @@ impl State {
                         ok(format!("* OK [COPYUID 7 {} {}] moved\r\n", from.join(","), to.join(",")))
                     }
                     "EXPUNGE" => {
+                        // That would leave the draft in All Mail.
+                        assert_ne!(*selected, DRAFTS);
                         self.messages
                             .retain(|m| !(m.folder == *selected && m.flags.contains("\\Deleted")));
                         ok(String::new())
@@ -198,7 +212,7 @@ impl State {
                 if corrupt.is_some_and(|c| m.raw.contains(&format!("Subject: {c}\r\n"))) {
                     return (String::new(), "NO internal error".to_string());
                 }
-                assert!(items.contains("X-GM-THRID X-GM-LABELS"));
+                assert!(selected == DRAFTS || items.contains("X-GM-THRID X-GM-LABELS"));
                 self.downloads += 1;
                 out.push_str(&format!(" BODY[] {{{}}}\r\n{}", m.raw.len(), m.raw));
             }
@@ -301,6 +315,25 @@ impl FakeGmail {
                 let _ = stream.write_all(bye.as_bytes()).await;
                 let _ = stream.shutdown().await;
                 return None;
+            } else if command.starts_with("APPEND ") {
+                if state.lock().unwrap().read_only {
+                    (String::new(), "NO not allowed".to_string())
+                } else {
+                    assert!(command.starts_with(&format!("APPEND \"{DRAFTS}\" (\\Seen \\Draft) {{")));
+                    let size = command.rsplit('{').next()?.trim_end_matches('}').parse().ok()?;
+                    stream.write_all(b"+ go\r\n").await.ok()?;
+                    stream.flush().await.ok()?;
+                    let mut raw = vec![0; size];
+                    stream.read_exact(&mut raw).await.ok()?;
+                    read_line(&mut stream).await?;
+                    let mut state = state.lock().unwrap();
+                    state.deliver("", 0, &["\\Draft"], &["\\Seen", "\\Draft"]);
+                    let uid = state.uid_next;
+                    let stored = state.messages.last_mut()?;
+                    stored.raw = String::from_utf8(raw).ok()?;
+                    stored.folder = DRAFTS.to_string();
+                    (String::new(), format!("OK [APPENDUID 7 {uid}] stored"))
+                }
             } else if command == "IDLE" {
                 stream.write_all(b"+ idling\r\n").await.ok()?;
                 stream.flush().await.ok()?;
@@ -1084,4 +1117,41 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
     assert!(save("access-1").await.unwrap() > 0);
     assert_eq!(env.text("SELECT display_name FROM accounts"), "Me");
     m.manager.stop(env.account_id);
+}
+
+#[tokio::test]
+async fn replaced_drafts_do_not_pile_up_in_gmail() {
+    let server = FakeGmail::start().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    let stored = |folder: &str| {
+        let state = server.state.lock().unwrap();
+        sorted(state.messages.iter().filter(|m| m.folder == folder).map(|m| {
+            m.raw.lines().find_map(|l| l.strip_prefix("Subject: ")).unwrap().to_string()
+        }))
+    };
+    let id = env.write_draft("plan", "one");
+    sync(&mut conn, &env).await;
+    env.write_draft("plan", "two");
+    sync(&mut conn, &env).await;
+    assert_eq!(env.drafts(), "plan: two");
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("plan", ""));
+
+    // Refused changes stay here, and are tried again only a few times.
+    server.state.lock().unwrap().read_only = true;
+    env.write_draft("plan", "three");
+    for _ in 0..7 {
+        sync(&mut conn, &env).await;
+    }
+    assert_eq!(env.drafts(), "plan: three!");
+    assert_eq!(env.text("SELECT CAST(upload_attempts AS TEXT) FROM drafts"), "5");
+    server.state.lock().unwrap().read_only = false;
+    env.write_draft("plan", "four");
+    sync(&mut conn, &env).await;
+    assert_eq!(env.drafts(), "plan: four");
+
+    env.discard_draft(id);
+    sync(&mut conn, &env).await;
+    assert_eq!((stored(DRAFTS).as_str(), stored(TRASH).as_str()), ("", ""));
+    assert_eq!((env.drafts().as_str(), env.shown("Trash").as_str()), ("", ""));
 }
