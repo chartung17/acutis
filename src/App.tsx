@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { AddAccountDialog } from "./components/AddAccountDialog";
-import { ComposerTab } from "./components/ComposerTab";
+import { ComposerTab, type CloseGuard } from "./components/ComposerTab";
 import { ManageAccountDialog } from "./components/ManageAccountDialog";
 import { MessageList } from "./components/MessageList";
 import { MessageReader } from "./components/MessageReader";
@@ -562,7 +562,7 @@ export function App() {
     [accounts, activeMailbox.accountId]
   );
 
-  const composeCloseGuardsRef = useRef<Map<string, () => Promise<boolean>>>(
+  const composeCloseGuardsRef = useRef<Map<string, CloseGuard>>(
     new Map()
   );
 
@@ -613,11 +613,11 @@ export function App() {
   }, []);
 
   /** Saves every open draft. Resolves to the tab of one that can't be closed yet, if any. */
-  const saveOpenDrafts = useCallback(async () => {
+  const saveOpenDrafts = useCallback(async (ignoredSends?: number[]) => {
     const results = await Promise.all(
       [...composeCloseGuardsRef.current].map(async ([tabId, guard]) => ({
         tabId,
-        saved: await guard().catch(() => false),
+        saved: await guard(ignoredSends).catch(() => false),
       }))
     );
     return results.find((r) => !r.saved)?.tabId ?? null;
@@ -657,11 +657,11 @@ export function App() {
     },
     [lock]
   );
-  const quitRef = useRef<(request: number) => void>(() => {});
-  quitRef.current = async (request) => {
+  const quitRef = useRef<Parameters<typeof api.onQuitRequested>[0]>(() => {});
+  quitRef.current = async ({ request, ignoredSends }) => {
     quittingRef.current.add(request);
     lock(true);
-    const unsaved = await saveOpenDrafts();
+    const unsaved = await saveOpenDrafts(ignoredSends);
     // The user may be doing something else by now.
     if (!quittingRef.current.has(request)) return;
     if (unsaved !== null) {
@@ -732,7 +732,7 @@ export function App() {
         .catch((err) => setBackendError(String(err)));
     };
     keep(api.onOpenMail((id) => openMailRef.current(id)));
-    keep(api.onQuitRequested((request) => quitRef.current(request)));
+    keep(api.onQuitRequested((quit) => quitRef.current(quit)));
     keep(api.onQuitCancelled(cancelQuit));
     keep(api.onUpdateStatus(setUpdateStatus));
     api
