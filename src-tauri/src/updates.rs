@@ -89,10 +89,6 @@ pub fn status(app: &AppHandle) -> UpdateStatus {
     app.state::<Updates>().0.lock().unwrap().status.clone()
 }
 
-pub fn is_installing(app: &AppHandle) -> bool {
-    status(app).phase == Phase::Installing
-}
-
 fn change<T>(app: &AppHandle, f: impl FnOnce(&mut State) -> T) -> T {
     let updates = app.state::<Updates>();
     // Locked until the event is sent, so that events arrive in order.
@@ -209,6 +205,10 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
             "The update isn't downloaded yet".to_string(),
         ));
     }
+    let Some(leaving) = app.state::<Shell>().leave() else {
+        let error = AppError::App("Acutis Mail is closing".to_string());
+        return Err(give_up(app, Phase::Ready, error));
+    };
     // Nothing new may be sent until the app has restarted.
     let block = match app.state::<AppState>().sync() {
         Ok(sync) => match sync.block_sending() {
@@ -246,7 +246,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     match result {
         Ok(()) => app.restart(),
         Err(e) => {
-            drop(block);
+            drop((block, leaving));
             Err(give_up(app, Phase::Ready, e))
         }
     }
