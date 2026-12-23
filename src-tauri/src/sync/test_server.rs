@@ -357,10 +357,14 @@ impl Progress for Quiet {
 }
 
 pub async fn sync(conn: &mut ImapConnection, env: &Env) {
+    sync_with_budget(conn, env, 3).await;
+}
+
+pub async fn sync_with_budget(conn: &mut ImapConnection, env: &Env, budget: usize) {
     engine::sync_folder_list(conn, &env.db, env.account_id)
         .await
         .unwrap();
-    while engine::sync_round(conn, &env.db, env.account_id, 3, &Quiet)
+    while engine::sync_round(conn, &env.db, env.account_id, budget, &Quiet)
         .await
         .unwrap()
     {}

@@ -302,8 +302,8 @@ impl SyncManager {
         self.inner.cancel_sign_in.notify_waiters();
     }
 
-    /// Signs in with Google in the system browser, then adds the account or, if it already
-    /// exists, updates how it signs in. `existing` limits this to one account.
+    /// Signs in with Google in the system browser, then adds the account or, if `existing` is
+    /// set, updates how that account signs in.
     pub async fn sign_in_with_google(
         &self,
         existing: Option<i64>,
@@ -324,6 +324,17 @@ impl SyncManager {
             }
             None => None,
         };
+        // Changes and mail waiting to be sent to one server must never reach another.
+        if expected
+            .as_ref()
+            .is_some_and(|a| !a.imap_host.eq_ignore_ascii_case(&servers.imap_host))
+        {
+            return Err(AppError::InvalidInput(
+                "this account uses a different mail server. Remove it and add it again to sign in \
+                 with Google"
+                    .to_string(),
+            ));
+        }
         let prepare = async {
             let hint = expected.as_ref().map(|a| a.email.as_str());
             let signed_in = oauth::sign_in(client, &self.inner.tls, hint, open).await?;
@@ -381,8 +392,8 @@ impl SyncManager {
         Ok(account)
     }
 
-    /// Saves a tested sign-in. If it was meant for an `expected` account, that account must not
-    /// have been changed or removed since.
+    /// Saves a tested sign-in for the `expected` account, which must not have been changed or
+    /// removed since. Without one, it adds an account and never changes an existing one.
     async fn save_google_account(
         &self,
         expected: Option<AccountConfig>,
@@ -397,11 +408,10 @@ impl SyncManager {
                 inner.check_unchanged(expected)?;
             }
             let conn = inner.db.conn()?;
-            let known = accounts::find_live_account(&conn, &account.email)?;
             let (new_key, old_key) = (oauth_key(&account.email), password_key(&account.email));
-            let id = inner.replace_secret(&new_key, &refresh_token, &old_key, || match &known {
-                Some(known) => {
-                    accounts::update_connection(&conn, known.id, &account).map(|()| known.id)
+            let id = inner.replace_secret(&new_key, &refresh_token, &old_key, || match &expected {
+                Some(expected) => {
+                    accounts::update_connection(&conn, expected.id, &account).map(|()| expected.id)
                 }
                 None => accounts::insert_account(&conn, &account),
             })?;
@@ -478,9 +488,15 @@ impl SyncManager {
             let account = accounts::get_live_account(&conn, account_id)?
                 .ok_or_else(|| AppError::NotFound(format!("Account {account_id} not found")))?;
             inner.forget_token(account_id);
-            // Secrets go first: if the keychain fails, removal can be tried again.
-            inner.secrets.delete(&password_key(&account.email))?;
-            inner.secrets.delete(&oauth_key(&account.email))?;
+            // Secrets go first: if the keychain fails, removal can be tried again. The one in use
+            // goes last, so that the account still works until then.
+            let (password, oauth) = (password_key(&account.email), oauth_key(&account.email));
+            let (unused, used) = match account.auth_type.as_str() {
+                OAUTH => (password, oauth),
+                _ => (oauth, password),
+            };
+            inner.secrets.delete(&unused)?;
+            inner.secrets.delete(&used)?;
             accounts::delete_account(&conn, account_id)?;
             inner.search.notify_indexer();
             Ok(())
@@ -1089,7 +1105,7 @@ mod tests {
         }
     }
 
-    /// A keychain that can be locked, which makes deletion fail.
+    /// A keychain that can be made to fail at deleting Google sign-ins.
     #[derive(Default)]
     struct LockableStore {
         store: MemoryStore,
@@ -1104,7 +1120,7 @@ mod tests {
             self.store.get(key)
         }
         fn delete(&self, key: &str) -> AppResult<()> {
-            if self.locked.load(Ordering::Relaxed) {
+            if self.locked.load(Ordering::Relaxed) && key == oauth_key("me@example.com") {
                 return Err(AppError::Keychain("locked".to_string()));
             }
             self.store.delete(key)
@@ -1150,7 +1166,10 @@ mod tests {
 
         secrets.locked.store(true, Ordering::Relaxed);
         assert!(manager.remove_account(id).await.is_err());
+        // The account still works.
         assert!(exists());
+        let password = secrets.get(&password_key("me@example.com")).unwrap();
+        assert_eq!(password.unwrap(), "secret");
         secrets.locked.store(false, Ordering::Relaxed);
         manager.remove_account(id).await.unwrap();
         assert!(!exists());

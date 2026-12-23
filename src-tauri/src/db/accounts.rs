@@ -64,18 +64,8 @@ pub fn live_account_ids(conn: &Connection) -> AppResult<Vec<i64>> {
     Ok(ids)
 }
 
-/// Finds a real account by address, ignoring case.
-pub fn find_live_account(conn: &Connection, email: &str) -> AppResult<Option<AccountConfig>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {COLUMNS} FROM accounts WHERE LOWER(email) = LOWER(?1) AND is_demo = 0"),
-            [email],
-            map_row,
-        )
-        .optional()?)
-}
-
-/// Replaces how an existing account connects. Its mail is kept.
+/// Replaces how an existing account connects. Its mail and changes waiting to be sent are kept, so
+/// it must still be the same mail server.
 pub fn update_connection(conn: &Connection, id: i64, account: &AccountConfig) -> AppResult<()> {
     conn.execute(
         "UPDATE accounts SET provider = ?2, username = ?3, imap_host = ?4, imap_port = ?5,
