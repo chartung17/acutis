@@ -208,11 +208,18 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
         ));
     }
     // Nothing new may be sent until the app has restarted.
-    let sync = app.state::<AppState>().sync().ok().cloned();
-    if sync.as_ref().is_some_and(|s| !s.block_sending()) {
-        let error = AppError::App("A message is still being sent. Try again soon".to_string());
-        return Err(give_up(app, Phase::Ready, error));
-    }
+    let block = match app.state::<AppState>().sync() {
+        Ok(sync) => match sync.block_sending() {
+            Some(block) => Some(block),
+            None => {
+                let error =
+                    AppError::App("A message is still being sent. Try again soon".to_string());
+                return Err(give_up(app, Phase::Ready, error));
+            }
+        },
+        // Without sync nothing can be sent.
+        Err(_) => None,
+    };
     let db = app.state::<AppState>().db.clone();
     let handle = app.clone();
     let result = blocking(move || {
@@ -235,9 +242,7 @@ pub async fn install(app: &AppHandle) -> AppResult<()> {
     match result {
         Ok(()) => app.restart(),
         Err(e) => {
-            if let Some(sync) = sync {
-                sync.allow_sending();
-            }
+            drop(block);
             Err(give_up(app, Phase::Ready, e))
         }
     }
