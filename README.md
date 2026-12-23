@@ -8,6 +8,8 @@
 
 A fast, local-first, MIT-licensed, cross-platform desktop email client built with **Tauri 2 (Rust)**, **SQLite (WAL mode)**, **Tantivy**, and **React / TypeScript / Tailwind CSS**.
 
+[Website and downloads](https://chartung17.github.io/acutis/) · [Privacy policy](https://chartung17.github.io/acutis/privacy.html) · [Terms of service](https://chartung17.github.io/acutis/terms.html)
+
 ## Architecture
 
 - **SQLite (WAL mode)** is the single source of truth for all relational and mutable state (`accounts`, `folders`, `messages`, `message_labels`, `attachments`, `drafts`, `is_read`, `is_starred`, `thread_id`, IMAP `UIDVALIDITY`/`MODSEQ`).
@@ -73,6 +75,10 @@ cd src-tauri && cargo test
 # Frontend TypeScript check & production bundle
 npm run build
 ```
+
+## Website
+
+The website is plain HTML in `docs/`, published by GitHub Pages (Settings → Pages → Deploy from a branch → `main`, `/docs`). Its download buttons link to fixed file names in the latest GitHub release, and its pages describe that release (Google sign-in included), so turn Pages on only after publishing it. Update `docs/privacy.html` whenever a change affects what the app stores or sends.
 
 ## Roadmap
 
