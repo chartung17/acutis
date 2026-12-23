@@ -1,0 +1,189 @@
+# Builds the Windows, macOS and Linux downloads and attaches them to a draft GitHub release.
+#
+# To release: set the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml,
+# merge to main, then push a tag such as v0.2.0. Review the draft release and publish it. Running
+# the workflow by hand only builds, and keeps the installers as workflow artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Check and create the draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release-id: ${{ steps.draft.outputs.id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the versions
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          version=$(jq -r .version package.json)
+          app=$(jq -r .version src-tauri/tauri.conf.json)
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ "$version" != "$app" ] || [ "$version" != "$crate" ]; then
+            echo "::error::The versions differ: package.json $version, tauri.conf.json $app, Cargo.toml $crate"
+            exit 1
+          fi
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ]; then
+            echo "::error::The tag is $TAG, but the app's version is $version"
+            exit 1
+          fi
+      - name: Check the signing key
+        env:
+          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
+          PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$PUBLIC_KEY" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo "::error::Add the ACUTIS_UPDATER_PUBKEY and TAURI_SIGNING_PRIVATE_KEY secrets (see Releases in README.md)"
+            exit 1
+          fi
+      - name: Create the draft release
+        id: draft
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes='Download the installer for your computer below, or from the [website](https://chartung17.github.io/acutis/#download), which also explains how to open it the first time.'
+          id=$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Acutis Mail ${TAG#v}" \
+            -f body="$notes" -F draft=true --jq .id)
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            args: --bundles nsis
+          - name: macOS, Apple silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - name: macOS, Intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+          # The oldest supported system, so that the result also runs on newer ones.
+          - name: Linux
+            os: ubuntu-22.04
+            args: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    # No caches: another workflow could have written to them, and these builds are signed.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            xdg-utils
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - run: npm ci
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Built into the app. Google sign-in is left out if these are empty.
+          ACUTIS_GOOGLE_CLIENT_ID: ${{ secrets.ACUTIS_GOOGLE_CLIENT_ID }}
+          ACUTIS_GOOGLE_CLIENT_SECRET: ${{ secrets.ACUTIS_GOOGLE_CLIENT_SECRET }}
+          ACUTIS_UPDATER_PUBKEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          # Empty when run by hand, which only builds.
+          releaseId: ${{ needs.prepare.outputs.release-id }}
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseDraft: true
+          # The website links to these names, so they don't include the version.
+          releaseAssetNamePattern: "Acutis_[platform]_[arch][setup][ext]"
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          uploadUpdaterSignatures: false
+          uploadWorkflowArtifacts: ${{ github.ref_type != 'tag' }}
+          args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
+
+  verify:
+    name: Check the draft
+    needs: [prepare, build]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Only visible with write access while it's a draft.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check that every download and update is there
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
+        run: |
+          set -euo pipefail
+          assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
+          wanted=(
+            Acutis_windows_x64-setup.exe
+            Acutis_darwin_aarch64.dmg
+            Acutis_darwin_x64.dmg
+            Acutis_linux_amd64.AppImage
+            Acutis_linux_amd64.deb
+            Acutis_linux_x86_64.rpm
+            latest.json
+          )
+          missing=0
+          for name in "${wanted[@]}"; do
+            if ! jq -e --arg name "$name" 'any(.[]; .name == $name)' <<<"$assets" >/dev/null; then
+              echo "::error::$name is missing from the release"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ]
+          id=$(jq -r '.[] | select(.name == "latest.json") | .id' <<<"$assets")
+          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > latest.json
+          # The build jobs add to this file one after another.
+          for platform in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64 linux-x86_64-deb linux-x86_64-rpm; do
+            if ! jq -e --arg p "$platform" '.platforms[$p] | .url and .signature' latest.json >/dev/null; then
+              echo "::error::latest.json has no update for $platform. Run the failed jobs again"
+              missing=1
+            fi
+          done
+          exit "$missing"

@@ -19,6 +19,8 @@ A fast, local-first, MIT-licensed, cross-platform desktop email client built wit
 - **Two-way changes:** Read, star, archive and delete apply locally at once and are queued for the server, surviving restarts and time offline. If the server keeps refusing a change, it is undone locally.
 - **Gmail:** Each message is downloaded once, from All Mail. The inbox, Sent and label folders are views of Gmail's labels, and archiving removes the inbox label. This needs All Mail and Trash to be visible in Gmail's IMAP settings; otherwise folders are synced one by one.
 - **Sending:** Drafts, including attachments, are sent over SMTP and copied to the server's Sent folder. The composer's `**bold**`, `_italic_`, lists and links become HTML; plain messages stay plain text.
+- **In the background:** Closing the window keeps the app in the system tray, where it goes on syncing and announces new unread inbox mail. Clicking a notification opens the message. A second launch shows the running app.
+- **Updates:** Release builds check GitHub Releases every 12 hours and offer newer versions. Only updates signed with the project's key are installed, after open drafts are saved.
 - **Security:** Connections are always TLS or mandatory STARTTLS with verified certificates. Passwords and Google refresh tokens are kept only in the operating system's keychain. Google sign-in uses the system browser with PKCE.
 
 ## Development
@@ -39,6 +41,27 @@ npm run tauri dev
 
 Google signs test users out after 7 days while the app is in testing. Offering it to the public requires Google's verification, because full mail access is a restricted scope.
 
+### Releases
+
+The release workflow builds installers for Windows, macOS and Linux and attaches them to a draft release, along with the `latest.json` file that installed copies use to find updates. The installers aren't code-signed, so Windows and macOS warn before opening them.
+
+Once, before the first release:
+
+1. Create the key that signs updates. Choose a password, and keep the key file and password somewhere safe: without them, installed copies can never be updated again.
+
+   ```bash
+   npx @tauri-apps/cli signer generate -w acutis-updater.key
+   ```
+
+   Run this outside the repository so that the key can't be committed.
+2. Add these repository secrets (Settings → Secrets and variables → Actions):
+   - `TAURI_SIGNING_PRIVATE_KEY`: the contents of `acutis-updater.key`
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: its password
+   - `ACUTIS_UPDATER_PUBKEY`: the contents of `acutis-updater.key.pub`
+   - `ACUTIS_GOOGLE_CLIENT_ID` and `ACUTIS_GOOGLE_CLIENT_SECRET`: optional, for Google sign-in
+
+For each release, set the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, merge that to `main`, and push a matching tag such as `v0.2.0`. When the workflow has finished, publish the draft on the Releases page. Builds without `ACUTIS_UPDATER_PUBKEY`, such as development builds, never look for updates.
+
 ### Run Tests & Checks
 
 ```bash
@@ -54,5 +77,6 @@ npm run build
 
 - **Phase 1 (Complete):** Project scaffold, SQLite WAL schema & disciplined indexes, immutable Tantivy index & crash-safe `needs_index` worker, Gmail-style fuzzy query parser, deterministic multi-account seed generator (scalable to 150k+ emails), virtualized 1-line inbox, multi-column sorting, threaded/unthreaded toggle, tabs + toggleable preview pane, sandboxed `DOMPurify` reader with remote image blocking & per-tab light/dark override, composer with local address autocomplete & auto-saved drafts, and Gmail-style keyboard shortcuts (`j`/`k`, `Enter`, `e`, `#`, `/`, `c`).
 - **Phase 2 (Complete):** Account setup, keychain storage, live IMAP sync with `IDLE` and automatic reconnect, on-demand attachments, sending read/star/archive/delete changes to the server, SMTP sending, Google sign-in (OAuth2 with PKCE), and Gmail `All Mail`/label deduplication.
+- **Phase 3 (In progress):** System tray, new mail notifications, signed updates and installers for each platform. Next: draft syncing.
 
 Drafts are stored only on this computer; server draft folders are not synced.

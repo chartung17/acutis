@@ -107,6 +107,10 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE folders ADD COLUMN is_synced INTEGER NOT NULL DEFAULT 1;
     CREATE INDEX idx_message_labels_label ON message_labels(label, message_id);
     ",
+    // 4: app settings. A missing row means the default.
+    "
+    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    ",
 ];
 
 pub fn run(conn: &mut Connection) -> AppResult<()> {

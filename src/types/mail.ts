@@ -208,6 +208,28 @@ export interface IndexStatus {
   indexedMessages: number;
 }
 
+export interface Settings {
+  closeToTray: boolean;
+  notifyNewMail: boolean;
+  checkForUpdates: boolean;
+}
+
+export interface SettingsView {
+  settings: Settings;
+  /** `null` if the operating system can't tell. */
+  startAtLogin: boolean | null;
+  hasTray: boolean;
+}
+
+export interface UpdateStatus {
+  isSupported: boolean;
+  currentVersion: string;
+  phase: "idle" | "checking" | "downloading" | "ready" | "installing";
+  newVersion: string | null;
+  hasChecked: boolean;
+  error: string | null;
+}
+
 export interface AddressSuggestion {
   name: string;
   email: string;

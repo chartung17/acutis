@@ -91,6 +91,8 @@ pub struct AccountSyncStatus {
 pub enum SyncEvent {
     Status(AccountSyncStatus),
     MailChanged { account_id: i64 },
+    /// Unread messages arrived since the last sync. They may not be in the inbox.
+    MailArrived { message_ids: Vec<i64> },
 }
 
 pub type EventSink = Arc<dyn Fn(SyncEvent) + Send + Sync>;
@@ -474,6 +476,10 @@ impl SyncManager {
         result
     }
 
+    pub fn is_sending(&self) -> bool {
+        !self.inner.sending.lock().unwrap().is_empty()
+    }
+
     /// Sends a draft. If it was sent, the draft is gone and a copy is on its way to the Sent
     /// folder. An error means it was not sent. A draft that may have been sent before is only sent
     /// again with `resend`.
@@ -825,6 +831,10 @@ impl Progress for AccountProgress<'_> {
         (self.inner.events)(SyncEvent::MailChanged {
             account_id: self.account_id,
         });
+    }
+
+    fn mail_arrived(&self, message_ids: Vec<i64>) {
+        (self.inner.events)(SyncEvent::MailArrived { message_ids });
     }
 }
 

@@ -4,10 +4,12 @@ import { ComposerTab } from "./components/ComposerTab";
 import { ManageAccountDialog } from "./components/ManageAccountDialog";
 import { MessageList } from "./components/MessageList";
 import { MessageReader } from "./components/MessageReader";
+import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TopBar } from "./components/TopBar";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { Welcome } from "./components/Welcome";
 import { api } from "./lib/api";
 import { replyRecipients } from "./lib/compose";
@@ -24,6 +26,7 @@ import type {
   SortKey,
   TabThemeOverride,
   ThemeMode,
+  UpdateStatus,
 } from "./types/mail";
 
 const PAGE_SIZE = 500;
@@ -36,6 +39,9 @@ export function App() {
     Record<number, AccountSyncStatus>
   >({});
   const [isAddingAccount, setIsAddingAccount] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(null);
   const [managedAccountId, setManagedAccountId] = useState<number | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [activeMailbox, setActiveMailbox] = useState<ActiveMailbox>({
@@ -587,6 +593,111 @@ export function App() {
     });
   }, []);
 
+  /** Saves every open draft. Resolves to the tab of one that can't be closed yet, if any. */
+  const saveOpenDrafts = useCallback(async () => {
+    const results = await Promise.all(
+      [...composeCloseGuardsRef.current].map(async ([tabId, guard]) => ({
+        tabId,
+        saved: await guard().catch(() => false),
+      }))
+    );
+    return results.find((r) => !r.saved)?.tabId ?? null;
+  }, []);
+
+  const installUpdate = useCallback(async () => {
+    try {
+      await api.downloadUpdate();
+      const unsaved = await saveOpenDrafts();
+      if (unsaved !== null) {
+        setIsSettingsOpen(false);
+        setActiveTabId(unsaved);
+        setBackendError(
+          "The update is ready. Finish with this message, then update again."
+        );
+        return;
+      }
+      await api.installUpdate();
+    } catch {
+      // Part of the update status.
+    }
+  }, [saveOpenDrafts]);
+
+  const openMailRef = useRef<(messageId: number | null) => void>(() => {});
+  openMailRef.current = async (messageId) => {
+    const showInbox = () => {
+      setSearchQuery("");
+      setActiveMailbox({
+        label: "Unified Inbox",
+        accountId: null,
+        folderId: null,
+        folderRole: "inbox",
+      });
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === "inbox" ? { ...t, title: "Unified Inbox" } : t
+        )
+      );
+      setActiveTabId("inbox");
+    };
+    if (messageId === null) return showInbox();
+    try {
+      const message = await api.getMessageDetail(messageId);
+      const tabId = `msg-${message.id}`;
+      setTabs((prev) =>
+        prev.some((t) => t.id === tabId)
+          ? prev
+          : [
+              ...prev,
+              {
+                id: tabId,
+                kind: "message",
+                title: message.subject || "(No subject)",
+                messageId: message.id,
+                accountId: message.accountId,
+                threadId: message.threadId,
+                themeOverride: "inherit",
+              },
+            ]
+      );
+      setActiveTabId(tabId);
+      if (!message.isRead) {
+        await api.setMessagesRead([message.id], true);
+        refreshFromSyncRef.current();
+      }
+    } catch {
+      // It was deleted or moved since.
+      showInbox();
+    }
+  };
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    const keep = (pending: Promise<() => void>) => {
+      pending
+        .then((stop) => (disposed ? stop() : unlisten.push(stop)))
+        .catch((err) => setBackendError(String(err)));
+    };
+    keep(api.onOpenMail((id) => openMailRef.current(id)));
+    keep(
+      api.onQuitRequested(() => {
+        void saveOpenDrafts().finally(() => api.draftsSaved().catch(() => {}));
+      })
+    );
+    keep(api.onUpdateStatus(setUpdateStatus));
+    api
+      .getUpdateStatus()
+      .then((status) => {
+        // An event that came first is newer.
+        if (!disposed) setUpdateStatus((prev) => prev ?? status);
+      })
+      .catch((err) => setBackendError(String(err)));
+    return () => {
+      disposed = true;
+      unlisten.forEach((stop) => stop());
+    };
+  }, [saveOpenDrafts]);
+
   const handleToggleRead = useCallback(
     async (
       id: number,
@@ -830,7 +941,17 @@ export function App() {
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         onCompose={() => openComposerTab("new")}
+        onOpenSettings={() => setIsSettingsOpen(true)}
       />
+
+      {updateStatus?.newVersion &&
+        updateStatus.newVersion !== dismissedUpdate && (
+          <UpdateBanner
+            status={updateStatus}
+            onInstall={installUpdate}
+            onDismiss={() => setDismissedUpdate(updateStatus.newVersion)}
+          />
+        )}
 
       {backendError && (
         <div className="border-b border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">
@@ -1053,6 +1174,13 @@ export function App() {
             setIsAddingAccount(false);
             refreshMetadata();
           }}
+        />
+      )}
+      {isSettingsOpen && (
+        <SettingsDialog
+          updateStatus={updateStatus}
+          onInstallUpdate={installUpdate}
+          onClose={() => setIsSettingsOpen(false)}
         />
       )}
       {managedAccount && (

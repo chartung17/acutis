@@ -16,6 +16,9 @@ import type {
   NewAccount,
   SearchQueryRequest,
   ServerSettings,
+  Settings,
+  SettingsView,
+  UpdateStatus,
 } from "../types/mail";
 
 export const api = {
@@ -144,6 +147,36 @@ export const api = {
       attachmentId: att.id,
       filename: att.filename,
     }),
+
+  getSettings: () => invoke<SettingsView>("get_settings"),
+
+  saveSettings: (settings: Settings) =>
+    invoke<void>("save_settings", { settings }),
+
+  setStartAtLogin: (enabled: boolean) =>
+    invoke<void>("set_start_at_login", { enabled }),
+
+  /** Lets the app quit after `onQuitRequested`. */
+  draftsSaved: () => invoke<void>("drafts_saved"),
+
+  getUpdateStatus: () => invoke<UpdateStatus>("get_update_status"),
+
+  checkForUpdate: () => invoke<void>("check_for_update"),
+
+  downloadUpdate: () => invoke<void>("download_update"),
+
+  /** Restarts the app. Save open drafts first. */
+  installUpdate: () => invoke<void>("install_update"),
+
+  onUpdateStatus: (handler: (status: UpdateStatus) => void) =>
+    listen<UpdateStatus>("update-status", (e) => handler(e.payload)),
+
+  onQuitRequested: (handler: () => void) =>
+    listen<null>("quit-requested", () => handler()),
+
+  /** The user clicked a notification about one message, or about several (`null`). */
+  onOpenMail: (handler: (messageId: number | null) => void) =>
+    listen<number | null>("open-mail", (e) => handler(e.payload)),
 
   onSyncStatus: (handler: (status: AccountSyncStatus) => void) =>
     listen<AccountSyncStatus>("sync-status", (e) => handler(e.payload)),

@@ -14,7 +14,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use super::imap::{ImapConnection, MailAuth};
 use super::net::{Security, ServerConfig, TlsSettings};
 use super::oauth::tests::{approving_browser, fake_google, tokens};
-use super::test_server::{eventually, mail, make_certificate, sync, tls_acceptor, Env, FakeSmtp};
+use super::test_server::{announced, eventually, mail, make_certificate, sync, tls_acceptor, Env, FakeSmtp};
 use super::*;
 use crate::credentials::MemoryStore;
 use crate::db::sync_store::tests::account;
@@ -469,6 +469,24 @@ async fn each_message_is_downloaded_once_and_shown_under_its_labels() {
     assert_eq!(env.folder("Inbox").unread_count, 2);
     assert_eq!(env.text("SELECT CAST(COUNT(*) AS TEXT) FROM folders WHERE name = 'R&D'"), "0");
     assert_eq!(server.state.lock().unwrap().downloads, 5);
+}
+
+#[tokio::test]
+async fn only_new_mail_in_the_inbox_is_announced() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    assert_eq!(announced(&mut conn, &env).await, "");
+
+    {
+        let mut state = server.state.lock().unwrap();
+        state.deliver("new", 10, &["\\Inbox"], &[]);
+        state.deliver("filtered", 11, &["Work"], &[]);
+        state.deliver("by-me", 12, &["\\Sent"], &["\\Seen"]);
+        state.deliver("drafted", 13, &["\\Draft"], &["\\Draft"]);
+    }
+    assert_eq!(announced(&mut conn, &env).await, "new");
+    assert_eq!(announced(&mut conn, &env).await, "");
 }
 
 #[tokio::test]
