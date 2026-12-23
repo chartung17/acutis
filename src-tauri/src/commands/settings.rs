@@ -1,8 +1,8 @@
 use serde::Serialize;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
-use crate::db::settings::{self, Settings};
+use crate::db::settings::{self, Setting, Settings};
 use crate::error::{blocking, AppError, AppResult};
 use crate::shell::Shell;
 use crate::AppState;
@@ -27,15 +27,15 @@ pub async fn get_settings(app: AppHandle, shell: State<'_, Shell>) -> AppResult<
 }
 
 #[tauri::command]
-pub async fn save_settings(
-    state: State<'_, AppState>,
-    shell: State<'_, Shell>,
-    settings: Settings,
-) -> AppResult<()> {
-    let db = state.db.clone();
-    blocking(move || settings::save(&mut *db.conn()?, settings)).await?;
-    shell.set_settings(settings);
-    Ok(())
+pub async fn change_setting(app: AppHandle, setting: Setting, on: bool) -> AppResult<()> {
+    blocking(move || {
+        let conn = app.state::<AppState>().db.conn()?;
+        app.state::<Shell>().change_settings(|| {
+            settings::save(&conn, setting, on)?;
+            settings::load(&conn)
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -52,8 +52,9 @@ pub async fn set_start_at_login(app: AppHandle, enabled: bool) -> AppResult<()> 
     .await
 }
 
-/// The window's answer to a request to quit.
+/// The window's answer to a request to quit: whether every open draft is saved. Returns whether
+/// the app is closing now.
 #[tauri::command]
-pub fn drafts_saved(shell: State<'_, Shell>) {
-    shell.drafts_saved();
+pub fn drafts_saved(shell: State<'_, Shell>, saved: bool) -> bool {
+    shell.drafts_saved(saved)
 }

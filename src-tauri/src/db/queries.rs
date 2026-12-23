@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
@@ -576,8 +576,8 @@ pub fn hydrate_search_results(
     // and compute complete thread aggregates from SQLite inside the same WAL snapshot.
     if threaded {
         items.sort_by_key(|item| rank_map.get(&item.id).copied().unwrap_or(usize::MAX));
-        let mut seen_threads: std::collections::HashSet<(i64, String)> =
-            std::collections::HashSet::new();
+        let mut seen_threads: HashSet<(i64, String)> =
+            HashSet::new();
         let mut deduped: Vec<MessageListItem> = Vec::with_capacity(items.len());
         for item in items {
             let key = (item.account_id, item.thread_id.clone());
@@ -1128,6 +1128,16 @@ pub fn reply_context(conn: &Connection, message_id: i64) -> AppResult<Option<Rep
 pub fn delete_draft(conn: &Connection, draft_id: i64) -> AppResult<()> {
     conn.execute("DELETE FROM drafts WHERE id = ?1", [draft_id])?;
     Ok(())
+}
+
+pub fn any_draft_exists(conn: &Connection, ids: &HashSet<i64>) -> AppResult<bool> {
+    let mut stmt = conn.prepare("SELECT 1 FROM drafts WHERE id = ?1")?;
+    for id in ids {
+        if stmt.exists([id])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub fn autocomplete_addresses(

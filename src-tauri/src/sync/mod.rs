@@ -119,6 +119,14 @@ impl Wake {
     }
 }
 
+#[derive(Default)]
+struct Sending {
+    /// Drafts being sent right now, so none can be sent twice.
+    drafts: HashSet<i64>,
+    /// The app is about to close.
+    is_blocked: bool,
+}
+
 struct Runner {
     wake: Arc<Wake>,
     task: tauri::async_runtime::JoinHandle<()>,
@@ -141,8 +149,7 @@ struct Inner {
     events: EventSink,
     /// Serializes sign-ins made outside the background tasks.
     foreground: tokio::sync::Mutex<()>,
-    /// Drafts being sent right now, so none can be sent twice.
-    sending: Mutex<HashSet<i64>>,
+    sending: Mutex<Sending>,
     runners: Mutex<HashMap<i64, Runner>>,
     statuses: Mutex<HashMap<i64, AccountSyncStatus>>,
 }
@@ -172,7 +179,7 @@ impl SyncManager {
                 access_tokens: Default::default(),
                 cancel_sign_in: Notify::new(),
                 events,
-                sending: Mutex::new(HashSet::new()),
+                sending: Default::default(),
                 foreground: tokio::sync::Mutex::new(()),
                 runners: Mutex::new(HashMap::new()),
                 statuses: Mutex::new(HashMap::new()),
@@ -476,21 +483,40 @@ impl SyncManager {
         result
     }
 
-    pub fn is_sending(&self) -> bool {
-        !self.inner.sending.lock().unwrap().is_empty()
+    /// Drafts being sent right now.
+    pub fn sending(&self) -> HashSet<i64> {
+        self.inner.sending.lock().unwrap().drafts.clone()
+    }
+
+    /// Keeps messages from being sent, because the app is about to close. Returns `false` if one
+    /// is being sent right now.
+    pub fn block_sending(&self) -> bool {
+        let mut sending = self.inner.sending.lock().unwrap();
+        sending.is_blocked = sending.drafts.is_empty();
+        sending.is_blocked
+    }
+
+    pub fn allow_sending(&self) {
+        self.inner.sending.lock().unwrap().is_blocked = false;
     }
 
     /// Sends a draft. If it was sent, the draft is gone and a copy is on its way to the Sent
     /// folder. An error means it was not sent. A draft that may have been sent before is only sent
     /// again with `resend`.
     pub async fn send_draft(&self, draft_id: i64, resend: bool) -> AppResult<SendOutcome> {
-        if !self.inner.sending.lock().unwrap().insert(draft_id) {
-            return Err(AppError::InvalidInput(
-                "this message is already being sent".to_string(),
-            ));
+        {
+            let mut sending = self.inner.sending.lock().unwrap();
+            if sending.is_blocked {
+                return Err(AppError::App("Acutis Mail is closing".to_string()));
+            }
+            if !sending.drafts.insert(draft_id) {
+                return Err(AppError::InvalidInput(
+                    "this message is already being sent".to_string(),
+                ));
+            }
         }
         let result = self.send_draft_once(draft_id, resend).await;
-        self.inner.sending.lock().unwrap().remove(&draft_id);
+        self.inner.sending.lock().unwrap().drafts.remove(&draft_id);
         result
     }
 

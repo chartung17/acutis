@@ -36,14 +36,14 @@ describe("SettingsDialog", () => {
 
   it("saves a change, and takes it back if that fails", async () => {
     const save = vi
-      .spyOn(api, "saveSettings")
+      .spyOn(api, "changeSetting")
       .mockResolvedValueOnce()
       .mockRejectedValueOnce("disk full");
     show(null);
     const notify = await screen.findByLabelText("Notify me about new mail");
     fireEvent.click(notify);
     await waitFor(() => expect(notify).toBeEnabled());
-    expect(save).toHaveBeenCalledWith({ ...view.settings, notifyNewMail: false });
+    expect(save).toHaveBeenCalledWith("notifyNewMail", false);
     expect(notify).not.toBeChecked();
 
     fireEvent.click(notify);
@@ -52,7 +52,7 @@ describe("SettingsDialog", () => {
   });
 
   it("changes starting at login separately", async () => {
-    const save = vi.spyOn(api, "saveSettings").mockResolvedValue();
+    const save = vi.spyOn(api, "changeSetting").mockResolvedValue();
     const start = vi.spyOn(api, "setStartAtLogin").mockResolvedValue();
     show(null);
     fireEvent.click(await screen.findByLabelText(/Start when I log in/));

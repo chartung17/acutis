@@ -1090,6 +1090,22 @@ async fn messages_that_may_have_been_sent_are_not_sent_again_unasked() {
 }
 
 #[tokio::test]
+async fn nothing_is_sent_while_the_app_closes() {
+    let Some(server) = Dovecot::start("") else { return };
+    let env = env(&server);
+    let h = manager(&server, &env);
+    let draft = env.draft("sam@example.com", "hi", None);
+    assert!(h.manager.block_sending());
+    let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
+    assert!(error.contains("closing"), "{error}");
+    h.manager.allow_sending();
+    // Fails for lack of a password, not because sending is blocked.
+    let error = h.manager.send_draft(draft, false).await.unwrap_err().to_string();
+    assert!(!error.contains("closing"), "{error}");
+    assert!(h.manager.sending().is_empty());
+}
+
+#[tokio::test]
 async fn failed_sends_keep_the_draft() {
     let Some(server) = Dovecot::start("") else { return };
     let env = env(&server);

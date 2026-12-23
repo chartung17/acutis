@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { AddAccountDialog } from "./components/AddAccountDialog";
 import { ComposerTab } from "./components/ComposerTab";
 import { ManageAccountDialog } from "./components/ManageAccountDialog";
@@ -593,6 +594,22 @@ export function App() {
     });
   }, []);
 
+  // While the app is closing, nothing can be edited any more.
+  const [isLocked, setIsLocked] = useState(false);
+  const isLockedRef = useRef(false);
+  const focusedRef = useRef<HTMLElement | null>(null);
+  const lock = useCallback((on: boolean) => {
+    if (on === isLockedRef.current) return;
+    isLockedRef.current = on;
+    if (on) {
+      // Otherwise keys that were just pressed still reach the field.
+      focusedRef.current = document.activeElement as HTMLElement | null;
+      focusedRef.current?.blur();
+    }
+    flushSync(() => setIsLocked(on));
+    if (!on) focusedRef.current?.focus();
+  }, []);
+
   /** Saves every open draft. Resolves to the tab of one that can't be closed yet, if any. */
   const saveOpenDrafts = useCallback(async () => {
     const results = await Promise.all(
@@ -607,6 +624,8 @@ export function App() {
   const installUpdate = useCallback(async () => {
     try {
       await api.downloadUpdate();
+      // Nothing may change between saving and restarting.
+      lock(true);
       const unsaved = await saveOpenDrafts();
       if (unsaved !== null) {
         setIsSettingsOpen(false);
@@ -619,8 +638,23 @@ export function App() {
       await api.installUpdate();
     } catch {
       // Part of the update status.
+    } finally {
+      lock(false);
     }
-  }, [saveOpenDrafts]);
+  }, [saveOpenDrafts, lock]);
+
+  const quitRef = useRef(async () => {});
+  quitRef.current = async () => {
+    lock(true);
+    const unsaved = await saveOpenDrafts();
+    if (unsaved !== null) {
+      setIsSettingsOpen(false);
+      setActiveTabId(unsaved);
+      setBackendError("This message isn't saved yet, so Acutis Mail didn't quit.");
+    }
+    const isClosing = await api.draftsSaved(unsaved === null).catch(() => false);
+    if (!isClosing) lock(false);
+  };
 
   const openMailRef = useRef<(messageId: number | null) => void>(() => {});
   openMailRef.current = async (messageId) => {
@@ -681,7 +715,7 @@ export function App() {
     keep(api.onOpenMail((id) => openMailRef.current(id)));
     keep(
       api.onQuitRequested(() => {
-        void saveOpenDrafts().finally(() => api.draftsSaved().catch(() => {}));
+        void quitRef.current();
       })
     );
     keep(api.onUpdateStatus(setUpdateStatus));
@@ -696,7 +730,7 @@ export function App() {
       disposed = true;
       unlisten.forEach((stop) => stop());
     };
-  }, [saveOpenDrafts]);
+  }, []);
 
   const handleToggleRead = useCallback(
     async (
@@ -836,6 +870,7 @@ export function App() {
   // Gmail-style keyboard shortcuts: j/k, Enter, e (archive), # (delete), / (search), c (compose)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isLockedRef.current) return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target &&
@@ -914,7 +949,10 @@ export function App() {
   const showWelcome = accountsLoaded && accounts.length === 0;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100">
+    <div
+      inert={isLocked}
+      className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+    >
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}

@@ -490,6 +490,25 @@ async fn only_new_mail_in_the_inbox_is_announced() {
 }
 
 #[tokio::test]
+async fn new_mail_that_arrives_late_is_still_announced_once() {
+    let server = mailbox().await;
+    let env = server.env();
+    let mut conn = server.connect().await;
+    announced(&mut conn, &env).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        state.deliver("late", 50, &["\\Inbox"], &[]);
+        state.deliver("prompt", 51, &["\\Inbox"], &[]);
+        state.corrupt = Some("late".to_string());
+    }
+    assert_eq!(announced(&mut conn, &env).await, "prompt");
+    assert_eq!(announced(&mut conn, &env).await, "");
+    server.state.lock().unwrap().corrupt = None;
+    assert_eq!(announced(&mut conn, &env).await, "late");
+    assert_eq!(announced(&mut conn, &env).await, "");
+}
+
+#[tokio::test]
 async fn a_message_the_server_fails_to_deliver_is_tried_again() {
     let server = mailbox().await;
     server.state.lock().unwrap().corrupt = Some("inbox".to_string());

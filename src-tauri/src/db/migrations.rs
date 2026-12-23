@@ -107,9 +107,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE folders ADD COLUMN is_synced INTEGER NOT NULL DEFAULT 1;
     CREATE INDEX idx_message_labels_label ON message_labels(label, message_id);
     ",
-    // 4: app settings. A missing row means the default.
+    // 4: app settings, where a missing row means the default, and notifications
     "
     CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+
+    -- The oldest new message that couldn't be downloaded yet, so that it's still announced later.
+    ALTER TABLE folders ADD COLUMN unannounced_uid INTEGER;
     ",
 ];
 

@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+env:
+  # A run started by hand only builds, even for a tag.
+  IS_RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -55,7 +59,7 @@ jobs:
           fi
       - name: Create the draft release
         id: draft
-        if: github.ref_type == 'tag'
+        if: env.IS_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -116,6 +120,13 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: npm ci
+      # The bundler checks its signatures with this key.
+      - name: Add the public key to the configuration
+        shell: bash
+        env:
+          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
+        run: |
+          jq -n '{plugins: {updater: {pubkey: (env.PUBLIC_KEY | gsub("\\s"; ""))}}}' > src-tauri/tauri.key.conf.json
       - name: Build and upload
         uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
         env:
@@ -129,20 +140,21 @@ jobs:
         with:
           # Empty when run by hand, which only builds.
           releaseId: ${{ needs.prepare.outputs.release-id }}
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          tagName: ${{ env.IS_RELEASE == 'true' && github.ref_name || '' }}
           releaseDraft: true
           # The website links to these names, so they don't include the version.
           releaseAssetNamePattern: "Acutis_[platform]_[arch][setup][ext]"
           uploadUpdaterJson: true
           updaterJsonPreferNsis: true
           uploadUpdaterSignatures: false
-          uploadWorkflowArtifacts: ${{ github.ref_type != 'tag' }}
-          args: --config src-tauri/tauri.release.conf.json ${{ matrix.args }}
+          uploadWorkflowArtifacts: ${{ env.IS_RELEASE != 'true' }}
+          args: --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.key.conf.json ${{ matrix.args }}
 
   verify:
     name: Check the draft
     needs: [prepare, build]
-    if: github.ref_type == 'tag'
+    # `env` isn't available here.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

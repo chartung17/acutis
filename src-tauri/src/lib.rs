@@ -208,7 +208,7 @@ pub fn run() {
             commands::sync::load_full_message,
             commands::sync::save_attachment,
             commands::settings::get_settings,
-            commands::settings::save_settings,
+            commands::settings::change_setting,
             commands::settings::set_start_at_login,
             commands::settings::drafts_saved,
             commands::updates::get_update_status,
