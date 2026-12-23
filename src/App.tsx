@@ -415,8 +415,9 @@ export function App() {
           if (open) setActiveTabId(open.id);
           return open !== undefined;
         };
-        if (focusOpenEditor()) return;
-        const tabId = `compose-draft-${item.id}`;
+        if (focusOpenEditor() || openingDraftsRef.current.has(item.id)) return;
+        // Not just the draft's id: "Save as new draft" can leave a tab that shows another draft.
+        const tabId = `compose-draft-${item.id}-${Date.now()}`;
         // From here on, syncing doesn't remove the draft.
         openingDraftsRef.current.add(item.id);
         const giveUp = () => {
@@ -439,29 +440,26 @@ export function App() {
               giveUp();
               return;
             }
-            setTabs((prev) => {
-              if (prev.some((t) => t.id === tabId)) return prev;
-              return [
-                ...prev,
-                {
-                  id: tabId,
-                  kind: "compose",
-                  title: draft.subject || "Draft",
-                  draftId: draft.id,
-                  accountId: draft.accountId,
-                  mode: draft.mode,
-                  replyToMessageId: draft.replyToMessageId,
-                  initialTo: draft.toAddrs,
-                  initialCc: draft.ccAddrs,
-                  initialBcc: draft.bccAddrs,
-                  initialAttachments: draft.attachments,
-                  forwardFilesFrom: draft.forwardFilesFrom,
-                  losesFormatting: draft.losesFormatting,
-                  initialSubject: draft.subject,
-                  initialBody: draft.bodyText,
-                },
-              ];
-            });
+            setTabs((prev) => [
+              ...prev,
+              {
+                id: tabId,
+                kind: "compose",
+                title: draft.subject || "Draft",
+                draftId: draft.id,
+                accountId: draft.accountId,
+                mode: draft.mode,
+                replyToMessageId: draft.replyToMessageId,
+                initialTo: draft.toAddrs,
+                initialCc: draft.ccAddrs,
+                initialBcc: draft.bccAddrs,
+                initialAttachments: draft.attachments,
+                forwardFilesFrom: draft.forwardFilesFrom,
+                losesFormatting: draft.losesFormatting,
+                initialSubject: draft.subject,
+                initialBody: draft.bodyText,
+              },
+            ]);
             setActiveTabId(tabId);
           })
           .catch((err) => {
@@ -872,7 +870,8 @@ export function App() {
       const gen = viewGenRef.current;
       if (isDraftView && fromList) {
         await api.deleteDraft(id);
-        closeTab(`compose-draft-${id}`, true);
+        const editor = tabsRef.current.find((t) => t.kind === "compose" && t.draftId === id);
+        if (editor) closeTab(editor.id, true);
         if (gen !== viewGenRef.current) {
           // Reconcile via state tick so the effect checks *current* mailbox/query state
           // rather than this async handler's potentially stale closure.
