@@ -572,28 +572,25 @@ mod tests {
                 subject: "Draft v1".to_string(),
                 body_html: "<p>Hello</p>".to_string(),
                 body_text: "Hello".to_string(),
-                forward_files_from: None,
-            },
-        )
-        .unwrap();
-
-        let updated = queries::save_draft(
-            &conn,
-            &DraftInput {
-                id: Some(created.id),
-                account_id: 1,
-                reply_to_message_id: None,
-                mode: "new".to_string(),
-                to_addrs: "elena.rostova@linear.app".to_string(),
-                cc_addrs: "team@acutis.dev".to_string(),
-                bcc_addrs: "".to_string(),
-                subject: "Draft v2".to_string(),
-                body_html: "<p>Updated</p>".to_string(),
-                body_text: "Updated".to_string(),
                 forward_files_from: Some(5),
             },
         )
         .unwrap();
+
+        let edited = DraftInput {
+            id: Some(created.id),
+            account_id: 1,
+            reply_to_message_id: None,
+            mode: "new".to_string(),
+            to_addrs: "elena.rostova@linear.app".to_string(),
+            cc_addrs: "team@acutis.dev".to_string(),
+            bcc_addrs: "".to_string(),
+            subject: "Draft v2".to_string(),
+            body_html: "<p>Updated</p>".to_string(),
+            body_text: "Updated".to_string(),
+            forward_files_from: Some(5),
+        };
+        let updated = queries::save_draft(&conn, &edited).unwrap();
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.subject, "Draft v2");
 
@@ -601,14 +598,23 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].forward_files_from, Some(5));
 
-        // Once the original's files are attached, they are not attached again.
+        // Once the original's files are attached, they are not attached again, even if an older
+        // edit is saved after that. Another message's files are never attached.
         let file = DraftFile {
             filename: "a.txt".to_string(),
             content_type: "text/plain".to_string(),
             data: b"a".to_vec(),
         };
         let files = [file];
-        let first = draft_files::add_forwarded(&mut conn, created.id, &files).unwrap();
+        let mut forward = |from| draft_files::add_forwarded(&mut conn, created.id, from, &files);
+        assert!(forward(6).unwrap().is_empty());
+        let first = forward(5).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(forward(5).unwrap().len(), 1);
+        let missing = draft_files::add_forwarded(&mut conn, created.id + 1, 5, &files);
+        assert!(missing.is_err());
+        let saved = queries::save_draft(&conn, &edited).unwrap();
+        assert_eq!(saved.forward_files_from, None);
         let draft = queries::get_draft(&conn, created.id).unwrap();
         assert_eq!(draft.forward_files_from, None);
         assert_eq!(draft.attachments.len(), 1);

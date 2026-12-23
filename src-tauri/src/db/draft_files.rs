@@ -22,33 +22,45 @@ pub fn add(
     files: &[DraftFile],
 ) -> AppResult<Vec<DraftAttachment>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    check_exists(&tx, draft_id)?;
     insert(&tx, draft_id, files)?;
     let all = list(&tx, draft_id)?;
     tx.commit()?;
     Ok(all)
 }
 
-/// Attaches the files of the message being forwarded, and records that this is done.
+/// Attaches the files of the message being forwarded, and records that this is done. Does nothing
+/// if the draft isn't waiting for the files of `message_id`.
 pub fn add_forwarded(
     conn: &mut Connection,
     draft_id: i64,
+    message_id: i64,
     files: &[DraftFile],
 ) -> AppResult<Vec<DraftAttachment>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    insert(&tx, draft_id, files)?;
-    tx.execute("UPDATE drafts SET forward_files_from = NULL WHERE id = ?1", [draft_id])?;
+    check_exists(&tx, draft_id)?;
+    let waiting = tx.execute(
+        "UPDATE drafts SET forward_files_from = NULL WHERE id = ?1 AND forward_files_from = ?2",
+        [draft_id, message_id],
+    )?;
+    if waiting > 0 {
+        insert(&tx, draft_id, files)?;
+    }
     let all = list(&tx, draft_id)?;
     tx.commit()?;
     Ok(all)
 }
 
-fn insert(tx: &Transaction<'_>, draft_id: i64, files: &[DraftFile]) -> AppResult<()> {
-    if !tx
-        .prepare("SELECT 1 FROM drafts WHERE id = ?1")?
-        .exists([draft_id])?
-    {
-        return Err(AppError::NotFound(format!("Draft {draft_id} not found")));
+fn check_exists(tx: &Transaction<'_>, draft_id: i64) -> AppResult<()> {
+    let mut stmt = tx.prepare("SELECT 1 FROM drafts WHERE id = ?1")?;
+    if stmt.exists([draft_id])? {
+        Ok(())
+    } else {
+        Err(AppError::NotFound(format!("Draft {draft_id} not found")))
     }
+}
+
+fn insert(tx: &Transaction<'_>, draft_id: i64, files: &[DraftFile]) -> AppResult<()> {
     let existing: i64 = tx.query_row(
         "SELECT COALESCE(SUM(size_bytes), 0) FROM draft_attachments WHERE draft_id = ?1",
         [draft_id],

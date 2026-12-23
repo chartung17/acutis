@@ -130,7 +130,7 @@ pub async fn attach_from_message(
                 data,
             })
             .collect();
-        draft_files::add_forwarded(&mut *db.conn()?, draft_id, &files)
+        draft_files::add_forwarded(&mut *db.conn()?, draft_id, message_id, &files)
     })
     .await
 }
