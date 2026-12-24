@@ -100,6 +100,13 @@ interface Claims {
   addresses: Set<string>;
 }
 
+/** Cuts off the end that has none of `kept`. An expression for this could take very long. */
+function trimEnd(text: string, kept: RegExp): string {
+  let end = text.length;
+  while (end > 0 && !kept.test(text[end - 1])) end--;
+  return text.slice(0, end);
+}
+
 /** Collects every domain and email address in link text, wherever they are in it. */
 function readClaims(text: string, claims: Claims) {
   // Browsers accept "。" as a dot. Between other scripts it more likely ends a sentence.
@@ -119,9 +126,10 @@ function readClaims(text: string, claims: Claims) {
 /** Reads the host of a URL. As it was marked as one, the host can be anything. */
 function readUrlClaim(rest: string, claims: Claims) {
   const authority = rest.replace(/\u3002(?=[a-z0-9])/gi, ".").split(/[/\\?#]/, 1)[0];
-  const domain = authority
-    .slice(authority.lastIndexOf("@") + 1)
-    .replace(/[^\p{L}\p{N}]+$/u, "");
+  const domain = trimEnd(
+    authority.slice(authority.lastIndexOf("@") + 1),
+    /[^\p{P}\p{S}\p{Z}]/u
+  );
   const host = domain && canonicalHost(domain);
   if (host) claims.hosts.add(normalizeHost(host));
 }
@@ -134,11 +142,11 @@ function readBareClaims(text: string, claims: Claims): boolean {
     if (!word.includes(".")) continue;
     const authority = word.match(/^[\p{L}\p{M}\p{N}_.:@%+-]*/u)?.[0] ?? "";
     const at = authority.lastIndexOf("@");
-    const domain = authority
+    const withoutPort = authority
       .slice(at + 1)
       .replace(/:\d*$/, "")
-      .replace(/^.*:/, "")
-      .replace(/[.-]+$/, "");
+      .replace(/^.*:/, "");
+    const domain = trimEnd(withoutPort, /[^.-]/);
     const labels = domain.split(".");
     const last = labels[labels.length - 1].toLowerCase();
     const isDomain =
@@ -201,11 +209,12 @@ function findFalseClaim(link: Element, url: URL): string | null {
     const hosts = recipients.map((r) =>
       normalizeHost(r.slice(r.lastIndexOf("@") + 1))
     );
-    // With an address as text, nobody else should get the message.
-    if (
-      claims.addresses.size > 0 &&
-      !recipients.every((r) => claims.addresses.has(r))
-    ) {
+    // With addresses as text, exactly those should get the message. If only some did, the others
+    // could be there in a way that nobody sees.
+    const isExact =
+      recipients.every((r) => claims.addresses.has(r)) &&
+      [...claims.addresses].every((a) => recipients.includes(a));
+    if (claims.addresses.size > 0 && !isExact) {
       return [...claims.addresses].join(", ").slice(0, MAX_LINK_TEXT);
     }
     for (const claimed of claims.hosts) {

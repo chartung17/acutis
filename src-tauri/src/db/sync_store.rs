@@ -806,7 +806,9 @@ fn resolve_thread(
     };
     let mut known = None;
     let mut stmt = tx.prepare_cached(
-        "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2 LIMIT 1",
+        // Something in Spam may only claim to be that message.
+        "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2
+         ORDER BY folder_id IN (SELECT id FROM folders WHERE role = 'spam') LIMIT 1",
     )?;
     // Nearest ancestor first: some mailing lists trim the oldest references.
     for parent in parents.iter().rev() {
@@ -854,11 +856,13 @@ fn join_replies(
         )?
         .execute(params![account_id, own, thread])?;
     }
-    // Replies that arrived earlier may know ancestors this message doesn't mention.
+    // Replies that arrived earlier may know ancestors this message doesn't mention. What those in
+    // Spam claim doesn't count.
     tx.prepare_cached(
         "UPDATE messages SET thread_id = ?3
          WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
-            (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+            (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam'))",
     )?
     .execute(params![account_id, message_id, thread])?;
     Ok(())
@@ -867,6 +871,18 @@ fn join_replies(
 /// Joins the conversations that weren't when this message arrived in Spam. Call it before moving
 /// the message, once the user has decided that it isn't spam.
 pub fn leave_spam(tx: &Transaction<'_>, id: i64) -> AppResult<()> {
+    // Goes to the conversation of the message it answers, which didn't count this reply.
+    tx.prepare_cached(
+        "UPDATE messages AS m SET thread_id = COALESCE(
+            (SELECT p.thread_id FROM messages p
+             WHERE p.account_id = m.account_id AND p.message_id_header = m.in_reply_to
+               AND p.id <> m.id
+               AND p.folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')
+             LIMIT 1), thread_id)
+         WHERE id = ?1 AND thread_id NOT LIKE 'gm-%'
+           AND folder_id IN (SELECT id FROM folders WHERE role = 'spam')",
+    )?
+    .execute([id])?;
     let found: Option<(i64, String, String)> = tx
         .prepare_cached(
             "SELECT account_id, message_id_header, thread_id FROM messages
@@ -1168,6 +1184,46 @@ pub(crate) mod tests {
         let id: i64 = conn.query_row(sql, [junk], |r| r.get(0)).unwrap();
         queries::archive_messages(&mut conn, &[id]).unwrap();
         assert_eq!(thread_count(&conn), 2);
+
+        // A tab of <d> still has the old conversation.
+        let sql = "SELECT id FROM messages WHERE message_id_header = '<d>'";
+        let id: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        let shown = queries::get_thread_messages(&conn, account_id, "ref:<x>", id).unwrap();
+        assert_eq!(shown.len(), 4);
+    }
+
+    #[test]
+    fn replies_in_spam_do_not_move_conversations() {
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Archive", "archive")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
+        let mut insert = |folder, m| {
+            insert_messages(&mut conn, account_id, folder, &[m]).unwrap();
+        };
+        insert(inbox, message(1, "<a>", &[], None));
+        // Replies to itself, within the conversation of <a>.
+        insert(junk, message(1, "<b>", &["<a>"], Some("<b>")));
+        // Belongs to <c>, but says otherwise.
+        insert(junk, message(2, "<d>", &["<a>"], Some("<c>")));
+        insert(inbox, message(2, "<b>", &[], None));
+        insert(inbox, message(3, "<c>", &[], None));
+        insert(inbox, message(4, "<e>", &["<b>"], Some("<b>")));
+        let thread = |conn: &Connection, folder: i64, id: &str| -> String {
+            let sql = "SELECT thread_id FROM messages WHERE folder_id = ?1 AND message_id_header = ?2";
+            conn.query_row(sql, params![folder, id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(thread(&conn, inbox, "<a>"), "ref:<a>");
+        assert_eq!(thread(&conn, inbox, "<b>"), "ref:<b>");
+        assert_eq!(thread(&conn, inbox, "<c>"), "ref:<c>");
+        assert_eq!(thread(&conn, inbox, "<e>"), "ref:<b>");
+
+        let sql = "SELECT id FROM messages WHERE message_id_header = '<d>'";
+        let id: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        queries::archive_messages(&mut conn, &[id]).unwrap();
+        assert_eq!(thread(&conn, folder_by_path(&conn, "Archive"), "<d>"), "ref:<c>");
+        assert_eq!(thread(&conn, inbox, "<a>"), "ref:<a>");
     }
 
     #[test]

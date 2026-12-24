@@ -759,7 +759,10 @@ pub fn get_thread_messages(
     let mut stmt = conn.prepare(&format!(
         "WITH shown AS (
             SELECT id FROM messages
-            WHERE account_id = ?1 AND thread_id = ?2 AND is_deleted = 0
+            WHERE account_id = ?1 AND is_deleted = 0
+              -- It can have moved to another conversation since it was opened.
+              AND thread_id = COALESCE(
+                    (SELECT thread_id FROM messages WHERE id = ?3 AND account_id = ?1), ?2)
               AND (folder_id NOT IN {HIDDEN_FOLDERS}
                    OR folder_id = (SELECT folder_id FROM messages WHERE id = ?3))
             ORDER BY id = ?3 DESC, date DESC, id DESC

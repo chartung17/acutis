@@ -4,7 +4,7 @@ use tantivy::{doc, Term};
 use tracing::{error, info, warn};
 
 use crate::db::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::search::SearchEngine;
 
 const INDEX_BATCH_SIZE: usize = 2000;
@@ -85,10 +85,16 @@ pub fn drop_deleted_text(search: &SearchEngine, all: bool) -> AppResult<()> {
         }
     }
     if is_changed {
+        crate::security::restrict_dir_files_permissions(&search.index_dir)?;
+    }
+    // With `all`, an earlier attempt can have left files behind.
+    if is_changed || all {
         // Closes the old files, so that they can be deleted.
         search.reader.reload()?;
-        writer.garbage_collect_files().wait()?;
-        crate::security::restrict_dir_files_permissions(&search.index_dir)?;
+        let left = writer.garbage_collect_files().wait()?.failed_to_delete_files;
+        if !left.is_empty() {
+            return Err(AppError::App(format!("{} old index files are still in use", left.len())));
+        }
     }
     failure.map_or(Ok(()), |e| Err(e.into()))
 }
@@ -200,6 +206,7 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
     tauri::async_runtime::spawn(async move {
         // Deleted text may be left from before the start, or after a failure.
         let mut has_leftovers = true;
+        let mut is_retry = false;
         loop {
             let all = has_leftovers;
             let db_clone = db.clone();
@@ -210,7 +217,7 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
                 if all && cleaned.is_ok() {
                     cleaned = drop_deleted_text(&search_clone, true);
                 }
-                if let Err(err) = &cleaned {
+                if let (Err(err), false) = (&cleaned, is_retry) {
                     warn!(%err, "could not remove deleted mail from the index; will retry");
                 }
                 // New mail doesn't have to wait for that.
@@ -220,6 +227,7 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
             .await
             .map(|(failed, indexed)| {
                 has_leftovers = failed;
+                is_retry = failed;
                 indexed
             });
 

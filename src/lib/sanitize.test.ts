@@ -149,6 +149,11 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(claimOf("help@bank.example", "mailto:help@bank.example?bcc=evil@evil.example")).toBe(
       "help@bank.example"
     );
+    for (const style of ["display:none", "color:transparent"]) {
+      const hidden = `<span style="${style}"> evil@evil.example</span>`;
+      expect(claimOf(`help@bank.example${hidden}`, evil)).toContain("help@bank.example");
+    }
+    expect(claimOf("a@bank.example, b@bank.example", "mailto:a@bank.example,b@bank.example")).toBeNull();
     expect(claimOf("Help@bank.example", "mailto:help@bank.example?subject=x")).toBeNull();
     expect(claimOf("Write to us", evil)).toBeNull();
     expect(claimOf("a@www.bank.example", "mailto:a@www.bank.example")).toBeNull();
@@ -170,6 +175,9 @@ describe("buildSanitizedEmailSrcDoc", () => {
       "light"
     );
     expect(res.srcDoc).not.toContain("url(//");
+    for (const word of [`https://${":".repeat(1900)}x`, `a${".".repeat(1900)}x`]) {
+      claimOf(`${word} `.repeat(500));
+    }
     expect(res.links[0].text.length).toBeLessThanOrEqual(200);
     expect(performance.now() - started).toBeLessThan(5000);
   });

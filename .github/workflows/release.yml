@@ -217,6 +217,13 @@ jobs:
             echo "::error::Add TAURI_SIGNING_PRIVATE_KEY to the release environment (see Releases in README.md)"
             exit 1
           fi
+          # Only the website needs these. The other files are updates too, and missed below.
+          for name in Acutis_darwin_aarch64.dmg Acutis_darwin_x64.dmg; do
+            if [ ! -f "$name" ]; then
+              echo "::error::$name is missing"
+              exit 1
+            fi
+          done
           keys=$(mktemp -d)
           trap 'rm -rf "$keys"' EXIT
           tr -d '[:space:]' <<<"$PRIVATE_KEY" | base64 -d > "$keys/private"

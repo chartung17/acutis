@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 
 use mail_parser::{Message, MessageParser};
+use rand::Rng;
 
 /// Attached messages (or digests) in one mail. Each can be nested in the previous one.
 const MAX_NESTED: usize = 500;
@@ -19,15 +20,17 @@ const MAX_PARAMETER_WORK: u64 = 1 << 38;
 const HEADERS_ONLY: usize = 64 * 1024;
 
 const TYPE: &[u8] = b"message";
-/// What the type of encoded attached messages is replaced with, so that they are left unopened
-/// like any other file. Two hexadecimal digits follow, which tell what letters were capitals, so
-/// that it can be undone where it isn't a type but text. Has the same length as the original, to
-/// keep positions in the mail the same.
-const UNOPENED_TYPE: &[u8] = b"x-mai";
+/// Length of what replaces the start of that type, see `Prepared::marker`.
+const MARKER: usize = 5;
 
 /// Mail that is safe to parse.
 pub struct Prepared<'a> {
     raw: Cow<'a, [u8]>,
+    /// Set if types of encoded attached messages were replaced, so that they are left unopened
+    /// like any other file. They now start with this, which appears nowhere else in the mail. Two
+    /// hexadecimal digits follow, which tell what letters were capitals, so that it can be undone
+    /// where it isn't a type but text. The length stays the same, to keep positions in the mail.
+    marker: Option<[u8; MARKER]>,
     /// Only the headers can be read.
     pub is_too_complex: bool,
 }
@@ -44,81 +47,83 @@ impl Prepared<'_> {
 
     /// Undoes the replacements in something that was read from the mail.
     pub fn restore(&self, mut content: Vec<u8>) -> Vec<u8> {
-        if matches!(self.raw, Cow::Owned(_)) {
-            restore(&mut content);
+        let Some(marker) = &self.marker else {
+            return content;
+        };
+        let mut at = 0;
+        while at + TYPE.len() <= content.len() {
+            let found = &mut content[at..at + TYPE.len()];
+            let capitals = found
+                .strip_prefix(marker)
+                .and_then(|digits| std::str::from_utf8(digits).ok())
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+            let Some(capitals) = capitals else {
+                at += 1;
+                continue;
+            };
+            for (i, (to, from)) in found.iter_mut().zip(TYPE).enumerate() {
+                let is_capital = capitals >> (TYPE.len() - 1 - i) & 1 == 1;
+                *to = if is_capital { from.to_ascii_uppercase() } else { *from };
+            }
+            at += TYPE.len();
         }
         content
     }
 
     pub fn restore_text(&self, text: String) -> String {
-        match self.raw {
-            // Only replaces ASCII characters by others.
-            Cow::Owned(_) => String::from_utf8(self.restore(text.into_bytes())).unwrap_or_default(),
-            Cow::Borrowed(_) => text,
+        if self.marker.is_none() {
+            return text;
         }
+        // Only replaces ASCII characters by others.
+        String::from_utf8(self.restore(text.into_bytes())).unwrap_or_default()
     }
 }
 
-fn unopened_type(original: &[u8]) -> Vec<u8> {
+/// Finds a marker that the mail doesn't contain. It's random, as encoded parts could contain it too.
+fn unused_marker(raw: &[u8]) -> Option<[u8; MARKER]> {
+    (0..20)
+        .map(|_| {
+            let mut marker = [b'x'; MARKER];
+            for byte in &mut marker[1..] {
+                *byte = rand::thread_rng().gen_range(b'a'..=b'z');
+            }
+            marker
+        })
+        .find(|marker| !raw.windows(MARKER).any(|part| part.eq_ignore_ascii_case(marker)))
+}
+
+fn unopened_type(original: &[u8], marker: &[u8; MARKER]) -> Vec<u8> {
     let capitals = original
         .iter()
         .fold(0u8, |bits, b| bits << 1 | u8::from(b.is_ascii_uppercase()));
-    [UNOPENED_TYPE, format!("{capitals:02x}").as_bytes()].concat()
-}
-
-fn restore(content: &mut [u8]) {
-    let mut at = 0;
-    while at + TYPE.len() <= content.len() {
-        let found = &mut content[at..at + TYPE.len()];
-        let capitals = found
-            .strip_prefix(UNOPENED_TYPE)
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
-        let Some(capitals) = capitals else {
-            at += 1;
-            continue;
-        };
-        for (i, (to, from)) in found.iter_mut().zip(TYPE).enumerate() {
-            let is_capital = capitals >> (TYPE.len() - 1 - i) & 1 == 1;
-            *to = if is_capital { from.to_ascii_uppercase() } else { *from };
-        }
-        at += TYPE.len();
-    }
-}
-
-/// The type of a file as it was sent, in lowercase.
-pub fn original_type(content_type: String) -> String {
-    match content_type.split_once('/') {
-        Some((unopened, subtype))
-            if unopened.len() == TYPE.len() && unopened.as_bytes().starts_with(UNOPENED_TYPE) =>
-        {
-            format!("message/{subtype}")
-        }
-        _ => content_type,
-    }
+    [&marker[..], format!("{capitals:02x}").as_bytes()].concat()
 }
 
 pub fn prepare(raw: &[u8]) -> Prepared<'_> {
-    match scan(raw) {
-        Some(encoded_messages) if encoded_messages.is_empty() => Prepared {
-            raw: Cow::Borrowed(raw),
-            is_too_complex: false,
-        },
-        Some(encoded_messages) => {
-            let mut changed = raw.to_vec();
-            for at in encoded_messages {
-                let unopened = unopened_type(&raw[at..at + TYPE.len()]);
-                changed[at..at + TYPE.len()].copy_from_slice(&unopened);
-            }
-            Prepared {
-                raw: Cow::Owned(changed),
-                is_too_complex: false,
-            }
-        }
-        None => Prepared {
-            raw: Cow::Borrowed(&raw[..raw.len().min(HEADERS_ONLY)]),
-            is_too_complex: true,
-        },
+    let plain = |raw, is_too_complex| Prepared {
+        raw: Cow::Borrowed(raw),
+        marker: None,
+        is_too_complex,
+    };
+    let too_complex = || plain(&raw[..raw.len().min(HEADERS_ONLY)], true);
+    let Some(encoded_messages) = scan(raw) else {
+        return too_complex();
+    };
+    if encoded_messages.is_empty() {
+        return plain(raw, false);
+    }
+    let Some(marker) = unused_marker(raw) else {
+        return too_complex();
+    };
+    let mut changed = raw.to_vec();
+    for at in encoded_messages {
+        let unopened = unopened_type(&raw[at..at + TYPE.len()], &marker);
+        changed[at..at + TYPE.len()].copy_from_slice(&unopened);
+    }
+    Prepared {
+        raw: Cow::Owned(changed),
+        marker: Some(marker),
+        is_too_complex: false,
     }
 }
 
@@ -325,7 +330,7 @@ mod tests {
 
     #[test]
     fn quoted_headers_stay_as_they_were() {
-        let quoted = "Content-Type: MESSAGE/rfc822\nContent-Transfer-Encoding: base64\n";
+        let quoted = "x-mai00 xabcd00\nContent-Type: MESSAGE/rfc822\nContent-Transfer-Encoding: base64\n";
         let raw = format!("{TOP}Content-Type: text/plain\r\n\r\n{quoted}");
         assert_eq!(parse_message(raw.as_bytes(), None).body_text, quoted);
         assert_eq!(parse_draft(raw.as_bytes(), None).unwrap().body_text, quoted.trim_end());

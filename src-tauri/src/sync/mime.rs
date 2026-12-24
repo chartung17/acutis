@@ -7,7 +7,7 @@ use mail_parser::{
 };
 
 use super::compose::{render_html, UPLOAD_HEADER};
-use super::mime_guard::{original_type, prepare, Prepared};
+use super::mime_guard::{prepare, Prepared};
 use crate::db::draft_files::DraftFile;
 use crate::error::{AppError, AppResult};
 
@@ -103,7 +103,7 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         body_text,
         body_html,
         date: effective_date(msg.date().map(|d| d.to_timestamp()), internal_date, now),
-        attachments: attachments(&msg),
+        attachments: attachments(&mail, &msg),
     }
 }
 
@@ -155,7 +155,7 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> AppResult<ParsedDr
         let ours = render_html(&body_text).unwrap_or_default();
         html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
     });
-    let files = attachments(&msg)
+    let files = attachments(&mail, &msg)
         .into_iter()
         .zip(msg.attachments())
         .map(|(info, part)| draft_file(&mail, &msg, info, part))
@@ -324,7 +324,7 @@ pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
     let Some(msg) = mail.parse() else {
         return Vec::new();
     };
-    attachments(&msg)
+    attachments(&mail, &msg)
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
@@ -360,7 +360,7 @@ fn original_bytes(msg: &Message<'_>, part: &MessagePart<'_>) -> Vec<u8> {
         .unwrap_or_else(|| part.contents().to_vec())
 }
 
-fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
+fn attachments(mail: &Prepared<'_>, msg: &Message<'_>) -> Vec<ParsedAttachment> {
     let has_html = msg
         .html_bodies()
         .any(|p| matches!(p.body, PartType::Html(_)));
@@ -370,10 +370,10 @@ fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
             let content_type = part
                 .content_type()
                 .map(|ct| match ct.subtype() {
-                    Some(sub) => format!("{}/{}", ct.ctype(), sub).to_lowercase(),
-                    None => ct.ctype().to_lowercase(),
+                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                    None => ct.ctype().to_string(),
                 })
-                .map(original_type)
+                .map(|name| mail.restore_text(name).to_lowercase())
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             let filename = part.attachment_name().map(clean).unwrap_or_else(|| {
                 if content_type == "message/rfc822" {
