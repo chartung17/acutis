@@ -46,6 +46,7 @@ pub fn purge_deleted(db: &Database, search: &SearchEngine) -> AppResult<usize> {
         writer.commit()?;
     }
     search.reader.reload()?;
+    drop_deleted_text(search, false)?;
 
     // Forget the queue entries only after Tantivy committed, as with `needs_index`.
     let mut conn = db.conn()?;
@@ -58,6 +59,36 @@ pub fn purge_deleted(db: &Database, search: &SearchEngine) -> AppResult<usize> {
     }
     tx.commit()?;
     Ok(ids.len())
+}
+
+/// Rewrites parts of the index that still contain the text of deleted messages: Tantivy only marks
+/// those as deleted. Unless `all`, large parts with few of them wait until the next start, as
+/// rewriting them for each deleted message would be slow.
+pub fn drop_deleted_text(search: &SearchEngine, all: bool) -> AppResult<()> {
+    let mut writer = search
+        .writer
+        .lock()
+        .expect("Tantivy IndexWriter mutex poisoned");
+    let mut is_changed = false;
+    for segment in search.index.searchable_segment_metas()? {
+        let deleted = segment.num_deleted_docs();
+        let is_worth_it = segment.max_doc() <= 5_000 || deleted >= segment.max_doc() / 20;
+        if deleted == 0 || !(all || is_worth_it) {
+            continue;
+        }
+        // Fails if Tantivy is merging this one itself, which has the same effect.
+        match writer.merge(&[segment.id()]).wait() {
+            Ok(_) => is_changed = true,
+            Err(e) => tracing::debug!(error = %e, "could not rewrite part of the index"),
+        }
+    }
+    if is_changed {
+        // Closes the old files, so that they can be deleted.
+        search.reader.reload()?;
+        writer.garbage_collect_files().wait()?;
+        crate::security::restrict_dir_files_permissions(&search.index_dir)?;
+    }
+    Ok(())
 }
 
 /// Indexes up to `batch_size` rows where `needs_index = 1` into Tantivy, commits,
@@ -165,12 +196,17 @@ pub fn drain_all_pending(db: &Database, search: &SearchEngine) -> AppResult<usiz
 /// Spawns the background Tokio worker that continuously indexes `needs_index = 1` rows.
 pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
     tauri::async_runtime::spawn(async move {
+        let mut is_first = true;
         loop {
+            let all = std::mem::take(&mut is_first);
             let db_clone = db.clone();
             let search_clone = search.clone();
 
             let res = tauri::async_runtime::spawn_blocking(move || {
                 purge_deleted(&db_clone, &search_clone)?;
+                if all {
+                    drop_deleted_text(&search_clone, true)?;
+                }
                 index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
             })
             .await;

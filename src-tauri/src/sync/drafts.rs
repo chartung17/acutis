@@ -118,7 +118,7 @@ pub async fn pull(
             result.more = true;
             break;
         }
-        let mut sizes = conn.uid_fetch(&super::imap::uid_set(chunk), "(UID RFC822.SIZE)").await?;
+        let mut sizes = conn.uid_fetch(chunk, "(UID RFC822.SIZE)").await?;
         sizes.sort_unstable_by_key(|m| std::cmp::Reverse(m.uid));
         // Servers may add unrequested flag updates, which have no size.
         for (uid, size) in sizes.iter().filter_map(|m| m.size.map(|s| (m.uid, s))) {
@@ -133,7 +133,7 @@ pub async fn pull(
                 None
             } else {
                 let fetched =
-                    conn.uid_fetch(&uid.to_string(), "(UID INTERNALDATE BODY.PEEK[])").await;
+                    conn.uid_fetch_large(uid, "(UID INTERNALDATE BODY.PEEK[])").await;
                 let message = unless_refused(fetched, "return a draft")?
                     .and_then(|all| all.into_iter().find(|m| m.uid == uid && m.body.is_some()));
                 let Some((body, date)) = message.and_then(|m| Some((m.body?, m.internal_date)))
@@ -287,7 +287,7 @@ async fn store(
 /// Message-ID.
 async fn find_upload(conn: &mut ImapConnection, message_id: &str) -> AppResult<Option<u32>> {
     for uid in conn.find_messages(message_id).await? {
-        let found = conn.uid_fetch(&uid.to_string(), "(UID BODY.PEEK[HEADER])").await?;
+        let found = conn.uid_fetch(&[uid], "(UID BODY.PEEK[HEADER])").await?;
         let is_upload = |headers: &Vec<u8>| mime::is_upload(headers, message_id);
         if found.iter().any(|m| m.uid == uid && m.headers.as_ref().is_some_and(is_upload)) {
             return Ok(Some(uid));

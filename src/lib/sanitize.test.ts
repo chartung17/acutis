@@ -94,6 +94,70 @@ describe("buildSanitizedEmailSrcDoc", () => {
     expect(res.links[1].isSpoofed).toBe(false);
   });
 
+  const claimOf = (text: string, href = "https://evil.example/login") =>
+    buildSanitizedEmailSrcDoc(`<a href="${href}">${text}</a>`, false, "light")
+      .links[0].claimedHost;
+
+  it("finds a false domain anywhere in the text of a link", () => {
+    for (const text of [
+      "Sign in at paypal.com now",
+      "Sign in: https://www.paypal.com/verify?x=1",
+      "»paypal.com«",
+      "Secure–paypal.com–login",
+      "Visit:paypal.com:443",
+      "PAY<b>PAL</b>.COM<br>Sign in",
+      "pay<span style='display:none'>x</span>pal.com",
+      "pay&#8203;pal&shy;.com",
+      "paypal．com",
+      "evil.example or paypal.com",
+      "https://evil.example@paypal.com/",
+      "HTTPS:\\\\paypal.com",
+    ]) {
+      expect(claimOf(text), text).toBe("paypal.com");
+    }
+    expect(claimOf("https://192.0.2.1/x")).toBe("192.0.2.1");
+    expect(claimOf("pаypal.com")).toBe("xn--pypal-4ve.com");
+  });
+
+  it("doesn't flag the same site, file names or ordinary text", () => {
+    for (const text of [
+      "evil.example",
+      "https://www.evil.example/a?next=paypal.com",
+      "login.evil.example",
+      "Read report.pdf (1.5 MB), e.g. page 2...",
+      "Unsubscribe you@mail.example",
+    ]) {
+      expect(claimOf(text), text).toBeNull();
+    }
+    expect(claimOf("example.org", "https://www2.example.org/x")).toBeNull();
+    expect(claimOf("bücher.example", "https://xn--bcher-kva.example")).toBeNull();
+  });
+
+  it("checks who email links write to", () => {
+    const evil = "mailto:evil@evil.example";
+    expect(claimOf("help@bank.example", evil)).toBe("help@bank.example");
+    expect(claimOf("Write to bank.example", evil)).toBe("bank.example");
+    expect(claimOf("help@bank.example", "mailto:help@bank.example?bcc=evil@evil.example")).toBe(
+      "help@bank.example"
+    );
+    expect(claimOf("Help@bank.example", "mailto:help@bank.example?subject=x")).toBeNull();
+    expect(claimOf("Write to us", evil)).toBeNull();
+  });
+
+  it("handles hostile styles and links quickly", () => {
+    const started = performance.now();
+    const css = `a:${"url(//".repeat(20_000)}`;
+    const res = buildSanitizedEmailSrcDoc(
+      `<p style="${css}">x</p><p style="opacity:${"0".repeat(50_000)}x">y</p>
+       <a href="https://a.example">${"a".repeat(50_000)} ${".".repeat(50_000)}</a>`,
+      false,
+      "light"
+    );
+    expect(res.srcDoc).not.toContain("url(//");
+    expect(res.links[0].text.length).toBeLessThanOrEqual(200);
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
   it("injects light or dark theme styles per effectiveTheme", () => {
     const light = buildSanitizedEmailSrcDoc("<p>Hi</p>", false, "light");
     const dark = buildSanitizedEmailSrcDoc("<p>Hi</p>", false, "dark");

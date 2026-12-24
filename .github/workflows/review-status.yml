@@ -119,7 +119,7 @@ jobs:
               printf '%s\n' success "Not reviewed by CodeRabbit: labelled no-coderabbit" "$url"; return
             fi
             if jq -e .draft <<<"$pr" >/dev/null; then
-              printf '%s\n' success "A draft: CodeRabbit reviews it once it's ready" "$url"; return
+              printf '%s\n' pending "A draft: CodeRabbit reviews it once it's ready" "$url"; return
             fi
             if [ "$(jq -r .user.login <<<"$pr")" = "dependabot[bot]" ]; then
               printf '%s\n' success "Dependabot's: not reviewed by CodeRabbit" "$url"; return
@@ -156,8 +156,16 @@ jobs:
                   "CodeRabbit raised $count $findings outside the diff in this commit: see its review" "$review"
                 return
               fi
-              threads_result CodeRabbit "$number" coderabbitai \
-                "CodeRabbit reviewed this commit, and its comments are resolved" "$link"
+              local passed="CodeRabbit reviewed this commit, and its comments are resolved" files
+              if ! files=$(gh api --paginate "repos/$REPO/pulls/$number/files?per_page=100" \
+                --jq '.[] | .filename, .previous_filename // empty'); then
+                printf '%s\n' failure "Failed to verify the changed files; will retry" "$link"; return
+              fi
+              # A pull request is reviewed with its own settings.
+              if grep -qE '(^|/)\.coderabbit\.ya?ml$' <<<"$files"; then
+                passed="Reviewed, but with settings this pull request changes: check .coderabbit.yaml yourself"
+              fi
+              threads_result CodeRabbit "$number" coderabbitai "$passed" "$link"
             elif [ "$conclusion" = skipped ]; then
               printf '%s\n' failure "Not reviewed: ${title:-skipped}. Label it no-coderabbit if it can't be" "$link"
             else

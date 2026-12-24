@@ -15,11 +15,14 @@ use tokio::time::{Instant, Sleep};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
+use super::response_guard::ResponseGuard;
 use crate::error::{AppError, AppResult};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest silence tolerated while a server owes us data.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(45);
+/// Most that a server may send in answer to one command, unless more was asked for.
+pub const MAX_ANSWER: u64 = 64 * 1024 * 1024;
 
 /// How the connection becomes encrypted. There is deliberately no plaintext option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,12 +95,16 @@ pub fn tls_config(extra_roots: &[CertificateDer<'static>]) -> AppResult<Arc<Clie
 
 /// Fails reads and writes that make no progress for `timeout`, so a dead connection (Wi-Fi
 /// change, laptop sleep, dropped NAT entry) surfaces as an error instead of hanging forever.
+/// Also limits what an IMAP server can send.
 #[derive(Debug)]
 pub struct Watchdog<S> {
     inner: S,
     timeout: Option<Duration>,
     read_deadline: Option<Pin<Box<Sleep>>>,
     write_deadline: Option<Pin<Box<Sleep>>>,
+    responses: ResponseGuard,
+    /// Bytes that may still arrive. `None` is unlimited.
+    allowance: Option<u64>,
 }
 
 impl<S> Watchdog<S> {
@@ -107,12 +114,21 @@ impl<S> Watchdog<S> {
             timeout: Some(timeout),
             read_deadline: None,
             write_deadline: None,
+            responses: ResponseGuard::default(),
+            allowance: Some(MAX_ANSWER),
         }
     }
 
-    /// `None` disables stall detection, for waits where silence is normal (IDLE).
+    /// Lets the server send this much from now on.
+    pub fn allow(&mut self, bytes: u64) {
+        self.allowance = Some(bytes);
+    }
+
+    /// `None` disables stall detection, for waits where silence is normal (IDLE). Nothing the
+    /// server sends is kept during those, so they aren't limited either.
     pub fn set_timeout(&mut self, timeout: Option<Duration>) {
         self.timeout = timeout;
+        self.allowance = timeout.map(|_| MAX_ANSWER);
         self.read_deadline = None;
         self.write_deadline = None;
     }
@@ -154,7 +170,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watchdog<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        let already = buf.filled().len();
         let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            let new = &buf.filled()[already..];
+            if let Some(allowance) = &mut this.allowance {
+                *allowance = allowance.checked_sub(new.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "the server sent too much data")
+                })?;
+            }
+            this.responses.check(new)?;
+        }
         guard(result, &mut this.read_deadline, this.timeout, cx)
     }
 }
@@ -249,6 +275,20 @@ mod tests {
         let waited =
             tokio::time::timeout(Duration::from_millis(200), client.read_exact(&mut buf)).await;
         assert!(waited.is_err(), "a disabled watchdog must keep waiting");
+    }
+
+    #[tokio::test]
+    async fn watchdog_limits_what_a_server_sends() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut client = Watchdog::new(client, STALL_TIMEOUT);
+        server.write_all(&[b'x'; 30]).await.unwrap();
+        client.allow(20);
+        client.read_exact(&mut [0; 20]).await.unwrap();
+        assert!(client.read_exact(&mut [0; 1]).await.is_err());
+        client.set_timeout(None);
+        client.read_exact(&mut [0; 9]).await.unwrap();
+        server.write_all(format!("\n* 1 X {}", "(".repeat(99)).as_bytes()).await.unwrap();
+        assert!(client.read_exact(&mut [0; 60]).await.is_err());
     }
 
     #[test]

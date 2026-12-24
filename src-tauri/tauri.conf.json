@@ -44,6 +44,7 @@
   "plugins": {
     "updater": {
       "pubkey": "",
+      "requireSignedVersion": true,
       "endpoints": []
     }
   }

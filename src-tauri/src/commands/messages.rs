@@ -47,11 +47,12 @@ pub async fn get_thread_messages(
     state: State<'_, AppState>,
     account_id: i64,
     thread_id: String,
+    message_id: i64,
 ) -> AppResult<Vec<MessageDetail>> {
     let db = state.db.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.conn()?;
-        queries::get_thread_messages(&conn, account_id, &thread_id)
+        queries::get_thread_messages(&conn, account_id, &thread_id, message_id)
     })
     .await
     .map_err(|e| AppError::InvalidInput(e.to_string()))?

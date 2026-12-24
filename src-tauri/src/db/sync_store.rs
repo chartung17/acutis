@@ -587,6 +587,9 @@ pub fn insert_messages(
 ) -> AppResult<usize> {
     let tx = immediate(conn)?;
     let now = chrono::Utc::now().timestamp();
+    let is_spam = tx
+        .prepare_cached("SELECT 1 FROM folders WHERE id = ?1 AND role = 'spam'")?
+        .exists([folder_id])?;
     let mut inserted = 0;
     for m in messages {
         // Drafts aren't synced.
@@ -601,7 +604,8 @@ pub fn insert_messages(
         }
         let p = &m.parsed;
         // A message moved here from another folder keeps its identity. Different messages can
-        // share a Message-ID, so the sender and subject must match too.
+        // share a Message-ID, also on purpose, so the rest must match too. The size includes
+        // headers that a sender can't foresee.
         let gmail_thread = m.gmail_thread_id.map(|thread| format!("gm-{thread}"));
         let moved: Option<i64> = tx
             .prepare_cached(
@@ -615,6 +619,7 @@ pub fn insert_messages(
                  WHERE id = (SELECT id FROM messages
                              WHERE remote_folder_id = ?1 AND imap_uid IS NULL
                                AND message_id_header = ?2 AND from_addr = ?6 AND subject = ?7
+                               AND size_bytes = ?9
                              LIMIT 1)
                  RETURNING id",
             )?
@@ -627,7 +632,8 @@ pub fn insert_messages(
                     m.flags.flagged,
                     p.from_addr,
                     p.subject,
-                    gmail_thread
+                    gmail_thread,
+                    m.size_bytes
                 ],
                 |r| r.get(0),
             )
@@ -645,7 +651,7 @@ pub fn insert_messages(
         let id = next_message_id(&tx)?;
         let thread_id = match gmail_thread {
             Some(thread) => thread,
-            None => resolve_thread(&tx, account_id, id, p)?,
+            None => resolve_thread(&tx, account_id, id, p, !is_spam)?,
         };
         tx.prepare_cached(
             "INSERT INTO messages (
@@ -778,12 +784,13 @@ fn insert_attachments(tx: &Transaction<'_>, message_id: i64, p: &ParsedMessage) 
 ///
 /// A thread is named after the oldest message its members refer to. A reply downloaded before
 /// its parent uses the parent's id; when the parent turns out to belong to an older thread, the
-/// replies already filed under it are moved there too.
+/// replies already filed under it are moved there too, if `may_move` allows that.
 fn resolve_thread(
     tx: &Transaction<'_>,
     account_id: i64,
     id: i64,
     p: &ParsedMessage,
+    may_move: bool,
 ) -> AppResult<String> {
     let mut parents: Vec<&String> = p.references.iter().collect();
     if let Some(reply_to) = &p.in_reply_to {
@@ -814,6 +821,15 @@ fn resolve_thread(
         Some(oldest) => format!("ref:{oldest}"),
         None => own.clone(),
     });
+    // The first message with this ID has already moved them. Another could be forged to bring
+    // conversations together.
+    let is_first = match &p.message_id {
+        Some(mid) => !stmt.exists(params![account_id, mid])?,
+        None => true,
+    };
+    if !may_move || !is_first {
+        return Ok(thread);
+    }
     if thread != own {
         tx.prepare_cached(
             "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND thread_id = ?2",
@@ -1072,6 +1088,152 @@ pub(crate) mod tests {
         reset_folder(&mut conn, folder_id, Some(3)).unwrap();
         save_folder_state(&mut conn, folder_id, None, 9, Some(0), None).unwrap();
         assert_eq!(row(&conn, id), None);
+    }
+
+    #[test]
+    fn a_forged_copy_does_not_replace_a_moved_message() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0)).unwrap();
+        conn.execute("UPDATE messages SET imap_uid = NULL", []).unwrap();
+        let mut forged = message(2, "<a>", &[], None);
+        forged.size_bytes = 11;
+        insert_messages(&mut conn, account_id, folder_id, &[forged]).unwrap();
+        assert_eq!(row(&conn, id).unwrap().0, None);
+        insert_messages(&mut conn, account_id, folder_id, &[message(3, "<a>", &[], None)]).unwrap();
+        assert_eq!(row(&conn, id).unwrap().0, Some(3));
+    }
+
+    #[test]
+    fn forged_messages_do_not_bring_conversations_together() {
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
+        let real = [
+            message(1, "<a>", &[], None),
+            message(2, "<b>", &[], None),
+            message(3, "<c>", &["<b>"], Some("<b>")),
+            // Its parent <x> hasn't arrived.
+            message(4, "<d>", &["<x>"], Some("<x>")),
+        ];
+        insert_messages(&mut conn, account_id, inbox, &real).unwrap();
+        assert_eq!(thread_count(&conn), 3);
+        // Claims to be <b>, in reply to <a>.
+        let forged = message(5, "<b>", &["<a>"], Some("<a>"));
+        insert_messages(&mut conn, account_id, inbox, &[forged]).unwrap();
+        let forged = message(1, "<x>", &["<a>"], Some("<a>"));
+        insert_messages(&mut conn, account_id, junk, &[forged]).unwrap();
+        assert_eq!(thread_count(&conn), 3);
+    }
+
+    #[test]
+    fn junk_shows_up_only_in_its_own_folder() {
+        use crate::db::queries::{hydrate_search_results, LiveSearchFilters};
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Sent", "sent")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let folder = |path| folder_by_path(&conn, path);
+        let (inbox, junk, sent) = (folder("INBOX"), folder("Junk"), folder("Sent"));
+        let from = |uid, addr: &str| {
+            let mut m = message(uid, &format!("<{addr}{uid}>"), &["<a>"], Some("<a>"));
+            m.parsed.from_addr = addr.to_string();
+            m
+        };
+        let mut reply = from(1, "me@example.com");
+        reply.parsed.to_addrs = "Sam <Sam@example.com>".to_string();
+        insert_messages(&mut conn, account_id, sent, &[reply]).unwrap();
+        let mail = [from(1, "sam@example.com"), from(2, "sam@examp1e.com"), from(3, "sam@examp1e.com")];
+        insert_messages(&mut conn, account_id, inbox, &mail).unwrap();
+        insert_messages(&mut conn, account_id, junk, &[from(1, "sam@junk.example")]).unwrap();
+
+        let suggested = queries::autocomplete_addresses(&conn, "sam", 8).unwrap();
+        let emails: Vec<_> = suggested.iter().map(|s| s.email.as_str()).collect();
+        assert_eq!(emails, ["sam@example.com", "sam@examp1e.com"]);
+
+        let id = |folder: i64| -> i64 {
+            let sql = "SELECT id FROM messages WHERE folder_id = ?1 LIMIT 1";
+            conn.query_row(sql, [folder], |r| r.get(0)).unwrap()
+        };
+        let shown = |opened| {
+            queries::get_thread_messages(&conn, account_id, "ref:<a>", opened).unwrap().len()
+        };
+        assert_eq!(shown(id(inbox)), 4);
+        assert_eq!(shown(id(junk)), 5);
+
+        let all: Vec<(i64, Option<String>)> = (1..=10).map(|id| (id, None)).collect();
+        for threaded in [false, true] {
+            for hits in [None, Some(all.as_slice())] {
+                let count = |folder_id| {
+                    let filters = LiveSearchFilters { folder_id, ..Default::default() };
+                    let page = hydrate_search_results(&conn, hits, &filters, &[], threaded, 50).unwrap();
+                    page.items.iter().map(|m| m.thread_count).sum::<i64>()
+                };
+                assert_eq!(count(None), 4);
+                assert_eq!(count(Some(junk)), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn long_conversations_are_shown_in_part() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        let many: Vec<_> = (1..=150)
+            .map(|uid| {
+                let mut m = message(uid, &format!("<{uid}>"), &["<a>"], None);
+                m.parsed.date = i64::from(uid);
+                m
+            })
+            .collect();
+        insert_messages(&mut conn, account_id, folder_id, &many).unwrap();
+        let first: i64 = conn.query_row("SELECT MIN(id) FROM messages", [], |r| r.get(0)).unwrap();
+        let shown = queries::get_thread_messages(&conn, account_id, "ref:<a>", first).unwrap();
+        assert_eq!(shown.len(), 100);
+        assert_eq!((shown[0].date, shown[1].date, shown[99].date), (1, 52, 150));
+    }
+
+    #[test]
+    fn text_of_removed_accounts_leaves_the_disk() {
+        use crate::search::indexer::{drain_all_pending, drop_deleted_text, purge_deleted};
+        let (dir, db, account_id, folder_id) = setup();
+        let search = crate::search::SearchEngine::open(&dir.path().join("index")).unwrap();
+        let on_disk = |word: &str| {
+            let files = [dir.path().to_path_buf(), dir.path().join("index")]
+                .into_iter()
+                .flat_map(|d| std::fs::read_dir(d).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file());
+            files.fold(0, |found, path| {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                found + usize::from(bytes.windows(word.len()).any(|w| w == word.as_bytes()))
+            })
+        };
+        let secret = |uid, word: &str| {
+            let mut m = message(uid, &format!("<{uid}>"), &[], None);
+            m.parsed.body_text = format!("{word} {}", "text ".repeat(2000));
+            m
+        };
+        let mail = [secret(1, "xylophone"), secret(2, "marzipan")];
+        insert_messages(&mut db.conn().unwrap(), account_id, folder_id, &mail).unwrap();
+        drain_all_pending(&db, &search).unwrap();
+        assert!(on_disk("xylophone") > 1 && on_disk("marzipan") > 1);
+
+        delete_uids(&mut db.conn().unwrap(), folder_id, &[1]).unwrap();
+        purge_deleted(&db, &search).unwrap();
+        db.clear_log().unwrap();
+        assert_eq!(on_disk("xylophone"), 0);
+        assert!(on_disk("marzipan") > 1);
+
+        crate::db::accounts::delete_account(&db.conn().unwrap(), account_id).unwrap();
+        purge_deleted(&db, &search).unwrap();
+        drop_deleted_text(&search, true).unwrap();
+        db.clear_log().unwrap();
+        assert_eq!(on_disk("marzipan"), 0);
+        assert_eq!(search.reader.searcher().num_docs(), 0);
     }
 
     #[test]

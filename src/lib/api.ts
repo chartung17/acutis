@@ -36,8 +36,13 @@ export const api = {
   getMessageDetail: (messageId: number) =>
     invoke<MessageDetail>("get_message_detail", { messageId }),
 
-  getThreadMessages: (accountId: number, threadId: string) =>
-    invoke<MessageDetail[]>("get_thread_messages", { accountId, threadId }),
+  /** `messageId` is the message the conversation was opened from. */
+  getThreadMessages: (accountId: number, threadId: string, messageId: number) =>
+    invoke<MessageDetail[]>("get_thread_messages", {
+      accountId,
+      threadId,
+      messageId,
+    }),
 
   setMessagesRead: (ids: number[], isRead: boolean) =>
     invoke<number>("set_messages_read", { ids, isRead }),
@@ -123,8 +128,13 @@ export const api = {
   googleSignInAvailable: () => invoke<boolean>("google_sign_in_available"),
 
   /** Resolves once the user has finished in their browser. */
-  signInWithGoogle: (accountId: number | null, displayName: string) =>
-    invoke<number>("sign_in_with_google", { accountId, displayName }),
+  /** Fails if the user signs in with another address than `email`. */
+  signInWithGoogle: (
+    accountId: number | null,
+    email: string,
+    displayName: string
+  ) =>
+    invoke<number>("sign_in_with_google", { accountId, email, displayName }),
 
   cancelGoogleSignIn: () => invoke<void>("cancel_google_sign_in"),
 

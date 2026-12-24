@@ -201,6 +201,49 @@ describe("MessageReader", () => {
     expect(screen.queryByText(/Downloading the rest/)).not.toBeInTheDocument();
   });
 
+  it("downloads large messages of a conversation only when asked", async () => {
+    const other = {
+      ...sampleMessage,
+      id: 8,
+      bodyHtml: null,
+      bodyText: "Another start",
+      isPartial: true,
+    };
+    const load = vi.spyOn(api, "getThreadMessages").mockResolvedValue([sampleMessage, other]);
+    const complete = vi
+      .spyOn(api, "loadFullMessage")
+      .mockReset()
+      .mockRejectedValueOnce("Connection problem")
+      .mockResolvedValueOnce({ ...other, bodyText: "All of it", isPartial: false });
+    render({ ...reader(), props: { ...reader().props, threaded: true } });
+    const button = await screen.findByRole("button", { name: "Download the rest" });
+    expect(load).toHaveBeenCalledWith(1, "thr-1-7", 7);
+    expect(complete).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(await screen.findByText(/Connection problem/)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Download the rest" }));
+    expect(await screen.findByText("All of it")).toBeInTheDocument();
+    expect(complete).toHaveBeenLastCalledWith(8);
+  });
+
+  it("lists many links in parts, with suspicious ones first", async () => {
+    const links = Array.from(
+      { length: 250 },
+      (_, i) => `<a href="https://site${i}.example/">Link ${i}</a>`
+    ).join("");
+    vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce({
+      ...sampleMessage,
+      bodyHtml: `${links}<a href="https://evil.example/">bank.example</a>`,
+    });
+    renderReader();
+    const shown = () => screen.getAllByTitle(/^Open in system browser/);
+    await screen.findByText("bank.example");
+    expect(shown()).toHaveLength(100);
+    expect(shown()[0]).toHaveTextContent("bank.example");
+    fireEvent.click(screen.getByRole("button", { name: "Show more links" }));
+    expect(shown()).toHaveLength(200);
+  });
+
   it("reports whether an attachment was saved, declined, or failed", async () => {
     vi.spyOn(api, "getMessageDetail").mockResolvedValueOnce(sampleMessage);
     const save = vi

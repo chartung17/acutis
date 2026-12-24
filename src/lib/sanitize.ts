@@ -15,6 +15,7 @@ export interface SanitizedEmailResult {
   links: ExtractedLink[];
 }
 
+const MAX_LINK_TEXT = 200;
 const ALLOWED_SCHEMES = new Set(["http:", "https:", "mailto:"]);
 
 /**
@@ -36,31 +37,154 @@ function normalizeHost(host: string): string {
   return host.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
 }
 
-/**
- * Detects whether visible link text looks like a URL or domain name that differs
- * from the actual `href` destination host (phishing / link spoofing).
- */
-function detectClaimedHost(visibleText: string): string | null {
-  const trimmed = visibleText.trim();
-  if (!trimmed) return null;
+/** Characters that take up no space, which could split up a domain unnoticed. */
+const INVISIBLE =
+  /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/g;
+/** What ends a word in link text, besides spaces. */
+const SEPARATORS = /[\s<>()[\]{}"'“”‘’«»„|,;!*…→›–—]+/;
+/** The ends of file names and the like, which aren't top-level domains. */
+const NOT_DOMAINS = new Set(
+  "css csv doc docx eml exe gif htm html ics jpeg jpg js json odt pdf php png ppt pptx rtf svg txt xls xlsx xml".split(
+    " "
+  )
+);
+const HIDDEN_STYLE =
+  /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*(?:0+(?:\.0*)?|\.0+)%?\s*(?:!|;|$)|(?:font-size|max-height|max-width)\s*:\s*(?:0+(?:\.0*)?|\.0+)(?:px|pt|em|rem|%)?\s*(?:!|;|$))/i;
+const BLOCK_TAGS = new Set(
+  "ADDRESS ARTICLE BLOCKQUOTE BR CENTER DD DIV DL DT H1 H2 H3 H4 H5 H6 HR IMG LI OL P PRE SECTION TABLE TBODY TD TH TR UL".split(
+    " "
+  )
+);
 
-  // Case 1: visible text starts with http(s)://
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      return normalizeHost(new URL(trimmed).hostname);
-    } catch {
-      return null;
+/** The text of a link, with spaces where it breaks. Optionally leaves out what is styled to be hidden. */
+function linkText(link: Element, withHidden: boolean): string {
+  const parts: string[] = [];
+  const read = (parent: Element) => {
+    // DOMPurify's result is parsed again, which limits how deep elements are nested.
+    for (const node of parent.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        parts.push(node.nodeValue ?? "");
+      } else if (node instanceof Element) {
+        const isHidden =
+          node.hasAttribute("hidden") ||
+          HIDDEN_STYLE.test((node.getAttribute("style") ?? "").slice(0, 2000));
+        if (isHidden && !withHidden) continue;
+        const isBlock = BLOCK_TAGS.has(node.tagName);
+        if (isBlock) parts.push(" ");
+        read(node);
+        if (isBlock) parts.push(" ");
+      }
+    }
+  };
+  read(link);
+  return parts.join("").replace(INVISIBLE, "").normalize("NFKC");
+}
+
+/** The host in the form browsers use, so that different spellings are the same. */
+function parseHost(host: string): string | null {
+  try {
+    return normalizeHost(new URL(`http://${host}`).hostname);
+  } catch {
+    return null;
+  }
+}
+
+interface Claims {
+  hosts: Set<string>;
+  addresses: Set<string>;
+}
+
+/** Collects every domain and email address in link text, wherever they are in it. */
+function readClaims(text: string, claims: Claims) {
+  for (const raw of text.split(SEPARATORS)) {
+    const word = raw.replace(/^[^\p{L}\p{N}]+/u, "").slice(0, 2000);
+    if (!word.includes(".")) continue;
+    const scheme = word.match(/^(?:.*?[^a-z])?https?:[\\/]*/i);
+    const rest = scheme ? word.slice(scheme[0].length) : word;
+    const authority = rest.match(/^[\p{L}\p{M}\p{N}_.:@%+-]*/u)?.[0] ?? "";
+    const at = authority.lastIndexOf("@");
+    const domain = authority
+      .slice(at + 1)
+      .replace(/:\d*$/, "")
+      .replace(/^.*:/, "")
+      .replace(/[.-]+$/, "");
+    const labels = domain.split(".");
+    const last = labels[labels.length - 1].toLowerCase();
+    const isDomain =
+      labels.length > 1 &&
+      labels.every((l) => /^[\p{L}\p{M}\p{N}_-]+$/u.test(l)) &&
+      /^(?:[\p{L}\p{M}]{2,}|xn--[a-z0-9-]+)$/u.test(last) &&
+      !(NOT_DOMAINS.has(last) && !scheme && at < 0);
+    const isIp = Boolean(scheme) && /^\d+(?:\.\d+){3}$/.test(domain);
+    if (!isDomain && !isIp) continue;
+    const host = parseHost(domain);
+    if (!host) continue;
+    if (at > 0 && !scheme) {
+      const name = authority.slice(0, at).replace(/^mailto:/i, "");
+      claims.addresses.add(`${name.toLowerCase()}@${host}`);
+    } else {
+      claims.hosts.add(host);
     }
   }
+}
 
-  // Case 2: visible text looks like a bare domain/path (e.g. "paypal.com/verify")
-  const domainMatch = trimmed.match(
-    /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?:[/:?#].*)?$/i
-  );
-  if (domainMatch) {
-    return normalizeHost(domainMatch[1]);
+/** Whether both belong together: the same or one within the other, such as `login.example.com`. */
+function isSameSite(a: string, b: string): boolean {
+  return a === b || a.endsWith(`.${b}`) || b.endsWith(`.${a}`);
+}
+
+function decode(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
   }
+}
 
+/** Everyone a `mailto:` link writes to. */
+function mailRecipients(url: URL): string[] {
+  const fields = url.search
+    .slice(1)
+    .split("&")
+    .filter((f) => /^(?:to|cc|bcc)=/i.test(f))
+    .map((f) => f.slice(f.indexOf("=") + 1));
+  return [url.pathname, ...fields]
+    .flatMap((list) => decode(list).split(/[,;]/))
+    .map((address) => address.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/**
+ * Returns a domain or address that the text of a link shows but that the link doesn't lead to
+ * (phishing / link spoofing).
+ */
+function findFalseClaim(link: Element, url: URL): string | null {
+  const claims: Claims = { hosts: new Set(), addresses: new Set() };
+  readClaims(linkText(link, false), claims);
+  // In case something that looks hidden isn't.
+  readClaims(linkText(link, true), claims);
+  if (url.protocol === "mailto:") {
+    const recipients = mailRecipients(url);
+    const hosts = recipients.map(
+      (r) => parseHost(r.slice(r.lastIndexOf("@") + 1)) ?? r
+    );
+    // With an address as text, nobody else should get the message.
+    if (
+      claims.addresses.size > 0 &&
+      !recipients.every((r) => claims.addresses.has(r))
+    ) {
+      return [...claims.addresses].join(", ").slice(0, MAX_LINK_TEXT);
+    }
+    for (const claimed of claims.hosts) {
+      if (!hosts.every((h) => isSameSite(h, claimed))) return claimed;
+    }
+    return null;
+  }
+  // Addresses don't count here: "you@example.com" often links to the sender's own settings.
+  const actual = normalizeHost(url.hostname);
+  for (const claimed of claims.hosts) {
+    if (!isSameSite(actual, claimed)) return claimed;
+  }
   return null;
 }
 
@@ -126,14 +250,14 @@ export function buildSanitizedEmailSrcDoc(
     const canonicalHref = parsed.href;
     const actualHost =
       parsed.protocol === "mailto:"
-        ? parsed.pathname
+        ? decode(parsed.pathname)
         : normalizeHost(parsed.hostname);
-    const visibleText = (anchor.textContent ?? "").trim();
-    const claimedHost =
-      parsed.protocol === "mailto:" ? null : detectClaimedHost(visibleText);
-    const isSpoofed = Boolean(
-      claimedHost && actualHost && claimedHost !== actualHost
-    );
+    const visibleText = linkText(anchor, false)
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, MAX_LINK_TEXT);
+    const claimedHost = findFalseClaim(anchor, parsed);
+    const isSpoofed = claimedHost !== null;
 
     // Strip navigable href/target so clicking inside the sandboxed iframe can never
     // navigate the frame directly or bypass the phishing confirmation / native URL validator.
@@ -208,7 +332,8 @@ export function buildSanitizedEmailSrcDoc(
       if (/url\(\s*['"]?(?:https?:)?\/\//i.test(nextStyle)) {
         blockedImageCount += 1;
         nextStyle = nextStyle.replace(
-          /url\(\s*['"]?(?:https?:)?\/\/[^)]+\)/gi,
+          // Doesn't look past another "(", which could take very long if there are many.
+          /url\(\s*['"]?(?:https?:)?\/\/[^()]*\)?/gi,
           "none"
         );
       }

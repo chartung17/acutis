@@ -3,14 +3,16 @@
 use mail_parser::decoders::base64::base64_decode;
 use mail_parser::decoders::quoted_printable::quoted_printable_decode;
 use mail_parser::{
-    Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
+    Address, Encoding, HeaderValue, Message, MessagePart, MimeHeaders, PartType,
 };
 
 use super::compose::{render_html, UPLOAD_HEADER};
+use super::mime_guard::{original_type, prepare};
 use crate::db::draft_files::DraftFile;
 
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
+const TOO_COMPLEX: &str = "This message is too complex to show safely.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttachment {
@@ -52,7 +54,8 @@ impl ParsedMessage {
 /// `internal_date` is when the server received the message.
 pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
     let now = chrono::Utc::now().timestamp();
-    let Some(msg) = MessageParser::default().parse(raw) else {
+    let mail = prepare(raw);
+    let Some(msg) = mail.parse() else {
         return ParsedMessage {
             subject: "(Unreadable message)".to_string(),
             date: internal_date.unwrap_or(now),
@@ -71,10 +74,11 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         })
         .unwrap_or_default();
 
-    let body_text = msg
-        .body_text(0)
-        .map(|t| t.replace("\r\n", "\n"))
-        .unwrap_or_default();
+    let body_text = if mail.is_too_complex {
+        TOO_COMPLEX.to_string()
+    } else {
+        msg.body_text(0).map(|t| t.replace("\r\n", "\n")).unwrap_or_default()
+    };
     // mail-parser synthesizes HTML from plain text; only keep HTML the sender actually wrote.
     let body_html = msg
         .html_bodies()
@@ -122,7 +126,8 @@ pub struct ParsedDraft {
 
 pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
     let parsed = parse_message(raw, internal_date);
-    let Some(msg) = MessageParser::default().parse(raw) else {
+    let mail = prepare(raw);
+    let Some(msg) = mail.parse() else {
         return ParsedDraft {
             subject: parsed.subject,
             date: parsed.date,
@@ -139,10 +144,11 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
     if msg.parts.len() == 1 && body_text.ends_with('\n') {
         body_text.pop();
     }
-    let loses_formatting = parsed.body_html.is_some_and(|html| {
-        let ours = render_html(&body_text).unwrap_or_default();
-        html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
-    });
+    let loses_formatting = mail.is_too_complex
+        || parsed.body_html.is_some_and(|html| {
+            let ours = render_html(&body_text).unwrap_or_default();
+            html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
+        });
     let files = attachments(&msg)
         .into_iter()
         .zip(msg.attachments())
@@ -172,8 +178,8 @@ fn upload_id(msg: &Message<'_>) -> Option<String> {
 
 /// Whether these are the headers of the upload with this Message-ID.
 pub fn is_upload(headers: &[u8], message_id: &str) -> bool {
-    MessageParser::default()
-        .parse(headers)
+    prepare(headers)
+        .parse()
         .is_some_and(|msg| upload_id(&msg).as_deref() == Some(message_id))
 }
 
@@ -303,7 +309,8 @@ fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>)
 
 /// Returns every file attached to a message, with its contents. Inline images are left out.
 pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
-    let Some(msg) = MessageParser::default().parse(raw) else {
+    let mail = prepare(raw);
+    let Some(msg) = mail.parse() else {
         return Vec::new();
     };
     attachments(&msg)
@@ -316,7 +323,8 @@ pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
 
 /// Returns the decoded bytes of the attachment at `part_index`.
 pub fn attachment_bytes(raw: &[u8], part_index: i64) -> Option<Vec<u8>> {
-    let msg = MessageParser::default().parse(raw)?;
+    let mail = prepare(raw);
+    let msg = mail.parse()?;
     let part = msg.attachment(u32::try_from(part_index).ok()?)?;
     Some(original_bytes(&msg, part))
 }
@@ -354,6 +362,7 @@ fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
                     Some(sub) => format!("{}/{}", ct.ctype(), sub).to_lowercase(),
                     None => ct.ctype().to_lowercase(),
                 })
+                .map(original_type)
                 .unwrap_or_else(|| "application/octet-stream".to_string());
             let filename = part.attachment_name().map(clean).unwrap_or_else(|| {
                 if content_type == "message/rfc822" {

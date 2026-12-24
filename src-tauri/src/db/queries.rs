@@ -27,6 +27,13 @@ pub struct LiveSearchFilters {
     pub after_ts: Option<i64>,
 }
 
+/// Folders whose messages only show up when the user looks there.
+const HIDDEN_FOLDERS: &str = "(SELECT id FROM folders WHERE role IN ('trash', 'spam'))";
+/// Most messages of a conversation that are shown at once.
+const MAX_THREAD_MESSAGES: i64 = 100;
+/// How much sent mail counts for who the user writes to.
+const RECENT_SENT: i64 = 1000;
+
 pub fn list_accounts(conn: &Connection) -> AppResult<Vec<Account>> {
     let mut stmt = conn.prepare(
         "SELECT id, email, display_name, provider, imap_host, imap_port,
@@ -377,6 +384,9 @@ pub fn hydrate_search_results(
     if let Some(fid) = filters.folder_id {
         base_binds.push(Box::new(fid));
         base_where.push(folder_condition(conn, "id", base_binds.len(), &fid)?);
+    } else {
+        // Results don't say where they are, so junk would look like any other mail.
+        base_where.push(format!("m.folder_id NOT IN {HIDDEN_FOLDERS}"));
     }
     if let Some(is_read) = filters.is_read {
         base_binds.push(Box::new(if is_read { 1i64 } else { 0i64 }));
@@ -738,24 +748,35 @@ pub fn get_message_detail(conn: &Connection, message_id: i64) -> AppResult<Messa
     Ok(detail)
 }
 
+/// The newest messages of a conversation that `opened_id` was opened from. Those in Spam and Trash
+/// are left out unless it was opened there, as anyone can claim to reply to a conversation.
 pub fn get_thread_messages(
     conn: &Connection,
     account_id: i64,
     thread_id: &str,
+    opened_id: i64,
 ) -> AppResult<Vec<MessageDetail>> {
-    let mut stmt = conn.prepare(
-        "SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
+    let mut stmt = conn.prepare(&format!(
+        "WITH shown AS (
+            SELECT id FROM messages
+            WHERE account_id = ?1 AND thread_id = ?2 AND is_deleted = 0
+              AND (folder_id NOT IN {HIDDEN_FOLDERS}
+                   OR folder_id = (SELECT folder_id FROM messages WHERE id = ?3))
+            ORDER BY id = ?3 DESC, date DESC, id DESC
+            LIMIT {MAX_THREAD_MESSAGES}
+         )
+         SELECT m.id, m.account_id, a.email, m.folder_id, m.thread_id, m.message_id_header,
                 m.from_name, m.from_addr, m.to_addrs, m.cc_addrs, m.subject,
                 m.body_text, m.body_html, m.date, m.size_bytes,
                 m.is_read, m.is_starred, m.has_attachments, m.is_partial, m.reply_to
          FROM messages m
          JOIN accounts a ON a.id = m.account_id
-         WHERE m.account_id = ?1 AND m.thread_id = ?2 AND m.is_deleted = 0
-         ORDER BY m.date ASC, m.id ASC",
-    )?;
+         WHERE m.id IN (SELECT id FROM shown)
+         ORDER BY m.date ASC, m.id ASC"
+    ))?;
 
     let mut messages = stmt
-        .query_map(params![account_id, thread_id], |row| {
+        .query_map(params![account_id, thread_id, opened_id], |row| {
             Ok(MessageDetail {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
@@ -1149,17 +1170,17 @@ pub fn autocomplete_addresses(
     limit: i64,
 ) -> AppResult<Vec<AddressSuggestion>> {
     let pattern = format!("%{}%", prefix.trim().to_lowercase());
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT MAX(from_name) AS name, LOWER(from_addr) AS email, COUNT(*) AS freq
          FROM messages
-         WHERE is_deleted = 0
+         WHERE is_deleted = 0 AND folder_id NOT IN {HIDDEN_FOLDERS}
            AND (LOWER(from_addr) LIKE ?1 OR LOWER(from_name) LIKE ?1)
          GROUP BY LOWER(from_addr)
          ORDER BY freq DESC
-         LIMIT ?2",
-    )?;
-    let rows = stmt
-        .query_map(params![pattern, limit.clamp(1, 20)], |row| {
+         LIMIT 50"
+    ))?;
+    let mut rows = stmt
+        .query_map([pattern], |row| {
             Ok(AddressSuggestion {
                 name: row.get(0)?,
                 email: row.get(1)?,
@@ -1167,6 +1188,20 @@ pub fn autocomplete_addresses(
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // People the user writes to come first, so that a similar address can't take their place.
+    let written_to: HashSet<String> = conn
+        .prepare(&format!(
+            "SELECT LOWER(m.to_addrs || ' ' || m.cc_addrs) FROM messages m
+             WHERE {} ORDER BY m.date DESC LIMIT {RECENT_SENT}",
+            in_folder_sql("role = 'sent'")
+        ))?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .flat_map(|addresses| addresses.split([' ', ',', '<', '>']).map(str::to_string))
+        .collect();
+    rows.sort_by_key(|r: &AddressSuggestion| !written_to.contains(&r.email));
+    rows.truncate(limit.clamp(1, 20) as usize);
     Ok(rows)
 }
 

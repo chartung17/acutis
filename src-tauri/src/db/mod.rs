@@ -67,6 +67,13 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Empties the write-ahead log, which can still contain deleted text. Does nothing if other
+    /// connections are using it: it gets overwritten in time.
+    pub fn clear_log(&self) -> AppResult<()> {
+        let conn = self.conn()?;
+        Ok(conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?)
+    }
+
     pub fn conn(&self) -> AppResult<r2d2::PooledConnection<SqliteConnectionManager>> {
         Ok(self.pool.get()?)
     }
@@ -79,6 +86,7 @@ fn configure_connection(conn: &mut Connection) -> rusqlite::Result<()> {
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA busy_timeout = 5000;
+        PRAGMA secure_delete = ON;
         PRAGMA temp_store = MEMORY;
         PRAGMA cache_size = -64000;
         ",

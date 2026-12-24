@@ -12,10 +12,12 @@ pub mod engine;
 pub mod folders;
 pub mod imap;
 pub mod mime;
+mod mime_guard;
 pub mod net;
 pub mod oauth;
 pub mod providers;
 pub mod push;
+mod response_guard;
 pub mod smtp;
 #[cfg(all(test, unix))]
 mod gmail_tests;
@@ -355,10 +357,11 @@ impl SyncManager {
     }
 
     /// Signs in with Google in the system browser, then adds the account or, if `existing` is
-    /// set, updates how that account signs in.
+    /// set, updates how that account signs in. A new account must have the address `email`.
     pub async fn sign_in_with_google(
         &self,
         existing: Option<i64>,
+        email: String,
         display_name: String,
         servers: providers::ServerSettings,
         open: impl FnOnce(&str) -> AppResult<()> + Send + 'static,
@@ -388,14 +391,15 @@ impl SyncManager {
             ));
         }
         let prepare = async {
-            let hint = expected.as_ref().map(|a| a.email.as_str());
-            let signed_in = oauth::sign_in(client, &self.inner.tls, hint, open).await?;
-            let same = |a: &AccountConfig| a.email.eq_ignore_ascii_case(&signed_in.email);
-            if !expected.as_ref().is_none_or(same) {
-                return Err(AppError::InvalidInput(
-                    "that is a different Google account. Sign in with the address of this account"
-                        .to_string(),
-                ));
+            let email = expected.as_ref().map_or(email.trim(), |a| a.email.as_str());
+            let signed_in = oauth::sign_in(client, &self.inner.tls, Some(email), open).await?;
+            // The browser may be signed in to someone else's account.
+            if !email.eq_ignore_ascii_case(&signed_in.email) {
+                return Err(AppError::InvalidInput(format!(
+                    "that is a different Google account ({}). Sign in with {email}, or enter the \
+                     other address first to add that account",
+                    signed_in.email
+                )));
             }
             let account = self
                 .test_google_account(&signed_in, &display_name, servers)
@@ -556,6 +560,10 @@ impl SyncManager {
                 }
                 return Err(e);
             }
+            drop((conn, _guard));
+            if let Err(e) = inner.db.clear_log() {
+                tracing::warn!(error = %e, "could not clear the database's log");
+            }
             inner.search.notify_indexer();
             Ok(())
         })
@@ -715,7 +723,7 @@ impl SyncManager {
             ));
         }
         let body = conn
-            .uid_fetch(&location.uid.to_string(), "(UID BODY.PEEK[])")
+            .uid_fetch_large(location.uid, "(UID BODY.PEEK[])")
             .await?
             .into_iter()
             .find_map(|m| m.body);

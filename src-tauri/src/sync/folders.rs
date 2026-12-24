@@ -63,7 +63,11 @@ fn personal_prefix(mailboxes: &[RemoteMailbox]) -> String {
         };
         let candidate_len = "INBOX".len() + delim.len();
         match m.path.get(..candidate_len) {
-            Some(p) if p[.."INBOX".len()].eq_ignore_ascii_case("INBOX") && p.ends_with(delim) => {
+            // `get`, as the name could have a longer character there.
+            Some(p)
+                if p.ends_with(delim)
+                    && p.get(.."INBOX".len()).is_some_and(|i| i.eq_ignore_ascii_case("INBOX")) =>
+            {
                 prefix = p.to_string();
             }
             _ => return String::new(),
@@ -285,6 +289,13 @@ mod tests {
             "custom"
         );
         assert!(!role(&plans, "trash").exists_remote);
+    }
+
+    #[test]
+    fn names_with_accents_are_no_problem() {
+        // The fifth byte is in the middle of a character.
+        let plans = plan_folders(&[mailbox("INBOX", "/", None), mailbox("Caff\u{e9}/", "/", None)]);
+        assert!(plans.iter().any(|p| p.path == "Caff\u{e9}/"));
     }
 
     #[test]

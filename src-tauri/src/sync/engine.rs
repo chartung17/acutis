@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::drafts::{self, DraftUse};
 use super::folders::{plan_folders, plan_gmail_folders};
-use super::imap::{uid_set, FetchedMessage, ImapConnection};
+use super::imap::{FetchedMessage, ImapConnection};
 use super::mime::parse_message;
 use super::push::push_changes;
 use crate::db::sync_store::{self, IncomingMessage, SyncFolder};
@@ -279,7 +279,7 @@ async fn sync_folder(
             _ => items.to_string(),
         };
         let (mut flags, mut labels) = (Vec::new(), Vec::new());
-        for m in conn.uid_fetch("1:*", &query).await? {
+        for m in conn.fetch_all(&query).await? {
             flags.extend(m.flags.map(|f| (m.uid, f)));
             labels.extend(m.gmail_labels.map(|l| (m.uid, l)));
         }
@@ -342,10 +342,7 @@ async fn download(
     };
     let mut sized: Vec<(u32, u32)> = Vec::new();
     let mut drafts: HashSet<u32> = HashSet::new();
-    for m in conn.uid_fetch(&uid_set(uids), items).await? {
-        if !uids.contains(&m.uid) {
-            continue;
-        }
+    for m in conn.uid_fetch(uids, items).await? {
         if m.gmail_labels.is_some_and(|l| sync_store::is_draft(&l)) {
             drafts.insert(m.uid);
         }
@@ -439,12 +436,12 @@ async fn fetch_batch(
         ""
     };
     let items = format!("(UID FLAGS INTERNALDATE RFC822.SIZE {gmail}{body})");
-    match conn.uid_fetch(&uid_set(uids), &items).await {
+    match conn.uid_fetch(uids, &items).await {
         // The server refused the batch, usually over one corrupt message: isolate it.
         Err(AppError::Protocol(_)) => {
             let mut out = Vec::new();
             for uid in uids {
-                match conn.uid_fetch(&uid.to_string(), &items).await {
+                match conn.uid_fetch(&[*uid], &items).await {
                     Ok(messages) => out.extend(messages),
                     Err(AppError::Protocol(e)) => {
                         tracing::warn!(uid, error = %e, "the server can't return this message");

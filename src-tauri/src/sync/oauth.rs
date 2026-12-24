@@ -2,6 +2,7 @@
 //!
 //! Only the refresh token is kept, in the OS keychain. Access tokens stay in memory.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use tauri::Url;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{AbortHandle, JoinSet};
 
 use super::net::TlsSettings;
 use crate::error::{blocking, AppError, AppResult};
@@ -20,6 +22,8 @@ const MAIL_SCOPE: &str = "https://mail.google.com/";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQUEST_LINE: u64 = 16 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REQUESTS: usize = 32;
 
 /// The app's own Google registration. For desktop apps the "secret" isn't confidential, which is
 /// why PKCE protects the exchange.
@@ -255,15 +259,32 @@ fn id_claims(id_token: &str) -> Option<IdClaims> {
     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
 }
 
-/// Accepts connections until the browser comes back with our `state`.
+/// Accepts connections until the browser comes back with our `state`. Handles them side by side:
+/// browsers open spare ones and may never use them, and other programs can connect too.
 async fn wait_for_code(listener: &TcpListener, state: &str) -> AppResult<String> {
+    // Stops the rest when dropped.
+    let mut requests = JoinSet::new();
+    let mut running: VecDeque<AbortHandle> = VecDeque::new();
     loop {
-        let (stream, _) = listener.accept().await?;
-        // Browsers open spare connections and may never use them.
-        let handled =
-            tokio::time::timeout(Duration::from_secs(5), handle_redirect(stream, state)).await;
-        if let Ok(Some(result)) = handled {
-            return result;
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let state = state.to_string();
+                running.push_back(requests.spawn(async move {
+                    let handled = handle_redirect(stream, &state);
+                    tokio::time::timeout(REQUEST_TIMEOUT, handled).await.ok().flatten()
+                }));
+                running.retain(|request| !request.is_finished());
+                // The browser sends its request at once, so the oldest is a spare one.
+                if running.len() > MAX_REQUESTS {
+                    running.pop_front().inspect(AbortHandle::abort);
+                }
+            }
+            Some(finished) = requests.join_next() => {
+                if let Ok(Some(result)) = finished {
+                    return result;
+                }
+            }
         }
     }
 }
@@ -439,6 +460,27 @@ pub(crate) mod tests {
         let form = &forms.lock().unwrap()[0];
         assert_eq!(challenge(&form["code_verifier"]), form["code"]);
         assert!(form["redirect_uri"].starts_with("http://127.0.0.1:"));
+    }
+
+    #[tokio::test]
+    async fn idle_connections_dont_hold_up_the_sign_in() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let browser = async {
+            let mut idle = Vec::new();
+            for _ in 0..MAX_REQUESTS * 3 {
+                idle.push(TcpStream::connect(address).await.unwrap());
+            }
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"GET /?code=c&state=s HTTP/1.1\r\n\r\n").await.unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            assert!(reply.contains("Signed in"), "{reply}");
+            idle
+        };
+        let both = async { tokio::join!(wait_for_code(&listener, "s"), browser) };
+        let (code, _) = tokio::time::timeout(REQUEST_TIMEOUT / 2, both).await.unwrap();
+        assert_eq!(code.unwrap(), "c");
     }
 
     #[tokio::test]

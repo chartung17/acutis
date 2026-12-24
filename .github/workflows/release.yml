@@ -3,6 +3,10 @@
 # To release: set the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml,
 # merge to main, then push a tag such as v0.2.0. Review the draft release and publish it. Running
 # the workflow by hand only builds, and keeps the installers as workflow artifacts.
+#
+# The builds run code from many packages, so they can't change the repository and never see the key
+# that signs updates. Only the `publish` job can, which runs none of that code and has to be let
+# through by the `release` environment (see Releases in README.md).
 name: Release
 
 on:
@@ -22,18 +26,21 @@ concurrency:
 
 jobs:
   prepare:
-    name: Check and create the draft
+    name: Check the version
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
     outputs:
-      release-id: ${{ steps.draft.outputs.id }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # With history, to look for the commit on main.
+          fetch-depth: 0
       - name: Check the versions
+        id: version
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
@@ -48,27 +55,23 @@ jobs:
             echo "::error::The tag is $TAG, but the app's version is $version"
             exit 1
           fi
-      - name: Check the signing key
-        env:
-          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
-          PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Check that the commit was merged
+        if: env.IS_RELEASE == 'true'
         run: |
-          if [ -z "$PUBLIC_KEY" ] || [ -z "$PRIVATE_KEY" ]; then
-            echo "::error::Add the ACUTIS_UPDATER_PUBKEY and TAURI_SIGNING_PRIVATE_KEY secrets (see Releases in README.md)"
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::The tag isn't on main"
             exit 1
           fi
-      - name: Create the draft release
-        id: draft
+      - name: Check the public key
         if: env.IS_RELEASE == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
         run: |
-          notes='Download the installer for your computer below, or from the [website](https://chartung17.github.io/acutis/#download), which also explains how to open it the first time.'
-          id=$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Acutis Mail ${TAG#v}" \
-            -f body="$notes" -F draft=true --jq .id)
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          if [ -z "$PUBLIC_KEY" ]; then
+            echo "::error::Add the ACUTIS_UPDATER_PUBKEY secret (see Releases in README.md)"
+            exit 1
+          fi
 
   build:
     name: Build (${{ matrix.name }})
@@ -76,27 +79,49 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # `files` lists what the bundler makes and what it's called in the release. The website
+        # links to these names, so they don't include the version.
         include:
           - name: Windows
+            id: windows
             os: windows-latest
             args: --bundles nsis
+            bundle: release/bundle
+            files: |
+              nsis/*-setup.exe Acutis_windows_x64-setup.exe
           - name: macOS, Apple silicon
+            id: macos-arm
             os: macos-latest
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
+            bundle: aarch64-apple-darwin/release/bundle
+            files: |
+              dmg/*.dmg Acutis_darwin_aarch64.dmg
+              macos/*.app.tar.gz Acutis_darwin_aarch64.app.tar.gz
           - name: macOS, Intel
+            id: macos-intel
             os: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin
+            bundle: x86_64-apple-darwin/release/bundle
+            files: |
+              dmg/*.dmg Acutis_darwin_x64.dmg
+              macos/*.app.tar.gz Acutis_darwin_x64.app.tar.gz
           # The oldest supported system, so that the result also runs on newer ones.
           - name: Linux
+            id: linux
             os: ubuntu-22.04
             args: ""
+            bundle: release/bundle
+            files: |
+              appimage/*.AppImage Acutis_linux_amd64.AppImage
+              deb/*.deb Acutis_linux_amd64.deb
+              rpm/*.rpm Acutis_linux_x86_64.rpm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     permissions:
-      contents: write
-    # No caches: another workflow could have written to them, and these builds are signed.
+      contents: read
+    # No caches: another workflow could have written to them, and the results are released.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -120,100 +145,116 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - run: npm ci
-      # The bundler checks its signatures with this key.
-      - name: Add the public key to the configuration
+      - name: Build
         shell: bash
         env:
-          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
-        run: |
-          jq -n '{plugins: {updater: {pubkey: (env.PUBLIC_KEY | gsub("\\s"; ""))}}}' > src-tauri/tauri.key.conf.json
-      - name: Build and upload
-        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # Built into the app. Google sign-in is left out if these are empty.
+          # All of these end up in the app, where anyone can read them. Google sign-in and updates
+          # are left out if they are empty.
           ACUTIS_GOOGLE_CLIENT_ID: ${{ secrets.ACUTIS_GOOGLE_CLIENT_ID }}
           ACUTIS_GOOGLE_CLIENT_SECRET: ${{ secrets.ACUTIS_GOOGLE_CLIENT_SECRET }}
           ACUTIS_UPDATER_PUBKEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086
+          npm run tauri -- build --ci --no-sign --config src-tauri/tauri.release.conf.json $ARGS
+      - name: Collect the downloads
+        shell: bash
+        env:
+          BUNDLE: src-tauri/target/${{ matrix.bundle }}
+          FILES: ${{ matrix.files }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mkdir downloads
+          while read -r pattern name; do
+            [ -n "$pattern" ] || continue
+            found=("$BUNDLE"/$pattern)
+            if [ "${#found[@]}" -ne 1 ]; then
+              echo "::error::Expected one $pattern, found ${#found[@]}"
+              exit 1
+            fi
+            cp "${found[0]}" "downloads/$name"
+          done <<<"$FILES"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          # Empty when run by hand, which only builds.
-          releaseId: ${{ needs.prepare.outputs.release-id }}
-          tagName: ${{ env.IS_RELEASE == 'true' && github.ref_name || '' }}
-          releaseDraft: true
-          # The website links to these names, so they don't include the version.
-          releaseAssetNamePattern: "Acutis_[platform]_[arch][setup][ext]"
-          uploadUpdaterJson: true
-          updaterJsonPreferNsis: true
-          uploadUpdaterSignatures: false
-          uploadWorkflowArtifacts: ${{ env.IS_RELEASE != 'true' }}
-          args: --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.key.conf.json ${{ matrix.args }}
+          name: downloads-${{ matrix.id }}
+          path: downloads/
+          if-no-files-found: error
 
-  verify:
-    name: Check the draft
+  publish:
+    name: Sign and create the draft
     needs: [prepare, build]
     # `env` isn't available here.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Holds the key, and decides which tags may use it.
+    environment: release
     permissions:
-      # Only visible with write access while it's a draft.
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          persist-credentials: false
-      - name: Check that every download and update is there
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
-          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
+          pattern: downloads-*
+          path: downloads
+          merge-multiple: true
+      - name: Install Minisign
         run: |
-          set -euo pipefail
           sudo apt-get update -q
           sudo apt-get install -qy minisign
-          assets=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100")
-          wanted=(
-            Acutis_windows_x64-setup.exe
-            Acutis_darwin_aarch64.dmg
-            Acutis_darwin_x64.dmg
-            Acutis_linux_amd64.AppImage
-            Acutis_linux_amd64.deb
-            Acutis_linux_x86_64.rpm
-            latest.json
-          )
-          missing=0
-          for name in "${wanted[@]}"; do
-            if ! jq -e --arg name "$name" 'any(.[]; .name == $name)' <<<"$assets" >/dev/null; then
-              echo "::error::$name is missing from the release"
-              missing=1
-            fi
-          done
-          [ "$missing" -eq 0 ]
-          id=$(jq -r '.[] | select(.name == "latest.json") | .id' <<<"$assets")
-          gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > latest.json
-          tr -d '[:space:]' <<<"$PUBLIC_KEY" | base64 -d > updater.pub
-          # The build jobs add to this file one after another.
-          for platform in windows-x86_64 darwin-aarch64 darwin-x86_64 linux-x86_64 linux-x86_64-deb linux-x86_64-rpm; do
-            if ! jq -e --arg p "$platform" '.platforms[$p] | .url and .signature' latest.json >/dev/null; then
-              echo "::error::latest.json has no update for $platform. Run the failed jobs again"
-              missing=1
-              continue
-            fi
-            # Installed copies download this file and check it the same way.
-            url=$(jq -r --arg p "$platform" '.platforms[$p].url' latest.json)
-            if ! jq -e --arg url "$url" 'any(.[]; .url == $url)' <<<"$assets" >/dev/null; then
-              echo "::error::The update for $platform is not a file of this release: $url"
-              missing=1
-              continue
-            fi
-            gh api -H "Accept: application/octet-stream" "$url" > update
-            jq -r --arg p "$platform" '.platforms[$p].signature' latest.json | base64 -d > update.minisig
-            if ! minisign -V -q -p updater.pub -m update -x update.minisig; then
-              echo "::error::The update for $platform has a wrong signature"
-              missing=1
-            fi
-          done
-          exit "$missing"
+      - name: Sign the updates
+        working-directory: downloads
+        env:
+          PUBLIC_KEY: ${{ secrets.ACUTIS_UPDATER_PUBKEY }}
+          PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PRIVATE_KEY" ]; then
+            echo "::error::Add TAURI_SIGNING_PRIVATE_KEY to the release environment (see Releases in README.md)"
+            exit 1
+          fi
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          tr -d '[:space:]' <<<"$PRIVATE_KEY" | base64 -d > "$keys/private"
+          tr -d '[:space:]' <<<"$PUBLIC_KEY" | base64 -d > "$keys/public"
+          platforms='{}'
+          while read -r platform name; do
+            # Installed copies only accept a file that was signed for the version it's offered as.
+            comment=$(printf 'timestamp:%s\tfile:%s\tversion:%s' "$(date +%s)" "$name" "$VERSION")
+            printf '%s\n' "$PASSWORD" |
+              minisign -S -s "$keys/private" -m "$name" -x "$keys/signature" -t "$comment" >/dev/null
+            # Fails if the public key, which is built into the app, belongs to another key.
+            minisign -V -q -p "$keys/public" -m "$name" -x "$keys/signature"
+            platforms=$(jq --arg platform "$platform" \
+              --arg signature "$(base64 -w 0 "$keys/signature")" \
+              --arg url "https://github.com/$REPO/releases/download/$TAG/$name" \
+              '.[$platform] = {signature: $signature, url: $url}' <<<"$platforms")
+          done <<'UPDATES'
+          windows-x86_64 Acutis_windows_x64-setup.exe
+          darwin-aarch64 Acutis_darwin_aarch64.app.tar.gz
+          darwin-x86_64 Acutis_darwin_x64.app.tar.gz
+          linux-x86_64 Acutis_linux_amd64.AppImage
+          linux-x86_64-deb Acutis_linux_amd64.deb
+          linux-x86_64-rpm Acutis_linux_x86_64.rpm
+          UPDATES
+          jq -n --arg version "$VERSION" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --argjson platforms "$platforms" \
+            '{version: $version, pub_date: $date, platforms: $platforms}' > latest.json
+      - name: Create the draft release
+        working-directory: downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::There already is a release for $TAG. Delete it to create it again"
+            exit 1
+          fi
+          notes='Download the installer for your computer below, or from the [website](https://chartung17.github.io/acutis/#download), which also explains how to open it the first time.'
+          gh release create "$TAG" --draft --verify-tag --title "Acutis Mail ${TAG#v}" --notes "$notes" ./*

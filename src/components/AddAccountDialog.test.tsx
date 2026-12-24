@@ -100,7 +100,7 @@ describe("AddAccountDialog", () => {
     expect(
       await screen.findByRole("button", { name: /Waiting/ })
     ).toBeDisabled();
-    expect(signIn).toHaveBeenLastCalledWith(null, "");
+    expect(signIn).toHaveBeenLastCalledWith(null, "me@gmail.com", "");
     expect(cancel).not.toHaveBeenCalled();
     unmount();
     expect(cancel).toHaveBeenCalledOnce();
