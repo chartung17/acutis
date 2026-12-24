@@ -110,12 +110,14 @@ pub fn google_sign_in_available(state: State<'_, AppState>) -> bool {
 pub async fn sign_in_with_google(
     state: State<'_, AppState>,
     account_id: Option<i64>,
+    email: String,
     display_name: String,
 ) -> AppResult<i64> {
     state
         .sync()?
         .sign_in_with_google(
             account_id,
+            email,
             display_name,
             providers::gmail(),
             security::open_in_system_browser,

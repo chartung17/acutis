@@ -172,6 +172,7 @@ export function AddAccountDialog({ onClose, onAdded }: AddAccountDialogProps) {
           <>
             <GoogleSignIn
               accountId={null}
+              email={email.trim()}
               displayName={displayName.trim()}
               disabled={busy}
               onSignedIn={onAdded}

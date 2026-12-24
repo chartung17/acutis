@@ -157,7 +157,12 @@ export function App() {
             query: debouncedQuery,
             accountId:
               searchScope === "account" ? activeMailbox.accountId : null,
-            folderId: null,
+            // Other searches leave these folders out.
+            folderId:
+              activeMailbox.folderRole === "spam" ||
+              activeMailbox.folderRole === "trash"
+                ? activeMailbox.folderId
+                : null,
             threaded,
             sort,
             limit: effectiveLimit,

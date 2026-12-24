@@ -1,6 +1,8 @@
 //! Thin IMAP session wrapper: secure connect, login, and the commands the sync engine needs.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_imap::imap_proto::{
     rfc4315::UidSetMember, AttributeValue, MailboxDatum, MessageSection, NameAttribute, RequestId,
@@ -16,6 +18,11 @@ use tokio_rustls::client::TlsStream;
 use super::folders::RemoteMailbox;
 use super::net::{self, Security, ServerConfig, Watchdog, STALL_TIMEOUT};
 use crate::error::{AppError, AppResult};
+
+/// For connecting and signing in together.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(90);
+/// The largest message that is downloaded, with some room for the rest of the answer.
+const MAX_MESSAGE: u64 = 260 * 1024 * 1024;
 
 pub type Session = async_imap::Session<Watchdog<TlsStream<TcpStream>>>;
 
@@ -43,16 +50,20 @@ pub struct Moved {
     pub uids: Vec<(u32, u32)>,
 }
 
-/// Expands a UID set, refusing absurdly large ranges.
-fn expand(set: &[UidSetMember]) -> Vec<u32> {
-    let mut out = Vec::new();
-    for member in set {
-        match member {
-            UidSetMember::Uid(uid) => out.push(*uid),
-            UidSetMember::UidRange(range) => out.extend(range.clone().take(100_000)),
-        }
-    }
-    out
+/// Most messages that one command moves or copies.
+/// Messages whose flags and labels are requested at once.
+const MANY: usize = 20_000;
+const MAX_MOVED: usize = 100_000;
+
+/// Expands a UID set, up to `max` UIDs.
+fn expand(set: &[UidSetMember], max: usize) -> Vec<u32> {
+    set.iter()
+        .flat_map(|member| match member {
+            UidSetMember::Uid(uid) => *uid..=*uid,
+            UidSetMember::UidRange(range) => range.clone(),
+        })
+        .take(max)
+        .collect()
 }
 
 pub struct ImapConnection {
@@ -201,6 +212,18 @@ impl ImapConnection {
         tls: &Arc<ClientConfig>,
         auth: &MailAuth,
     ) -> AppResult<Self> {
+        // Limited as a whole too, as a server that keeps sending a little never stalls.
+        match tokio::time::timeout(SIGN_IN_TIMEOUT, Self::sign_in(server, tls, auth)).await {
+            Ok(result) => result,
+            Err(_) => Err(AppError::Network(format!("{}: signing in took too long", server.host))),
+        }
+    }
+
+    async fn sign_in(
+        server: &ServerConfig,
+        tls: &Arc<ClientConfig>,
+        auth: &MailAuth,
+    ) -> AppResult<Self> {
         let tcp = net::connect_tcp(server).await?;
         let client = match server.security {
             Security::Tls => {
@@ -286,7 +309,7 @@ impl ImapConnection {
 
     pub async fn logout(mut self) {
         if let Ok(session) = self.session() {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), session.logout()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
         }
     }
 
@@ -296,7 +319,18 @@ impl ImapConnection {
         command: &str,
         on_response: impl FnMut(&Response<'_>),
     ) -> AppResult<()> {
+        self.command_allowing(net::MAX_ANSWER, command, on_response).await
+    }
+
+    /// Like `command`, but for answers of up to `bytes`.
+    async fn command_allowing(
+        &mut self,
+        bytes: u64,
+        command: &str,
+        on_response: impl FnMut(&Response<'_>),
+    ) -> AppResult<()> {
         let session = self.session()?;
+        session.get_mut().allow(bytes);
         let id = session.run_command(command).await?;
         Self::finish_command(session, &id, on_response).await
     }
@@ -381,6 +415,7 @@ impl ImapConnection {
     pub async fn select(&mut self, path: &str) -> AppResult<Mailbox> {
         let condstore = self.caps.condstore;
         let session = self.session()?;
+        session.get_mut().allow(net::MAX_ANSWER);
         Ok(if condstore {
             session.select_condstore(path).await?
         } else {
@@ -400,14 +435,55 @@ impl ImapConnection {
         Ok(uids)
     }
 
-    /// `items` is the raw fetch list, e.g. `(UID FLAGS)`.
-    pub async fn uid_fetch(&mut self, set: &str, items: &str) -> AppResult<Vec<FetchedMessage>> {
+    /// Fetches the messages with these UIDs. `items` is the raw fetch list, e.g. `(UID FLAGS)`.
+    pub async fn uid_fetch(&mut self, uids: &[u32], items: &str) -> AppResult<Vec<FetchedMessage>> {
+        self.fetch_some(net::MAX_ANSWER, uids, items).await
+    }
+
+    /// Like `uid_fetch`, for one complete message of any size.
+    pub async fn uid_fetch_large(&mut self, uid: u32, items: &str) -> AppResult<Vec<FetchedMessage>> {
+        self.fetch_some(MAX_MESSAGE, &[uid], items).await
+    }
+
+    async fn fetch_some(
+        &mut self,
+        bytes: u64,
+        uids: &[u32],
+        items: &str,
+    ) -> AppResult<Vec<FetchedMessage>> {
+        // Servers also announce changes to other messages.
+        let wanted: HashSet<u32> = uids.iter().copied().collect();
+        self.fetch(bytes, &uid_set(uids), items, |uid| wanted.contains(&uid)).await
+    }
+
+    /// Fetches something small of these messages, of which there can be any number.
+    pub async fn fetch_many(
+        &mut self,
+        mut uids: Vec<u32>,
+        items: &str,
+    ) -> AppResult<Vec<FetchedMessage>> {
+        uids.sort_unstable();
         let mut out = Vec::new();
-        self.command(&format!("UID FETCH {set} {items}"), |r| {
+        // In parts, as the size of each answer is limited.
+        for part in uids.chunks(MANY) {
+            let set = format!("{}:{}", part[0], part[part.len() - 1]);
+            let is_wanted = |uid| part.binary_search(&uid).is_ok();
+            out.extend(self.fetch(net::MAX_ANSWER, &set, items, is_wanted).await?);
+        }
+        Ok(out)
+    }
+
+    async fn fetch(
+        &mut self,
+        bytes: u64,
+        set: &str,
+        items: &str,
+        is_wanted: impl Fn(u32) -> bool,
+    ) -> AppResult<Vec<FetchedMessage>> {
+        let mut out = Vec::new();
+        self.command_allowing(bytes, &format!("UID FETCH {set} {items}"), |r| {
             if let Response::Fetch(_, attrs) = r {
-                if let Some(message) = read_fetch(attrs) {
-                    out.push(message);
-                }
+                out.extend(read_fetch(attrs).filter(|m| is_wanted(m.uid)));
             }
         })
         .await?;
@@ -442,7 +518,8 @@ impl ImapConnection {
             };
             if let Some(ResponseCode::CopyUid(validity, from, to)) = &outcome.code {
                 moved.uid_validity = Some(*validity);
-                moved.uids.extend(expand(from).into_iter().zip(expand(to)));
+                let left = MAX_MOVED.saturating_sub(moved.uids.len());
+                moved.uids.extend(expand(from, left).into_iter().zip(expand(to, left)));
             }
         })
         .await?;
@@ -480,6 +557,7 @@ impl ImapConnection {
     ) -> AppResult<Option<(u32, u32)>> {
         let command = format!("APPEND {} {flags} {{{}}}", quote(path)?, message.len());
         let session = self.session()?;
+        session.get_mut().allow(net::MAX_ANSWER);
         let id = session.run_command(&command).await?;
         // The server either asks for the message or refuses the command.
         loop {
@@ -506,7 +584,7 @@ impl ImapConnection {
         Self::finish_command(session, &id, |r| {
             if let Response::Done { outcome, .. } = r {
                 if let Some(ResponseCode::AppendUid(validity, uids)) = &outcome.code {
-                    stored = expand(uids).first().map(|uid| (*validity, *uid));
+                    stored = expand(uids, 1).first().map(|uid| (*validity, *uid));
                 }
             }
         })
@@ -584,6 +662,17 @@ mod tests {
         assert_eq!(uid_set(&[7, 3, 1, 2, 3]), "1:3,7");
         assert_eq!(uid_set(&[5]), "5");
         assert_eq!(uid_set(&[]), "");
+    }
+
+    #[test]
+    fn uid_ranges_from_the_server_are_limited() {
+        let set = [
+            UidSetMember::Uid(9),
+            UidSetMember::UidRange(1..=u32::MAX),
+            UidSetMember::UidRange(1..=u32::MAX),
+        ];
+        assert_eq!(expand(&set, 3), [9, 1, 2]);
+        assert_eq!(expand(&set, MAX_MOVED).len(), MAX_MOVED);
     }
 
     #[test]

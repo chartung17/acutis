@@ -3,14 +3,17 @@
 use mail_parser::decoders::base64::base64_decode;
 use mail_parser::decoders::quoted_printable::quoted_printable_decode;
 use mail_parser::{
-    Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType,
+    Address, Encoding, HeaderValue, Message, MessagePart, MimeHeaders, PartType,
 };
 
 use super::compose::{render_html, UPLOAD_HEADER};
+use super::mime_guard::{prepare, Prepared, HEADERS_ONLY};
 use crate::db::draft_files::DraftFile;
+use crate::error::{AppError, AppResult};
 
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
+const TOO_COMPLEX: &str = "This message is too complex to show safely.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAttachment {
@@ -52,7 +55,8 @@ impl ParsedMessage {
 /// `internal_date` is when the server received the message.
 pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
     let now = chrono::Utc::now().timestamp();
-    let Some(msg) = MessageParser::default().parse(raw) else {
+    let mail = prepare(raw);
+    let Some(msg) = mail.parse() else {
         return ParsedMessage {
             subject: "(Unreadable message)".to_string(),
             date: internal_date.unwrap_or(now),
@@ -71,15 +75,17 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         })
         .unwrap_or_default();
 
-    let body_text = msg
-        .body_text(0)
-        .map(|t| t.replace("\r\n", "\n"))
-        .unwrap_or_default();
+    let body_text = if mail.is_too_complex {
+        TOO_COMPLEX.to_string()
+    } else {
+        let text = msg.body_text(0).map(|t| t.replace("\r\n", "\n")).unwrap_or_default();
+        mail.restore_text(text)
+    };
     // mail-parser synthesizes HTML from plain text; only keep HTML the sender actually wrote.
     let body_html = msg
         .html_bodies()
         .find_map(|p| match &p.body {
-            PartType::Html(html) => Some(html.to_string()),
+            PartType::Html(html) => Some(mail.restore_text(html.to_string())),
             _ => None,
         });
 
@@ -97,7 +103,7 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
         body_text,
         body_html,
         date: effective_date(msg.date().map(|d| d.to_timestamp()), internal_date, now),
-        attachments: attachments(&msg),
+        attachments: attachments(&mail, &msg),
     }
 }
 
@@ -120,14 +126,19 @@ pub struct ParsedDraft {
     pub loses_formatting: bool,
 }
 
-pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
+/// Fails if the draft can't be shown, as saving it would then lose what is in it.
+pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> AppResult<ParsedDraft> {
     let parsed = parse_message(raw, internal_date);
-    let Some(msg) = MessageParser::default().parse(raw) else {
-        return ParsedDraft {
+    let mail = prepare(raw);
+    if mail.is_too_complex {
+        return Err(AppError::InvalidInput("it is too complex".to_string()));
+    }
+    let Some(msg) = mail.parse() else {
+        return Ok(ParsedDraft {
             subject: parsed.subject,
             date: parsed.date,
             ..ParsedDraft::default()
-        };
+        });
     };
     // Every part, as some apps put text after an attachment.
     let mut body_text = (0..msg.text_body_count())
@@ -135,6 +146,7 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         .map(|t| t.replace("\r\n", "\n"))
         .collect::<Vec<_>>()
         .join("\n");
+    body_text = mail.restore_text(body_text);
     // A message ends with a line break that isn't part of its text, unless a boundary follows.
     if msg.parts.len() == 1 && body_text.ends_with('\n') {
         body_text.pop();
@@ -143,12 +155,12 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         let ours = render_html(&body_text).unwrap_or_default();
         html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
     });
-    let files = attachments(&msg)
+    let files = attachments(&mail, &msg)
         .into_iter()
         .zip(msg.attachments())
-        .map(|(info, part)| draft_file(&msg, info, part))
+        .map(|(info, part)| draft_file(&mail, &msg, info, part))
         .collect();
-    ParsedDraft {
+    Ok(ParsedDraft {
         upload_id: upload_id(&msg),
         in_reply_to: parsed.in_reply_to,
         references: parsed.references,
@@ -160,7 +172,7 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         date: parsed.date,
         files,
         loses_formatting,
-    }
+    })
 }
 
 /// The Message-ID of an upload from here, see `UPLOAD_HEADER`.
@@ -170,10 +182,15 @@ fn upload_id(msg: &Message<'_>) -> Option<String> {
     (marker.trim() == id).then_some(id)
 }
 
+/// Recognizes an upload from here, even if the draft is too complex to be edited.
+pub fn find_upload_id(raw: &[u8]) -> Option<String> {
+    upload_id(&mail_parser::MessageParser::default().parse_headers(&raw[..raw.len().min(HEADERS_ONLY)])?)
+}
+
 /// Whether these are the headers of the upload with this Message-ID.
 pub fn is_upload(headers: &[u8], message_id: &str) -> bool {
-    MessageParser::default()
-        .parse(headers)
+    prepare(headers)
+        .parse()
         .is_some_and(|msg| upload_id(&msg).as_deref() == Some(message_id))
 }
 
@@ -288,7 +305,12 @@ fn changes_look(declaration: &str) -> bool {
     !(PLAIN.contains(&property.as_str()) || is_spacing && is_zero)
 }
 
-fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
+fn draft_file(
+    mail: &Prepared<'_>,
+    msg: &Message<'_>,
+    info: ParsedAttachment,
+    part: &MessagePart<'_>,
+) -> DraftFile {
     let mut content_type = info.content_type;
     let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
     if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
@@ -297,28 +319,32 @@ fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>)
     DraftFile {
         filename: info.filename,
         content_type,
-        data: original_bytes(msg, part),
+        data: mail.restore(original_bytes(msg, part)),
     }
 }
 
-/// Returns every file attached to a message, with its contents. Inline images are left out.
-pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
-    let Some(msg) = MessageParser::default().parse(raw) else {
-        return Vec::new();
-    };
-    attachments(&msg)
+/// Returns every file attached to a message, with its contents. Inline images are left out. Fails
+/// if the message can't be read, as its files would then go missing unnoticed.
+pub fn attached_files(raw: &[u8]) -> AppResult<Vec<DraftFile>> {
+    let mail = prepare(raw);
+    let msg = mail.parse().filter(|_| !mail.is_too_complex).ok_or_else(|| {
+        AppError::InvalidInput("The files of this message can't be read".to_string())
+    })?;
+    let files = attachments(&mail, &msg)
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
-        .map(|(info, part)| draft_file(&msg, info, part))
-        .collect()
+        .map(|(info, part)| draft_file(&mail, &msg, info, part))
+        .collect();
+    Ok(files)
 }
 
 /// Returns the decoded bytes of the attachment at `part_index`.
 pub fn attachment_bytes(raw: &[u8], part_index: i64) -> Option<Vec<u8>> {
-    let msg = MessageParser::default().parse(raw)?;
+    let mail = prepare(raw);
+    let msg = mail.parse()?;
     let part = msg.attachment(u32::try_from(part_index).ok()?)?;
-    Some(original_bytes(&msg, part))
+    Some(mail.restore(original_bytes(&msg, part)))
 }
 
 fn is_token(value: &str) -> bool {
@@ -341,7 +367,7 @@ fn original_bytes(msg: &Message<'_>, part: &MessagePart<'_>) -> Vec<u8> {
         .unwrap_or_else(|| part.contents().to_vec())
 }
 
-fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
+fn attachments(mail: &Prepared<'_>, msg: &Message<'_>) -> Vec<ParsedAttachment> {
     let has_html = msg
         .html_bodies()
         .any(|p| matches!(p.body, PartType::Html(_)));
@@ -351,11 +377,13 @@ fn attachments(msg: &Message<'_>) -> Vec<ParsedAttachment> {
             let content_type = part
                 .content_type()
                 .map(|ct| match ct.subtype() {
-                    Some(sub) => format!("{}/{}", ct.ctype(), sub).to_lowercase(),
-                    None => ct.ctype().to_lowercase(),
+                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                    None => ct.ctype().to_string(),
                 })
+                .map(|name| mail.restore_text(name).to_lowercase())
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let filename = part.attachment_name().map(clean).unwrap_or_else(|| {
+            let filename = part.attachment_name().map(|name| clean(&mail.restore_text(name.to_string())));
+            let filename = filename.unwrap_or_else(|| {
                 if content_type == "message/rfc822" {
                     "forwarded-message.eml".to_string()
                 } else {
@@ -506,7 +534,7 @@ mod tests {
             part("quoted-printable", b"caf=E9;1\r\nx"),
             part("base64", b"Y2Fm6TsxDQp4"),
         ] {
-            let files = attached_files(&raw);
+            let files = attached_files(&raw).unwrap();
             assert_eq!(files[0].data, b"caf\xe9;1\r\nx");
             assert_eq!(files[0].content_type, "text/csv; charset=iso-8859-1");
             assert_eq!(attachment_bytes(&raw, 0).unwrap(), b"caf\xe9;1\r\nx");
@@ -515,13 +543,13 @@ mod tests {
 
     #[test]
     fn a_draft_from_another_app_keeps_its_files_and_warns_about_formatting() {
-        let d = parse_draft(MULTIPART.as_bytes(), None);
+        let d = parse_draft(MULTIPART.as_bytes(), None).unwrap();
         assert!(d.loses_formatting);
         assert_eq!(d.files.len(), parse_message(MULTIPART.as_bytes(), None).attachments.len());
 
         let html = |body: &str| {
             let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}\r\n");
-            parse_draft(raw.as_bytes(), None)
+            parse_draft(raw.as_bytes(), None).unwrap()
         };
         let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
         assert!(!plain.loses_formatting);

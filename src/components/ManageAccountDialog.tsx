@@ -55,6 +55,7 @@ export function ManageAccountDialog({
         {googleAvailable && account.provider === "gmail" && (
           <GoogleSignIn
             accountId={account.id}
+            email={account.email}
             displayName={account.displayName}
             disabled={busy}
             onSignedIn={onClose}

@@ -587,6 +587,9 @@ pub fn insert_messages(
 ) -> AppResult<usize> {
     let tx = immediate(conn)?;
     let now = chrono::Utc::now().timestamp();
+    let is_spam = tx
+        .prepare_cached("SELECT 1 FROM folders WHERE id = ?1 AND role = 'spam'")?
+        .exists([folder_id])?;
     let mut inserted = 0;
     for m in messages {
         // Drafts aren't synced.
@@ -601,7 +604,8 @@ pub fn insert_messages(
         }
         let p = &m.parsed;
         // A message moved here from another folder keeps its identity. Different messages can
-        // share a Message-ID, so the sender and subject must match too.
+        // share a Message-ID, also on purpose, so the rest must match too. The size includes
+        // headers that a sender can't foresee.
         let gmail_thread = m.gmail_thread_id.map(|thread| format!("gm-{thread}"));
         let moved: Option<i64> = tx
             .prepare_cached(
@@ -615,6 +619,7 @@ pub fn insert_messages(
                  WHERE id = (SELECT id FROM messages
                              WHERE remote_folder_id = ?1 AND imap_uid IS NULL
                                AND message_id_header = ?2 AND from_addr = ?6 AND subject = ?7
+                               AND size_bytes = ?9
                              LIMIT 1)
                  RETURNING id",
             )?
@@ -627,7 +632,8 @@ pub fn insert_messages(
                     m.flags.flagged,
                     p.from_addr,
                     p.subject,
-                    gmail_thread
+                    gmail_thread,
+                    m.size_bytes
                 ],
                 |r| r.get(0),
             )
@@ -645,7 +651,7 @@ pub fn insert_messages(
         let id = next_message_id(&tx)?;
         let thread_id = match gmail_thread {
             Some(thread) => thread,
-            None => resolve_thread(&tx, account_id, id, p)?,
+            None => resolve_thread(&tx, account_id, id, p, !is_spam)?,
         };
         tx.prepare_cached(
             "INSERT INTO messages (
@@ -778,12 +784,14 @@ fn insert_attachments(tx: &Transaction<'_>, message_id: i64, p: &ParsedMessage) 
 ///
 /// A thread is named after the oldest message its members refer to. A reply downloaded before
 /// its parent uses the parent's id; when the parent turns out to belong to an older thread, the
-/// replies already filed under it are moved there too.
+/// replies already filed under it are moved there too. `may_move` is for mail that isn't in Spam:
+/// only that moves replies, and it doesn't follow what is in Spam.
 fn resolve_thread(
     tx: &Transaction<'_>,
     account_id: i64,
     id: i64,
     p: &ParsedMessage,
+    may_move: bool,
 ) -> AppResult<String> {
     let mut parents: Vec<&String> = p.references.iter().collect();
     if let Some(reply_to) = &p.in_reply_to {
@@ -799,12 +807,15 @@ fn resolve_thread(
     };
     let mut known = None;
     let mut stmt = tx.prepare_cached(
-        "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2 LIMIT 1",
+        // Something in Spam may only claim to be that message, or to belong to a conversation.
+        "SELECT thread_id FROM messages WHERE account_id = ?1 AND message_id_header = ?2
+           AND (NOT ?3 OR folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam'))
+         ORDER BY folder_id IN (SELECT id FROM folders WHERE role = 'spam') LIMIT 1",
     )?;
     // Nearest ancestor first: some mailing lists trim the oldest references.
     for parent in parents.iter().rev() {
         known = stmt
-            .query_row(params![account_id, parent], |r| r.get::<_, String>(0))
+            .query_row(params![account_id, parent, may_move], |r| r.get::<_, String>(0))
             .optional()?;
         if known.is_some() {
             break;
@@ -814,22 +825,117 @@ fn resolve_thread(
         Some(oldest) => format!("ref:{oldest}"),
         None => own.clone(),
     });
+    if let Some(mid) = p.message_id.as_ref().filter(|_| may_move) {
+        join_replies(tx, account_id, id, mid, &thread)?;
+    }
+    Ok(thread)
+}
+
+/// Moves replies that arrived before the message they answer to its conversation.
+fn join_replies(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    id: i64,
+    message_id: &str,
+    thread: &str,
+) -> AppResult<()> {
+    // The first message with this ID has already moved them. Another could be forged to bring
+    // conversations together. Those in Spam haven't moved any.
+    let is_first = !tx
+        .prepare_cached(
+            "SELECT 1 FROM messages
+             WHERE account_id = ?1 AND message_id_header = ?2 AND id <> ?3
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')",
+        )?
+        .exists(params![account_id, message_id, id])?;
+    if !is_first {
+        return Ok(());
+    }
+    let own = format!("ref:{message_id}");
     if thread != own {
         tx.prepare_cached(
             "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND thread_id = ?2",
         )?
         .execute(params![account_id, own, thread])?;
     }
-    // Replies that arrived earlier may know ancestors this message doesn't mention.
-    if let Some(mid) = &p.message_id {
-        tx.prepare_cached(
-            "UPDATE messages SET thread_id = ?3
-             WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
-                (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+    // Replies that arrived earlier may know ancestors this message doesn't mention. What those in
+    // Spam claim doesn't count.
+    tx.prepare_cached(
+        "UPDATE messages SET thread_id = ?3
+         WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
+            (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam'))",
+    )?
+    .execute(params![account_id, message_id, thread])?;
+    Ok(())
+}
+
+/// Finds the conversation of a message that the user takes out of Spam, and moves the answers to
+/// it there too. Call it before moving the message. As it still may not be what it claims to be,
+/// other messages stay where they are.
+pub fn leave_spam(tx: &Transaction<'_>, id: i64) -> AppResult<()> {
+    let found: Option<(i64, Option<String>, Option<String>, String)> = tx
+        .prepare_cached(
+            "SELECT account_id, message_id_header, in_reply_to, thread_id FROM messages
+             WHERE id = ?1 AND thread_id NOT LIKE 'gm-%'
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'spam')",
         )?
-        .execute(params![account_id, mid, thread])?;
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .optional()?;
+    let Some((account_id, message_id, in_reply_to, current)) = found else {
+        return Ok(());
+    };
+    let thread_of = |condition: &str, value: &str| -> AppResult<Option<String>> {
+        let sql = format!(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND {condition} = ?2 AND id <> ?3
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')
+             ORDER BY id LIMIT 1"
+        );
+        let mut stmt = tx.prepare_cached(&sql)?;
+        Ok(stmt.query_row(params![account_id, value, id], |r| r.get(0)).optional()?)
+    };
+    let own = message_id.as_ref().map(|mid| format!("ref:{mid}"));
+    let mut thread = match &in_reply_to {
+        Some(parent) => thread_of("message_id_header", parent)?,
+        None => None,
+    };
+    if let (None, Some(mid), true) = (&thread, &message_id, own.as_ref() == Some(&current)) {
+        // It names no earlier message, but an answer to it may.
+        thread = thread_of("in_reply_to", mid)?;
     }
-    Ok(thread)
+    let thread = thread.unwrap_or(current);
+    tx.prepare_cached("UPDATE messages SET thread_id = ?2 WHERE id = ?1")?
+        .execute(params![id, thread])?;
+
+    let (Some(message_id), Some(own)) = (message_id, own) else {
+        return Ok(());
+    };
+    if thread_of("message_id_header", &message_id)?.is_some() {
+        // The answers are to that one.
+        return Ok(());
+    }
+    tx.prepare_cached(
+        "WITH RECURSIVE answers(id, message_id_header) AS (
+            SELECT id, message_id_header FROM messages
+            WHERE account_id = ?1 AND in_reply_to = ?2
+              AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')
+            UNION
+            SELECT m.id, m.message_id_header FROM answers a
+            JOIN messages m ON m.account_id = ?1 AND m.in_reply_to = a.message_id_header
+            WHERE m.folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')
+              -- Otherwise it may answer the other message with that ID.
+              AND NOT EXISTS (
+                SELECT 1 FROM messages o
+                WHERE o.account_id = ?1 AND o.message_id_header = a.message_id_header
+                  AND o.id <> a.id
+                  AND o.folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam'))
+         )
+         UPDATE messages SET thread_id = ?4
+         WHERE account_id = ?1 AND thread_id NOT LIKE 'gm-%'
+           AND (thread_id = ?3 OR id IN (SELECT id FROM answers))",
+    )?
+    .execute(params![account_id, message_id, own, thread])?;
+    Ok(())
 }
 
 /// Replaces a partially downloaded message's content with the complete version.
@@ -1072,6 +1178,295 @@ pub(crate) mod tests {
         reset_folder(&mut conn, folder_id, Some(3)).unwrap();
         save_folder_state(&mut conn, folder_id, None, 9, Some(0), None).unwrap();
         assert_eq!(row(&conn, id), None);
+    }
+
+    #[test]
+    fn a_forged_copy_does_not_replace_a_moved_message() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        insert_messages(&mut conn, account_id, folder_id, &[message(1, "<a>", &[], None)]).unwrap();
+        let id: i64 = conn.query_row("SELECT id FROM messages", [], |r| r.get(0)).unwrap();
+        conn.execute("UPDATE messages SET imap_uid = NULL", []).unwrap();
+        let mut forged = message(2, "<a>", &[], None);
+        forged.size_bytes = 11;
+        insert_messages(&mut conn, account_id, folder_id, &[forged]).unwrap();
+        assert_eq!(row(&conn, id).unwrap().0, None);
+        insert_messages(&mut conn, account_id, folder_id, &[message(3, "<a>", &[], None)]).unwrap();
+        assert_eq!(row(&conn, id).unwrap().0, Some(3));
+    }
+
+    #[test]
+    fn forged_messages_do_not_bring_conversations_together() {
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Archive", "archive")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
+        let real = [
+            message(1, "<a>", &[], None),
+            message(2, "<b>", &[], None),
+            message(3, "<c>", &["<b>"], Some("<b>")),
+            // Its parent <x> hasn't arrived.
+            message(4, "<d>", &["<x>"], Some("<x>")),
+        ];
+        insert_messages(&mut conn, account_id, inbox, &real).unwrap();
+        assert_eq!(thread_count(&conn), 3);
+        // Claims to be <b>, in reply to <a>.
+        let forged = message(5, "<b>", &["<a>"], Some("<a>"));
+        insert_messages(&mut conn, account_id, inbox, &[forged]).unwrap();
+        let forged = message(1, "<x>", &["<a>"], Some("<a>"));
+        insert_messages(&mut conn, account_id, junk, &[forged]).unwrap();
+        assert_eq!(thread_count(&conn), 3);
+
+        // Unless the user takes it out of Spam: then <d> belongs to <a> too.
+        let sql = "SELECT id FROM messages WHERE folder_id = ?1";
+        let id: i64 = conn.query_row(sql, [junk], |r| r.get(0)).unwrap();
+        queries::archive_messages(&mut conn, &[id]).unwrap();
+        assert_eq!(thread_count(&conn), 2);
+
+        // A tab of <d> still has the old conversation.
+        let sql = "SELECT id FROM messages WHERE message_id_header = '<d>'";
+        let id: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        let shown = queries::get_thread_messages(&conn, account_id, "ref:<x>", id).unwrap();
+        assert_eq!(shown.len(), 4);
+    }
+
+    #[test]
+    fn replies_in_spam_do_not_move_conversations() {
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Archive", "archive")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
+        let mut insert = |folder, m| {
+            insert_messages(&mut conn, account_id, folder, &[m]).unwrap();
+        };
+        insert(inbox, message(1, "<a>", &[], None));
+        // Replies to itself, within the conversation of <a>.
+        insert(junk, message(1, "<b>", &["<a>"], Some("<b>")));
+        // Belongs to <c>, but says otherwise.
+        insert(junk, message(2, "<d>", &["<a>"], Some("<c>")));
+        insert(inbox, message(2, "<b>", &[], None));
+        insert(inbox, message(3, "<c>", &[], None));
+        insert(inbox, message(4, "<e>", &["<b>"], Some("<b>")));
+        let thread = |conn: &Connection, folder: i64, id: &str| -> String {
+            let sql = "SELECT thread_id FROM messages WHERE folder_id = ?1 AND message_id_header = ?2";
+            conn.query_row(sql, params![folder, id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(thread(&conn, inbox, "<a>"), "ref:<a>");
+        assert_eq!(thread(&conn, inbox, "<b>"), "ref:<b>");
+        assert_eq!(thread(&conn, inbox, "<c>"), "ref:<c>");
+        assert_eq!(thread(&conn, inbox, "<e>"), "ref:<b>");
+
+        let sql = "SELECT id FROM messages WHERE message_id_header = '<d>'";
+        let id: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        queries::archive_messages(&mut conn, &[id]).unwrap();
+        assert_eq!(thread(&conn, folder_by_path(&conn, "Archive"), "<d>"), "ref:<c>");
+        assert_eq!(thread(&conn, inbox, "<a>"), "ref:<a>");
+    }
+
+    #[test]
+    fn answers_to_spam_do_not_move_conversations() {
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Archive", "archive")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
+        let mut insert = |folder, m| {
+            insert_messages(&mut conn, account_id, folder, &[m]).unwrap();
+        };
+        insert(inbox, message(1, "<a>", &[], None));
+        insert(junk, message(1, "<c>", &["<a>"], Some("<b>")));
+        // Answers to <c>: one names <a> as well, one doesn't. The third answers an answer.
+        insert(inbox, message(2, "<d>", &["<a>", "<c>"], Some("<c>")));
+        insert(inbox, message(3, "<e>", &["<c>"], Some("<c>")));
+        insert(inbox, message(4, "<f>", &["<a>", "<c>", "<d>"], Some("<d>")));
+        insert(inbox, message(5, "<b>", &[], None));
+        // Another conversation, and an answer to <c> that claims an ID from it.
+        insert(inbox, message(7, "<x>", &[], None));
+        insert(inbox, message(8, "<y>", &["<x>"], Some("<x>")));
+        insert(inbox, message(9, "<z>", &["<x>", "<y>"], Some("<y>")));
+        insert(inbox, message(10, "<y>", &["<a>", "<c>"], Some("<c>")));
+        // Names nothing, but its answer does.
+        insert(junk, message(2, "<g>", &[], None));
+        insert(inbox, message(6, "<h>", &["<a>", "<g>"], Some("<g>")));
+        let thread = |conn: &Connection, id: &str| -> String {
+            let sql = "SELECT thread_id FROM messages WHERE message_id_header = ?1";
+            conn.query_row(sql, [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(thread(&conn, "<b>"), "ref:<b>");
+        assert_eq!(thread(&conn, "<e>"), "ref:<c>");
+
+        for id in ["<c>", "<g>"] {
+            let sql = "SELECT id FROM messages WHERE message_id_header = ?1";
+            let id: i64 = conn.query_row(sql, [id], |r| r.get(0)).unwrap();
+            queries::archive_messages(&mut conn, &[id]).unwrap();
+        }
+        for id in ["<b>", "<c>", "<d>", "<e>", "<f>"] {
+            assert_eq!(thread(&conn, id), "ref:<b>", "{id}");
+        }
+        for id in ["<a>", "<g>", "<h>"] {
+            assert_eq!(thread(&conn, id), "ref:<a>", "{id}");
+        }
+        assert_eq!(thread(&conn, "<x>"), "ref:<x>");
+        assert_eq!(thread(&conn, "<z>"), "ref:<x>");
+    }
+
+    #[test]
+    fn junk_shows_up_only_in_its_own_folder() {
+        use crate::db::queries::{hydrate_search_results, LiveSearchFilters};
+        let (_dir, db, account_id, _) = setup();
+        let mut conn = db.conn().unwrap();
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Sent", "sent")];
+        reconcile_folders(&mut conn, account_id, &plans).unwrap();
+        let folder = |path| folder_by_path(&conn, path);
+        let (inbox, junk, sent) = (folder("INBOX"), folder("Junk"), folder("Sent"));
+        let from = |uid, addr: &str| {
+            let mut m = message(uid, &format!("<{addr}{uid}>"), &["<a>"], Some("<a>"));
+            m.parsed.from_addr = addr.to_string();
+            m
+        };
+        let mut reply = from(1, "me@example.com");
+        reply.parsed.to_addrs = "Sam <Sam@example.com>".to_string();
+        insert_messages(&mut conn, account_id, sent, &[reply]).unwrap();
+        let mail = [from(1, "sam@example.com"), from(2, "sam@examp1e.com"), from(3, "sam@examp1e.com")];
+        insert_messages(&mut conn, account_id, inbox, &mail).unwrap();
+        insert_messages(&mut conn, account_id, junk, &[from(1, "sam@junk.example")]).unwrap();
+
+        let suggested = queries::autocomplete_addresses(&conn, "sam", 8).unwrap();
+        let emails: Vec<_> = suggested.iter().map(|s| s.email.as_str()).collect();
+        assert_eq!(emails, ["sam@example.com", "sam@examp1e.com"]);
+
+        let id = |folder: i64| -> i64 {
+            let sql = "SELECT id FROM messages WHERE folder_id = ?1 LIMIT 1";
+            conn.query_row(sql, [folder], |r| r.get(0)).unwrap()
+        };
+        let shown = |opened| {
+            queries::get_thread_messages(&conn, account_id, "ref:<a>", opened).unwrap().len()
+        };
+        assert_eq!(shown(id(inbox)), 4);
+        assert_eq!(shown(id(junk)), 5);
+
+        let all: Vec<(i64, Option<String>)> = (1..=10).map(|id| (id, None)).collect();
+        for threaded in [false, true] {
+            for hits in [None, Some(all.as_slice())] {
+                let count = |folder_id| {
+                    let filters = LiveSearchFilters { folder_id, ..Default::default() };
+                    let page = hydrate_search_results(&conn, hits, &filters, &[], threaded, 50).unwrap();
+                    page.items.iter().map(|m| m.thread_count).sum::<i64>()
+                };
+                assert_eq!(count(None), 4);
+                assert_eq!(count(Some(junk)), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn long_conversations_are_shown_in_part() {
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        let many: Vec<_> = (1..=150)
+            .map(|uid| {
+                let mut m = message(uid, &format!("<{uid}>"), &["<a>"], None);
+                m.parsed.date = i64::from(uid);
+                m
+            })
+            .collect();
+        insert_messages(&mut conn, account_id, folder_id, &many).unwrap();
+        let first: i64 = conn.query_row("SELECT MIN(id) FROM messages", [], |r| r.get(0)).unwrap();
+        let shown = queries::get_thread_messages(&conn, account_id, "ref:<a>", first).unwrap();
+        assert_eq!(shown.len(), 100);
+        assert_eq!((shown[0].date, shown[1].date, shown[99].date), (1, 52, 150));
+    }
+
+    #[test]
+    fn text_of_removed_accounts_leaves_the_disk() {
+        use crate::search::indexer::{drain_all_pending, drop_deleted_text, purge_deleted};
+        let (dir, db, account_id, folder_id) = setup();
+        let search = crate::search::SearchEngine::open(&dir.path().join("index")).unwrap();
+        let on_disk = |word: &str| {
+            let files = [dir.path().to_path_buf(), dir.path().join("index")]
+                .into_iter()
+                .flat_map(|d| std::fs::read_dir(d).unwrap())
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.is_file());
+            files.fold(0, |found, path| {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                found + usize::from(bytes.windows(word.len()).any(|w| w == word.as_bytes()))
+            })
+        };
+        let secret = |uid, word: &str| {
+            let mut m = message(uid, &format!("<{uid}>"), &[], None);
+            m.parsed.body_text = format!("{word} {}", "text ".repeat(2000));
+            m
+        };
+        let mail = [secret(1, "xylophone"), secret(2, "marzipan")];
+        insert_messages(&mut db.conn().unwrap(), account_id, folder_id, &mail).unwrap();
+        drain_all_pending(&db, &search).unwrap();
+        assert!(on_disk("xylophone") > 1 && on_disk("marzipan") > 1);
+
+        delete_uids(&mut db.conn().unwrap(), folder_id, &[1]).unwrap();
+        purge_deleted(&db, &search).unwrap();
+        db.clear_log().unwrap();
+        assert_eq!(on_disk("xylophone"), 0);
+        assert!(on_disk("marzipan") > 1);
+
+        crate::db::accounts::delete_account(&db.conn().unwrap(), account_id).unwrap();
+        purge_deleted(&db, &search).unwrap();
+        drop_deleted_text(&search, true).unwrap();
+        {
+            // Something that is still being read keeps the log in use.
+            let reader = db.conn().unwrap();
+            let tx = reader.unchecked_transaction().unwrap();
+            tx.query_row("SELECT COUNT(*) FROM messages", [], |_| Ok(())).unwrap();
+            assert!(db.clear_log().is_err());
+            assert!(db.is_log_unclean());
+        }
+        // One attempt at a time, or an earlier success could hide a later failure.
+        let earlier = db.is_log_unclean.lock().unwrap();
+        let later = std::thread::spawn({
+            let db = db.clone();
+            move || db.clear_log()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!later.is_finished());
+        drop(earlier);
+        later.join().unwrap().unwrap();
+        db.clear_log().unwrap();
+        assert!(!db.is_log_unclean());
+        assert_eq!(on_disk("marzipan"), 0);
+        assert_eq!(search.reader.searcher().num_docs(), 0);
+    }
+
+    #[test]
+    fn discarded_uploads_are_deleted_even_if_they_cannot_be_edited() {
+        use crate::db::draft_sync;
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO discarded_uploads (account_id, message_id_header) VALUES (?1, '<a@b.c>')",
+            [account_id],
+        )
+        .unwrap();
+        // More nested messages than are read.
+        let nested = "Content-Type: message/rfc822\r\n\r\n".repeat(1000);
+        let raw = format!("Message-ID: <a@b.c>\r\nX-Acutis-Upload: <a@b.c>\r\n{nested}");
+        assert!(crate::sync::mime::parse_draft(raw.as_bytes(), None).is_err());
+        let id = crate::sync::mime::find_upload_id(raw.as_bytes());
+        assert_eq!(id.as_deref(), Some("<a@b.c>"));
+        for uid in [1, 2] {
+            // The second is only a copy of it.
+            draft_sync::mark_unusable(&mut conn, account_id, folder_id, uid, id.as_deref()).unwrap();
+        }
+        let expunged: Vec<u32> = conn
+            .prepare("SELECT imap_uid FROM pending_expunges")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(expunged, [1]);
+        assert!(draft_sync::unusable_uids(&conn, folder_id).unwrap().into_iter().eq([2]));
     }
 
     #[test]

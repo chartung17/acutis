@@ -47,6 +47,15 @@ interface MessageReaderProps {
   refreshKey?: number;
 }
 
+/** Links listed at once: mail can contain any number of them. */
+const LINKS_SHOWN = 100;
+/** The most messages the backend returns of one conversation. */
+const THREAD_LIMIT = 100;
+
+function shorten(url: string): string {
+  return url.length > 1000 ? `${url.slice(0, 1000)}…` : url;
+}
+
 function EmailBodyFrame({
   msg,
   effectiveTheme,
@@ -58,6 +67,7 @@ function EmailBodyFrame({
   const [pendingSpoofedLink, setPendingSpoofedLink] =
     useState<ExtractedLink | null>(null);
   const [hoveredHref, setHoveredHref] = useState<string | null>(null);
+  const [linkLimit, setLinkLimit] = useState(LINKS_SHOWN);
   const [linkError, setLinkError] = useState<string | null>(null);
 
   const sanitized = useMemo(() => {
@@ -94,6 +104,10 @@ function EmailBodyFrame({
   }
 
   const spoofedLinks = sanitized.links.filter((l) => l.isSpoofed);
+  const shownLinks = [
+    ...spoofedLinks,
+    ...sanitized.links.filter((l) => !l.isSpoofed),
+  ].slice(0, linkLimit);
 
   return (
     <div className="flex flex-col gap-2">
@@ -156,12 +170,12 @@ function EmailBodyFrame({
             </span>
             {hoveredHref && (
               <span className="max-w-[60%] truncate font-mono text-[10px] text-slate-600 dark:text-slate-300">
-                {hoveredHref}
+                {shorten(hoveredHref)}
               </span>
             )}
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {sanitized.links.map((link) => {
+            {shownLinks.map((link) => {
               const showLabel =
                 Boolean(link.text) &&
                 link.text !== link.host &&
@@ -170,7 +184,7 @@ function EmailBodyFrame({
                 <button
                   key={link.href}
                   type="button"
-                  title={`Open in system browser: ${link.href}`}
+                  title={`Open in system browser: ${shorten(link.href)}`}
                   onMouseEnter={() => setHoveredHref(link.href)}
                   onMouseLeave={() => setHoveredHref(null)}
                   onClick={() => handleOpenLink(link)}
@@ -191,11 +205,22 @@ function EmailBodyFrame({
                       <span className="shrink-0 opacity-65">({link.host})</span>
                     </>
                   ) : (
-                    <span className="truncate">{link.host || link.href}</span>
+                    <span className="truncate">
+                      {link.host || shorten(link.href)}
+                    </span>
                   )}
                 </button>
               );
             })}
+            {shownLinks.length < sanitized.links.length && (
+              <button
+                type="button"
+                onClick={() => setLinkLimit((n) => n + LINKS_SHOWN)}
+                className="px-2 py-0.5 text-[11px] text-blue-700 hover:underline dark:text-blue-300"
+              >
+                Show more links
+              </button>
+            )}
           </div>
 
           {pendingSpoofedLink && (
@@ -203,7 +228,9 @@ function EmailBodyFrame({
               <span>
                 Link text claims{" "}
                 <strong>{pendingSpoofedLink.claimedHost}</strong>, but points to{" "}
-                <strong className="font-mono">{pendingSpoofedLink.href}</strong>
+                <strong className="font-mono break-all">
+                  {shorten(pendingSpoofedLink.href)}
+                </strong>
                 . Open anyway?
               </span>
               <div className="flex items-center gap-1.5">
@@ -262,6 +289,8 @@ export function MessageReader({
 
   const [completingIds, setCompletingIds] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<{
+    /** The message whose download this is about. */
+    downloadId?: number;
     text: string;
     isError: boolean;
   } | null>(null);
@@ -297,7 +326,9 @@ export function MessageReader({
   refreshKeyRef.current = refreshKey;
   // The refresh that the messages on screen already include.
   const shownKeyRef = useRef(refreshKey);
-  const completeRef = useRef<(loaded: MessageDetail[]) => void>(() => {});
+  const completeOpenedRef = useRef<(loaded: MessageDetail[]) => void>(() => {});
+  /** Downloads the rest of a message, also if that failed before. */
+  const completeRef = useRef<(id: number) => void>(() => {});
 
   useEffect(() => {
     let cancelled = false;
@@ -308,45 +339,52 @@ export function MessageReader({
     setNotice(null);
     setCompletingIds(new Set());
 
-    // Large messages are synced from their first part; fetch the rest when one is opened.
-    const completePartial = (loaded: MessageDetail[]) => {
-      const partial = loaded.filter(
-        (m) => m.isPartial && !requestedRef.current.has(m.id)
-      );
-      if (partial.length === 0) return;
-      setCompletingIds((prev) => new Set([...prev, ...partial.map((m) => m.id)]));
-      for (const msg of partial) {
-        requestedRef.current.add(msg.id);
-        api
-          .loadFullMessage(msg.id)
-          .then((full) => {
-            if (cancelled) return;
-            setMessages((prev) =>
-              prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
-            );
-          })
-          .catch((err) => {
-            if (cancelled) return;
-            setNotice({
-              text: `Couldn't download the rest of this message: ${String(err)}`,
-              isError: true,
-            });
-          })
-          .finally(() => {
-            if (cancelled) return;
-            setCompletingIds((prev) => {
-              const next = new Set(prev);
-              next.delete(msg.id);
-              return next;
-            });
+    const complete = (id: number) => {
+      if (requestedRef.current.has(id)) return;
+      requestedRef.current.add(id);
+      setCompletingIds((prev) => new Set([...prev, id]));
+      api
+        .loadFullMessage(id)
+        .then((full) => {
+          if (cancelled) return;
+          setNotice((prev) => (prev?.downloadId === id ? null : prev));
+          setMessages((prev) =>
+            prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
+          );
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setNotice({
+            downloadId: id,
+            text: `Couldn't download the rest of this message: ${String(err)}`,
+            isError: true,
           });
-      }
+        })
+        .finally(() => {
+          if (cancelled) return;
+          setCompletingIds((prev) => {
+            const next = new Set(prev);
+            next.delete(id);
+            return next;
+          });
+        });
+    };
+    completeRef.current = (id) => {
+      requestedRef.current.delete(id);
+      complete(id);
     };
 
-    completeRef.current = completePartial;
+    // Large messages are synced from their first part. Get the rest of the one that was opened;
+    // others in the conversation, which anyone can add to, only when asked.
+    const completeOpened = (loaded: MessageDetail[]) => {
+      if (loaded.some((m) => m.id === messageId && m.isPartial)) {
+        complete(messageId);
+      }
+    };
+    completeOpenedRef.current = completeOpened;
 
     const load = threaded
-      ? api.getThreadMessages(accountId, threadId)
+      ? api.getThreadMessages(accountId, threadId, messageId)
       : api.getMessageDetail(messageId).then((m) => [m]);
 
     load
@@ -354,7 +392,7 @@ export function MessageReader({
         if (!cancelled) {
           setMessages(res);
           setLoading(false);
-          completePartial(res);
+          completeOpened(res);
         }
       })
       .catch((err) => {
@@ -376,7 +414,7 @@ export function MessageReader({
     let cancelled = false;
     const flagChanges = flagChangesRef.current;
     const load = threaded
-      ? api.getThreadMessages(accountId, threadId)
+      ? api.getThreadMessages(accountId, threadId, messageId)
       : api.getMessageDetail(messageId).then((m) => [m]);
     load
       .then((latest) => {
@@ -394,7 +432,7 @@ export function MessageReader({
             return flagsSaved ? next : withContentOf(current, next);
           })
         );
-        completeRef.current(latest);
+        completeOpenedRef.current(latest);
       })
       .catch(() => undefined);
     return () => {
@@ -577,6 +615,12 @@ export function MessageReader({
           </div>
         )}
 
+        {messages.length >= THREAD_LIMIT && (
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Only the newest messages of this long conversation are shown.
+          </p>
+        )}
+
         {messages.map((msg) => (
           <article
             key={msg.id}
@@ -602,10 +646,23 @@ export function MessageReader({
               </div>
             </header>
 
-            {completingIds.has(msg.id) && (
+            {completingIds.has(msg.id) ? (
               <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
                 Downloading the rest of this large message...
               </p>
+            ) : (
+              msg.isPartial && (
+                <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  Only the beginning of this large message was downloaded.{" "}
+                  <button
+                    type="button"
+                    onClick={() => completeRef.current(msg.id)}
+                    className="text-blue-600 hover:underline dark:text-blue-400"
+                  >
+                    Download the rest
+                  </button>
+                </p>
+              )
             )}
             <EmailBodyFrame msg={msg} effectiveTheme={effectiveTheme} />
 

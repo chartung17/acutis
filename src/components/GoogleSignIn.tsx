@@ -5,6 +5,8 @@ import { ErrorNote, primaryButtonClass } from "./Dialog";
 interface GoogleSignInProps {
   /** The account to sign in again, or null to add one. */
   accountId: number | null;
+  /** The address to sign in with. */
+  email: string;
   displayName: string;
   disabled: boolean;
   onSignedIn: (accountId: number) => void;
@@ -29,6 +31,7 @@ export function useGoogleAvailable(): boolean {
 /** Signs in through the system browser. Unmounting cancels a sign-in that is still waiting. */
 export function GoogleSignIn({
   accountId,
+  email,
   displayName,
   disabled,
   onSignedIn,
@@ -51,7 +54,7 @@ export function GoogleSignIn({
     setWaiting(true);
     setError(null);
     try {
-      const id = await api.signInWithGoogle(accountId, displayName);
+      const id = await api.signInWithGoogle(accountId, email, displayName);
       waitingRef.current = false;
       // Too late to cancel. The dialog open now, if any, isn't the one that asked.
       if (mountedRef.current) onSignedIn(id);

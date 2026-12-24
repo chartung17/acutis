@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use tantivy::{doc, Term};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::db::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::search::SearchEngine;
 
 const INDEX_BATCH_SIZE: usize = 2000;
@@ -57,7 +57,46 @@ pub fn purge_deleted(db: &Database, search: &SearchEngine) -> AppResult<usize> {
         }
     }
     tx.commit()?;
+    drop(conn);
+    drop_deleted_text(search, false)?;
     Ok(ids.len())
+}
+
+/// Rewrites parts of the index that still contain the text of deleted messages: Tantivy only marks
+/// those as deleted. Unless `all`, large parts with few of them wait until the next start, as
+/// rewriting them for each deleted message would be slow. If this fails, call it again with `all`.
+pub fn drop_deleted_text(search: &SearchEngine, all: bool) -> AppResult<()> {
+    let mut writer = search
+        .writer
+        .lock()
+        .expect("Tantivy IndexWriter mutex poisoned");
+    let mut is_changed = false;
+    let mut failure = None;
+    for segment in search.index.searchable_segment_metas()? {
+        let deleted = segment.num_deleted_docs();
+        let is_worth_it = segment.max_doc() <= 5_000 || deleted >= segment.max_doc() / 20;
+        if deleted == 0 || !(all || is_worth_it) {
+            continue;
+        }
+        // Also fails while Tantivy is merging this one itself.
+        match writer.merge(&[segment.id()]).wait() {
+            Ok(_) => is_changed = true,
+            Err(e) => failure = Some(e),
+        }
+    }
+    if is_changed {
+        crate::security::restrict_dir_files_permissions(&search.index_dir)?;
+    }
+    // With `all`, an earlier attempt can have left files behind.
+    if is_changed || all {
+        // Closes the old files, so that they can be deleted.
+        search.reader.reload()?;
+        let left = writer.garbage_collect_files().wait()?.failed_to_delete_files;
+        if !left.is_empty() {
+            return Err(AppError::App(format!("{} old index files are still in use", left.len())));
+        }
+    }
+    failure.map_or(Ok(()), |e| Err(e.into()))
 }
 
 /// Indexes up to `batch_size` rows where `needs_index = 1` into Tantivy, commits,
@@ -165,15 +204,35 @@ pub fn drain_all_pending(db: &Database, search: &SearchEngine) -> AppResult<usiz
 /// Spawns the background Tokio worker that continuously indexes `needs_index = 1` rows.
 pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
     tauri::async_runtime::spawn(async move {
+        // Deleted text may be left from before the start, or after a failure.
+        let mut has_leftovers = true;
+        let mut is_retry = false;
         loop {
+            let all = has_leftovers;
             let db_clone = db.clone();
             let search_clone = search.clone();
 
             let res = tauri::async_runtime::spawn_blocking(move || {
-                purge_deleted(&db_clone, &search_clone)?;
-                index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE)
+                let mut cleaned = purge_deleted(&db_clone, &search_clone).map(|_| ());
+                if all && cleaned.is_ok() {
+                    cleaned = drop_deleted_text(&search_clone, true);
+                }
+                if db_clone.is_log_unclean() {
+                    cleaned = cleaned.and(db_clone.clear_log());
+                }
+                if let (Err(err), false) = (&cleaned, is_retry) {
+                    warn!(%err, "could not remove all deleted mail; will retry");
+                }
+                // New mail doesn't have to wait for that.
+                let indexed = index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE);
+                (cleaned.is_err(), indexed)
             })
-            .await;
+            .await
+            .map(|(failed, indexed)| {
+                has_leftovers = failed;
+                is_retry = failed;
+                indexed
+            });
 
             match res {
                 Ok(Ok(indexed)) if indexed > 0 => {

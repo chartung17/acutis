@@ -970,14 +970,34 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
         .sign_in_with_google(
             Some(env.account_id),
             String::new(),
+            String::new(),
             servers.clone(),
             approving_browser,
         )
         .await;
     let error = result.unwrap_err().to_string();
     assert!(error.contains("different Google account"), "{error}");
+    // Nor can one be added under another address than the one that was entered.
+    let result = m
+        .manager
+        .sign_in_with_google(
+            None,
+            "new@example.com".to_string(),
+            String::new(),
+            servers.clone(),
+            approving_browser,
+        )
+        .await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("different Google account (other@example.com)"), "{error}");
 
-    let waiting = m.manager.sign_in_with_google(None, String::new(), servers.clone(), |_| Ok(()));
+    let waiting = m.manager.sign_in_with_google(
+        None,
+        "new@example.com".to_string(),
+        String::new(),
+        servers.clone(),
+        |_| Ok(()),
+    );
     let cancel = async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         m.manager.cancel_google_sign_in();
@@ -988,6 +1008,7 @@ async fn signing_in_with_the_wrong_account_or_cancelling_changes_nothing() {
     // Cancelled while still looking up the account.
     let waiting = m.manager.sign_in_with_google(
         Some(env.account_id),
+        String::new(),
         String::new(),
         servers.clone(),
         |_| Ok(()),
@@ -1018,6 +1039,7 @@ async fn a_sign_in_overtaken_by_cancelling_or_removal_saves_nothing() {
     let sign_in = || {
         m.manager.sign_in_with_google(
             Some(env.account_id),
+            String::new(),
             String::new(),
             servers.clone(),
             approving_browser,
@@ -1159,7 +1181,7 @@ async fn google_sign_in_adds_or_converts_an_account_and_can_send() {
         let mut other = servers.clone();
         (other.imap_host, other.smtp_host) = (imap.to_string(), smtp.to_string());
         let browser = |_: &str| panic!("opened the browser");
-        let sign_in = m.manager.sign_in_with_google(Some(env.account_id), String::new(), other, browser);
+        let sign_in = m.manager.sign_in_with_google(Some(env.account_id), String::new(), String::new(), other, browser);
         let error = sign_in.await.unwrap_err().to_string();
         assert!(error.contains("different mail server"), "{error}");
     }

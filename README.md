@@ -57,13 +57,15 @@ Once, before the first release:
    ```
 
    Run this outside the repository so that the key can't be committed.
-2. Add these repository secrets (Settings → Secrets and variables → Actions):
-   - `TAURI_SIGNING_PRIVATE_KEY`: the contents of `acutis-updater.key`
-   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: its password
+2. Create an environment named `release` (Settings → Environments → New environment). It keeps the key away from every workflow run except the approved signing of a release:
+   - Under **Deployment protection rules**, add yourself as a required reviewer.
+   - Under **Deployment branches and tags**, choose **Selected branches and tags** and add a rule for the tags `v*`.
+   - Under **Environment secrets**, add `TAURI_SIGNING_PRIVATE_KEY`, the contents of `acutis-updater.key`, and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, its password. Don't add these as repository secrets, which every workflow could use.
+3. Add these repository secrets (Settings → Secrets and variables → Actions). They end up in the app, where anyone can read them:
    - `ACUTIS_UPDATER_PUBKEY`: the contents of `acutis-updater.key.pub`
    - `ACUTIS_GOOGLE_CLIENT_ID` and `ACUTIS_GOOGLE_CLIENT_SECRET`: optional, for Google sign-in
 
-For each release, set the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, merge that to `main`, and push a matching tag such as `v0.2.0`. When the workflow has finished, publish the draft on the Releases page. Builds without `ACUTIS_UPDATER_PUBKEY`, such as development builds, never look for updates.
+For each release, set the version in `package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, merge that to `main`, and push a matching tag such as `v0.2.0`. Approve the workflow's last job when it asks, which signs the updates and creates the draft. Then publish the draft on the Releases page. Builds without `ACUTIS_UPDATER_PUBKEY`, such as development builds, never look for updates.
 
 ### Run Tests & Checks
 
