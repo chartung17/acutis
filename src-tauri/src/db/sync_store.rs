@@ -1401,7 +1401,16 @@ pub(crate) mod tests {
         crate::db::accounts::delete_account(&db.conn().unwrap(), account_id).unwrap();
         purge_deleted(&db, &search).unwrap();
         drop_deleted_text(&search, true).unwrap();
+        {
+            // Something that is still being read keeps the log in use.
+            let reader = db.conn().unwrap();
+            let tx = reader.unchecked_transaction().unwrap();
+            tx.query_row("SELECT COUNT(*) FROM messages", [], |_| Ok(())).unwrap();
+            assert!(db.clear_log().is_err());
+            assert!(db.is_log_unclean());
+        }
         db.clear_log().unwrap();
+        assert!(!db.is_log_unclean());
         assert_eq!(on_disk("marzipan"), 0);
         assert_eq!(search.reader.searcher().num_docs(), 0);
     }

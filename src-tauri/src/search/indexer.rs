@@ -217,8 +217,11 @@ pub fn spawn_indexer_worker(db: Database, search: SearchEngine) {
                 if all && cleaned.is_ok() {
                     cleaned = drop_deleted_text(&search_clone, true);
                 }
+                if db_clone.is_log_unclean() {
+                    cleaned = cleaned.and(db_clone.clear_log());
+                }
                 if let (Err(err), false) = (&cleaned, is_retry) {
-                    warn!(%err, "could not remove deleted mail from the index; will retry");
+                    warn!(%err, "could not remove all deleted mail; will retry");
                 }
                 // New mail doesn't have to wait for that.
                 let indexed = index_pending_batch(&db_clone, &search_clone, INDEX_BATCH_SIZE);

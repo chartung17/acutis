@@ -562,7 +562,7 @@ impl SyncManager {
             }
             drop((conn, _guard));
             if let Err(e) = inner.db.clear_log() {
-                tracing::warn!(error = %e, "could not clear the database's log");
+                tracing::warn!(error = %e, "could not clear the database's log; will retry");
             }
             inner.search.notify_indexer();
             Ok(())
