@@ -17,7 +17,7 @@ const MAX_SEARCH: u64 = 4_000_000_000;
 /// with the square of their length.
 const MAX_PARAMETER_WORK: u64 = 1 << 38;
 /// How much is read of mail that is too complex: enough for its headers.
-const HEADERS_ONLY: usize = 64 * 1024;
+pub const HEADERS_ONLY: usize = 64 * 1024;
 
 const TYPE: &[u8] = b"message";
 /// Length of what replaces the start of that type, see `Prepared::marker`.
@@ -342,6 +342,15 @@ mod tests {
         );
         assert_eq!(attached_files(raw.as_bytes()).unwrap()[0].data, quoted.as_bytes());
         assert_eq!(attachment_bytes(raw.as_bytes(), 0).unwrap(), quoted.as_bytes());
+
+        let raw = format!(
+            "{TOP}Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhi\r\n--b\r\n\
+             Content-Type: application/octet-stream; name=\"Message 1.txt\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\naGk=\r\n--b--\r\n"
+        );
+        let file = &attached_files(raw.as_bytes()).unwrap()[0];
+        assert_eq!((file.filename.as_str(), &file.data[..]), ("Message 1.txt", &b"hi"[..]));
+        assert_eq!(parse_message(raw.as_bytes(), None).attachments[0].filename, "Message 1.txt");
     }
 
     #[test]

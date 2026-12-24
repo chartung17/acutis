@@ -923,6 +923,12 @@ pub fn leave_spam(tx: &Transaction<'_>, id: i64) -> AppResult<()> {
             SELECT m.id, m.message_id_header FROM answers a
             JOIN messages m ON m.account_id = ?1 AND m.in_reply_to = a.message_id_header
             WHERE m.folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')
+              -- Otherwise it may answer the other message with that ID.
+              AND NOT EXISTS (
+                SELECT 1 FROM messages o
+                WHERE o.account_id = ?1 AND o.message_id_header = a.message_id_header
+                  AND o.id <> a.id
+                  AND o.folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam'))
          )
          UPDATE messages SET thread_id = ?4
          WHERE account_id = ?1 AND thread_id NOT LIKE 'gm-%'
@@ -1276,6 +1282,11 @@ pub(crate) mod tests {
         insert(inbox, message(3, "<e>", &["<c>"], Some("<c>")));
         insert(inbox, message(4, "<f>", &["<a>", "<c>", "<d>"], Some("<d>")));
         insert(inbox, message(5, "<b>", &[], None));
+        // Another conversation, and an answer to <c> that claims an ID from it.
+        insert(inbox, message(7, "<x>", &[], None));
+        insert(inbox, message(8, "<y>", &["<x>"], Some("<x>")));
+        insert(inbox, message(9, "<z>", &["<x>", "<y>"], Some("<y>")));
+        insert(inbox, message(10, "<y>", &["<a>", "<c>"], Some("<c>")));
         // Names nothing, but its answer does.
         insert(junk, message(2, "<g>", &[], None));
         insert(inbox, message(6, "<h>", &["<a>", "<g>"], Some("<g>")));
@@ -1297,6 +1308,8 @@ pub(crate) mod tests {
         for id in ["<a>", "<g>", "<h>"] {
             assert_eq!(thread(&conn, id), "ref:<a>", "{id}");
         }
+        assert_eq!(thread(&conn, "<x>"), "ref:<x>");
+        assert_eq!(thread(&conn, "<z>"), "ref:<x>");
     }
 
     #[test]
@@ -1409,10 +1422,51 @@ pub(crate) mod tests {
             assert!(db.clear_log().is_err());
             assert!(db.is_log_unclean());
         }
+        // One attempt at a time, or an earlier success could hide a later failure.
+        let earlier = db.is_log_unclean.lock().unwrap();
+        let later = std::thread::spawn({
+            let db = db.clone();
+            move || db.clear_log()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!later.is_finished());
+        drop(earlier);
+        later.join().unwrap().unwrap();
         db.clear_log().unwrap();
         assert!(!db.is_log_unclean());
         assert_eq!(on_disk("marzipan"), 0);
         assert_eq!(search.reader.searcher().num_docs(), 0);
+    }
+
+    #[test]
+    fn discarded_uploads_are_deleted_even_if_they_cannot_be_edited() {
+        use crate::db::draft_sync;
+        let (_dir, db, account_id, folder_id) = setup();
+        let mut conn = db.conn().unwrap();
+        conn.execute(
+            "INSERT INTO discarded_uploads (account_id, message_id_header) VALUES (?1, '<a@b.c>')",
+            [account_id],
+        )
+        .unwrap();
+        // More nested messages than are read.
+        let nested = "Content-Type: message/rfc822\r\n\r\n".repeat(1000);
+        let raw = format!("Message-ID: <a@b.c>\r\nX-Acutis-Upload: <a@b.c>\r\n{nested}");
+        assert!(crate::sync::mime::parse_draft(raw.as_bytes(), None).is_err());
+        let id = crate::sync::mime::find_upload_id(raw.as_bytes());
+        assert_eq!(id.as_deref(), Some("<a@b.c>"));
+        for uid in [1, 2] {
+            // The second is only a copy of it.
+            draft_sync::mark_unusable(&mut conn, account_id, folder_id, uid, id.as_deref()).unwrap();
+        }
+        let expunged: Vec<u32> = conn
+            .prepare("SELECT imap_uid FROM pending_expunges")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(expunged, [1]);
+        assert!(draft_sync::unusable_uids(&conn, folder_id).unwrap().into_iter().eq([2]));
     }
 
     #[test]

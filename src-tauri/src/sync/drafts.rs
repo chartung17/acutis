@@ -146,6 +146,7 @@ pub async fn pull(
             let db = db.clone();
             let added = blocking(move || {
                 let mut conn = db.conn()?;
+                let upload_id = body.as_ref().and_then(|(body, _)| mime::find_upload_id(body));
                 let imported = match body {
                     Some((body, date)) => mime::parse_draft(&body, date).and_then(|parsed| {
                         draft_sync::import(&mut conn, account_id, folder_id, uid, &parsed)
@@ -155,7 +156,8 @@ pub async fn pull(
                 match imported {
                     Err(AppError::InvalidInput(e)) => {
                         tracing::warn!(uid, error = %e, "a draft can't be edited here");
-                        draft_sync::mark_unusable(&conn, folder_id, uid)?;
+                        let upload_id = upload_id.as_deref();
+                        draft_sync::mark_unusable(&mut conn, account_id, folder_id, uid, upload_id)?;
                         Ok(false)
                     }
                     other => other,

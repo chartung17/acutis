@@ -374,6 +374,29 @@ pub fn remove_gone(
     Ok(settled)
 }
 
+/// Handles an upload from here that was found on the server. Returns `false` if it is no longer
+/// known. Call in a transaction.
+fn settle_upload(
+    conn: &Connection,
+    account_id: i64,
+    folder_id: i64,
+    uid: u32,
+    message_id: &str,
+) -> AppResult<bool> {
+    let uploaded: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM drafts WHERE account_id = ?1 AND upload_message_id = ?2",
+            params![account_id, message_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = uploaded {
+        replace_copy(conn, id, folder_id, Some(uid))?;
+        return Ok(true);
+    }
+    discard_found(conn, account_id, message_id, folder_id, uid)
+}
+
 /// Stores a draft found on the server, unless it is an upload from here. Returns whether a draft
 /// was added.
 pub fn import(
@@ -385,19 +408,7 @@ pub fn import(
 ) -> AppResult<bool> {
     let tx = immediate(conn)?;
     if let Some(message_id) = &parsed.upload_id {
-        let uploaded: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM drafts WHERE account_id = ?1 AND upload_message_id = ?2",
-                params![account_id, message_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(id) = uploaded {
-            replace_copy(&tx, id, folder_id, Some(uid))?;
-            tx.commit()?;
-            return Ok(false);
-        }
-        if discard_found(&tx, account_id, message_id, folder_id, uid)? {
+        if settle_upload(&tx, account_id, folder_id, uid, message_id)? {
             tx.commit()?;
             return Ok(false);
         }
@@ -469,12 +480,27 @@ pub fn gmail_trash(conn: &Connection, account_id: i64) -> AppResult<Option<Folde
 }
 
 /// Remembers that a draft on the server can't be edited here. Its UID always means the same
-/// content, so it doesn't have to be looked at again.
-pub fn mark_unusable(conn: &Connection, folder_id: i64, uid: u32) -> AppResult<()> {
-    conn.execute(
-        "INSERT OR IGNORE INTO unusable_drafts (folder_id, imap_uid) VALUES (?1, ?2)",
-        params![folder_id, uid],
-    )?;
+/// content, so it doesn't have to be looked at again. If it is an upload from here, it's handled
+/// as such, or it would stay on the server after the draft was discarded.
+pub fn mark_unusable(
+    conn: &mut Connection,
+    account_id: i64,
+    folder_id: i64,
+    uid: u32,
+    upload_id: Option<&str>,
+) -> AppResult<()> {
+    let tx = immediate(conn)?;
+    let is_settled = match upload_id {
+        Some(message_id) => settle_upload(&tx, account_id, folder_id, uid, message_id)?,
+        None => false,
+    };
+    if !is_settled {
+        tx.execute(
+            "INSERT OR IGNORE INTO unusable_drafts (folder_id, imap_uid) VALUES (?1, ?2)",
+            params![folder_id, uid],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

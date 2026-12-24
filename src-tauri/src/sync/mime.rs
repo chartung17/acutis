@@ -7,7 +7,7 @@ use mail_parser::{
 };
 
 use super::compose::{render_html, UPLOAD_HEADER};
-use super::mime_guard::{prepare, Prepared};
+use super::mime_guard::{prepare, Prepared, HEADERS_ONLY};
 use crate::db::draft_files::DraftFile;
 use crate::error::{AppError, AppResult};
 
@@ -180,6 +180,11 @@ fn upload_id(msg: &Message<'_>) -> Option<String> {
     let id = msg.message_id().and_then(normalize_id)?;
     let marker = msg.header_raw(UPLOAD_HEADER)?;
     (marker.trim() == id).then_some(id)
+}
+
+/// Recognizes an upload from here, even if the draft is too complex to be edited.
+pub fn find_upload_id(raw: &[u8]) -> Option<String> {
+    upload_id(&mail_parser::MessageParser::default().parse_headers(&raw[..raw.len().min(HEADERS_ONLY)])?)
 }
 
 /// Whether these are the headers of the upload with this Message-ID.
@@ -377,7 +382,8 @@ fn attachments(mail: &Prepared<'_>, msg: &Message<'_>) -> Vec<ParsedAttachment> 
                 })
                 .map(|name| mail.restore_text(name).to_lowercase())
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let filename = part.attachment_name().map(clean).unwrap_or_else(|| {
+            let filename = part.attachment_name().map(|name| clean(&mail.restore_text(name.to_string())));
+            let filename = filename.unwrap_or_else(|| {
                 if content_type == "message/rfc822" {
                     "forwarded-message.eml".to_string()
                 } else {
