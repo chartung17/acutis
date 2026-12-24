@@ -159,7 +159,7 @@ pub async fn attach_from_message(
     let raw = state.sync()?.fetch_raw(message_id).await?;
     let db = state.db.clone();
     blocking(move || {
-        let files = mime::attached_files(&raw);
+        let files = mime::attached_files(&raw)?;
         draft_files::add_forwarded(&mut *db.conn()?, draft_id, message_id, &files)
     })
     .await

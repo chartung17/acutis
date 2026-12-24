@@ -264,4 +264,6 @@ jobs:
             exit 1
           fi
           notes='Download the installer for your computer below, or from the [website](https://chartung17.github.io/acutis/#download), which also explains how to open it the first time.'
-          gh release create "$TAG" --draft --verify-tag --title "Acutis Mail ${TAG#v}" --notes "$notes" ./*
+          # Gets its name once it has every file, so that nobody publishes it before.
+          gh release create "$TAG" --draft --verify-tag --title "Incomplete, delete this" --notes "$notes" ./*
+          gh release edit "$TAG" --title "Acutis Mail ${TAG#v}"

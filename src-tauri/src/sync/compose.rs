@@ -441,7 +441,7 @@ mod tests {
             assert_eq!(parsed.body_text.trim_end(), "Grüße\n\n**bold** & <b>");
             let html = parsed.body_html.unwrap();
             assert!(html.contains("<strong>bold</strong> &amp; &lt;b&gt;"), "{html}");
-            let files = attached_files(&raw);
+            let files = attached_files(&raw).unwrap();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].filename, "résumé.pdf");
             assert_eq!(files[0].data, [0, 159, 146, 150]);

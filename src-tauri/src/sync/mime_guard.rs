@@ -274,6 +274,7 @@ mod tests {
             for name in ["Content-Type", "content-TYPE ", "Con tent\t-Type", ":Content-Type"] {
                 let raw = nested(200_000, name);
                 assert!(prepare(raw.as_bytes()).is_too_complex, "{name}");
+                assert!(attached_files(raw.as_bytes()).is_err());
                 let m = parse_message(raw.as_bytes(), None);
                 assert_eq!((m.subject.as_str(), m.from_addr.as_str()), ("hi", "a@example.com"));
                 assert!(m.body_text.contains("too complex"), "{}", m.body_text);
@@ -303,7 +304,7 @@ mod tests {
                 assert_eq!(m.body_text.trim(), "hi");
                 assert_eq!(m.attachments[0].filename, "message.eml");
                 assert_eq!(m.attachments[0].content_type, "message/rfc822");
-                let files = attached_files(raw.as_bytes());
+                let files = attached_files(raw.as_bytes()).unwrap();
                 assert_eq!(files.len(), 1);
                 assert_eq!(files[0].data, inner.as_bytes(), "{headers}");
                 assert_eq!(files[0].content_type, "message/rfc822");
@@ -339,7 +340,7 @@ mod tests {
              Content-Type: text/x-log; name=a.log\r\nContent-Disposition: attachment\r\n\r\n\
              {quoted}\r\n--b--\r\n"
         );
-        assert_eq!(attached_files(raw.as_bytes())[0].data, quoted.as_bytes());
+        assert_eq!(attached_files(raw.as_bytes()).unwrap()[0].data, quoted.as_bytes());
         assert_eq!(attachment_bytes(raw.as_bytes(), 0).unwrap(), quoted.as_bytes());
     }
 

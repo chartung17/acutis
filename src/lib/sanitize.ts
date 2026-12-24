@@ -39,7 +39,7 @@ function normalizeHost(host: string): string {
 
 /** Characters that take up no space, which could split up a domain unnoticed. */
 const INVISIBLE =
-  /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/g;
+  /[\0-\u0008\u000b\u000e-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff]/g;
 /** What ends a word in link text, besides spaces. */
 const SEPARATORS = /[\s<>()[\]{}"'“”‘’«»„|,;!*…→›–—]+/;
 /** The ends of file names and the like, which aren't top-level domains. */

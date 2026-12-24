@@ -318,18 +318,20 @@ fn draft_file(
     }
 }
 
-/// Returns every file attached to a message, with its contents. Inline images are left out.
-pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
+/// Returns every file attached to a message, with its contents. Inline images are left out. Fails
+/// if the message can't be read, as its files would then go missing unnoticed.
+pub fn attached_files(raw: &[u8]) -> AppResult<Vec<DraftFile>> {
     let mail = prepare(raw);
-    let Some(msg) = mail.parse() else {
-        return Vec::new();
-    };
-    attachments(&mail, &msg)
+    let msg = mail.parse().filter(|_| !mail.is_too_complex).ok_or_else(|| {
+        AppError::InvalidInput("The files of this message can't be read".to_string())
+    })?;
+    let files = attachments(&mail, &msg)
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
         .map(|(info, part)| draft_file(&mail, &msg, info, part))
-        .collect()
+        .collect();
+    Ok(files)
 }
 
 /// Returns the decoded bytes of the attachment at `part_index`.
@@ -526,7 +528,7 @@ mod tests {
             part("quoted-printable", b"caf=E9;1\r\nx"),
             part("base64", b"Y2Fm6TsxDQp4"),
         ] {
-            let files = attached_files(&raw);
+            let files = attached_files(&raw).unwrap();
             assert_eq!(files[0].data, b"caf\xe9;1\r\nx");
             assert_eq!(files[0].content_type, "text/csv; charset=iso-8859-1");
             assert_eq!(attachment_bytes(&raw, 0).unwrap(), b"caf\xe9;1\r\nx");

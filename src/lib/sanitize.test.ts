@@ -120,6 +120,11 @@ describe("buildSanitizedEmailSrcDoc", () => {
     ]) {
       expect(claimOf(text), text).toBe("paypal.com");
     }
+    for (const control of ["\u0001", "\u000b", "\u001f", "\u007f", "\u0085"]) {
+      expect(claimOf(`https://paypal.com${control}`)).toBe("paypal.com");
+      expect(claimOf(`pay${control}pal.com`)).toBe("paypal.com");
+    }
+    expect(claimOf("paypal.com\tis here")).toBe("paypal.com");
     expect(claimOf("https://intranet/login")).toBe("intranet");
     expect(claimOf("https://192.0.2.1/x")).toBe("192.0.2.1");
     expect(claimOf("pаypal.com")).toBe("xn--pypal-4ve.com");
