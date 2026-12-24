@@ -821,15 +821,33 @@ fn resolve_thread(
         Some(oldest) => format!("ref:{oldest}"),
         None => own.clone(),
     });
-    // The first message with this ID has already moved them. Another could be forged to bring
-    // conversations together.
-    let is_first = match &p.message_id {
-        Some(mid) => !stmt.exists(params![account_id, mid])?,
-        None => true,
-    };
-    if !may_move || !is_first {
-        return Ok(thread);
+    if let Some(mid) = p.message_id.as_ref().filter(|_| may_move) {
+        join_replies(tx, account_id, id, mid, &thread)?;
     }
+    Ok(thread)
+}
+
+/// Moves replies that arrived before the message they answer to its conversation.
+fn join_replies(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    id: i64,
+    message_id: &str,
+    thread: &str,
+) -> AppResult<()> {
+    // The first message with this ID has already moved them. Another could be forged to bring
+    // conversations together. Those in Spam haven't moved any.
+    let is_first = !tx
+        .prepare_cached(
+            "SELECT 1 FROM messages
+             WHERE account_id = ?1 AND message_id_header = ?2 AND id <> ?3
+               AND folder_id NOT IN (SELECT id FROM folders WHERE role = 'spam')",
+        )?
+        .exists(params![account_id, message_id, id])?;
+    if !is_first {
+        return Ok(());
+    }
+    let own = format!("ref:{message_id}");
     if thread != own {
         tx.prepare_cached(
             "UPDATE messages SET thread_id = ?3 WHERE account_id = ?1 AND thread_id = ?2",
@@ -837,15 +855,32 @@ fn resolve_thread(
         .execute(params![account_id, own, thread])?;
     }
     // Replies that arrived earlier may know ancestors this message doesn't mention.
-    if let Some(mid) = &p.message_id {
-        tx.prepare_cached(
-            "UPDATE messages SET thread_id = ?3
-             WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
-                (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+    tx.prepare_cached(
+        "UPDATE messages SET thread_id = ?3
+         WHERE account_id = ?1 AND thread_id <> ?3 AND thread_id IN
+            (SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2)",
+    )?
+    .execute(params![account_id, message_id, thread])?;
+    Ok(())
+}
+
+/// Joins the conversations that weren't when this message arrived in Spam. Call it before moving
+/// the message, once the user has decided that it isn't spam.
+pub fn leave_spam(tx: &Transaction<'_>, id: i64) -> AppResult<()> {
+    let found: Option<(i64, String, String)> = tx
+        .prepare_cached(
+            "SELECT account_id, message_id_header, thread_id FROM messages
+             WHERE id = ?1 AND message_id_header IS NOT NULL AND thread_id NOT LIKE 'gm-%'
+               AND folder_id IN (SELECT id FROM folders WHERE role = 'spam')",
         )?
-        .execute(params![account_id, mid, thread])?;
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    match found {
+        Some((account_id, message_id, thread)) => {
+            join_replies(tx, account_id, id, &message_id, &thread)
+        }
+        None => Ok(()),
     }
-    Ok(thread)
 }
 
 /// Replaces a partially downloaded message's content with the complete version.
@@ -1109,7 +1144,7 @@ pub(crate) mod tests {
     fn forged_messages_do_not_bring_conversations_together() {
         let (_dir, db, account_id, _) = setup();
         let mut conn = db.conn().unwrap();
-        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam")];
+        let plans = [plan("INBOX", "inbox"), plan("Junk", "spam"), plan("Archive", "archive")];
         reconcile_folders(&mut conn, account_id, &plans).unwrap();
         let (inbox, junk) = (folder_by_path(&conn, "INBOX"), folder_by_path(&conn, "Junk"));
         let real = [
@@ -1127,6 +1162,12 @@ pub(crate) mod tests {
         let forged = message(1, "<x>", &["<a>"], Some("<a>"));
         insert_messages(&mut conn, account_id, junk, &[forged]).unwrap();
         assert_eq!(thread_count(&conn), 3);
+
+        // Unless the user takes it out of Spam: then <d> belongs to <a> too.
+        let sql = "SELECT id FROM messages WHERE folder_id = ?1";
+        let id: i64 = conn.query_row(sql, [junk], |r| r.get(0)).unwrap();
+        queries::archive_messages(&mut conn, &[id]).unwrap();
+        assert_eq!(thread_count(&conn), 2);
     }
 
     #[test]

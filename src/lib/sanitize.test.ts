@@ -111,10 +111,16 @@ describe("buildSanitizedEmailSrcDoc", () => {
       "paypal．com",
       "evil.example or paypal.com",
       "https://evil.example@paypal.com/",
+      "https://paypal.com/?next=https://evil.example",
+      "https://paypal\u3002com/",
+      "paypal\u3002com",
+      "こちら\u3002paypal.com",
+      "paypal.com:https://evil.example",
       "HTTPS:\\\\paypal.com",
     ]) {
       expect(claimOf(text), text).toBe("paypal.com");
     }
+    expect(claimOf("https://intranet/login")).toBe("intranet");
     expect(claimOf("https://192.0.2.1/x")).toBe("192.0.2.1");
     expect(claimOf("pаypal.com")).toBe("xn--pypal-4ve.com");
   });
@@ -124,6 +130,9 @@ describe("buildSanitizedEmailSrcDoc", () => {
       "evil.example",
       "https://www.evil.example/a?next=paypal.com",
       "login.evil.example",
+      "evil.example/?next=https://paypal.com",
+      "こちら\u3002クリック",
+      "https://",
       "Read report.pdf (1.5 MB), e.g. page 2...",
       "Unsubscribe you@mail.example",
     ]) {
@@ -142,6 +151,13 @@ describe("buildSanitizedEmailSrcDoc", () => {
     );
     expect(claimOf("Help@bank.example", "mailto:help@bank.example?subject=x")).toBeNull();
     expect(claimOf("Write to us", evil)).toBeNull();
+    expect(claimOf("a@www.bank.example", "mailto:a@www.bank.example")).toBeNull();
+    expect(claimOf("a@bank.example", "mailto:a@www.bank.example")).toBe("a@bank.example");
+    expect(claimOf("a@bücher.example", "mailto:a@xn--bcher-kva.example")).toBeNull();
+    expect(claimOf("a@bücher.example", "mailto:a@b%C3%BCcher.example")).toBeNull();
+    expect(claimOf("a@bank.example", "mailto:a@bank.example?b%63c=evil@evil.example")).toBe(
+      "a@bank.example"
+    );
   });
 
   it("handles hostile styles and links quickly", () => {

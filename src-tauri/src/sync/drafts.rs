@@ -147,10 +147,9 @@ pub async fn pull(
             let added = blocking(move || {
                 let mut conn = db.conn()?;
                 let imported = match body {
-                    Some((body, date)) => {
-                        let parsed = mime::parse_draft(&body, date);
+                    Some((body, date)) => mime::parse_draft(&body, date).and_then(|parsed| {
                         draft_sync::import(&mut conn, account_id, folder_id, uid, &parsed)
-                    }
+                    }),
                     None => Err(AppError::InvalidInput("it is too large".to_string())),
                 };
                 match imported {

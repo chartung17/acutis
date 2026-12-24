@@ -20,8 +20,10 @@ const HEADERS_ONLY: usize = 64 * 1024;
 
 const TYPE: &[u8] = b"message";
 /// What the type of encoded attached messages is replaced with, so that they are left unopened
-/// like any other file. Has the same length, to keep positions in the mail the same.
-const UNOPENED_TYPE: &[u8] = b"x-email";
+/// like any other file. Two hexadecimal digits follow, which tell what letters were capitals, so
+/// that it can be undone where it isn't a type but text. Has the same length as the original, to
+/// keep positions in the mail the same.
+const UNOPENED_TYPE: &[u8] = b"x-mai";
 
 /// Mail that is safe to parse.
 pub struct Prepared<'a> {
@@ -39,13 +41,60 @@ impl Prepared<'_> {
             parser.parse(self.raw.as_ref())
         }
     }
+
+    /// Undoes the replacements in something that was read from the mail.
+    pub fn restore(&self, mut content: Vec<u8>) -> Vec<u8> {
+        if matches!(self.raw, Cow::Owned(_)) {
+            restore(&mut content);
+        }
+        content
+    }
+
+    pub fn restore_text(&self, text: String) -> String {
+        match self.raw {
+            // Only replaces ASCII characters by others.
+            Cow::Owned(_) => String::from_utf8(self.restore(text.into_bytes())).unwrap_or_default(),
+            Cow::Borrowed(_) => text,
+        }
+    }
 }
 
-/// The type of a file as it was sent, undoing the replacement made here.
+fn unopened_type(original: &[u8]) -> Vec<u8> {
+    let capitals = original
+        .iter()
+        .fold(0u8, |bits, b| bits << 1 | u8::from(b.is_ascii_uppercase()));
+    [UNOPENED_TYPE, format!("{capitals:02x}").as_bytes()].concat()
+}
+
+fn restore(content: &mut [u8]) {
+    let mut at = 0;
+    while at + TYPE.len() <= content.len() {
+        let found = &mut content[at..at + TYPE.len()];
+        let capitals = found
+            .strip_prefix(UNOPENED_TYPE)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        let Some(capitals) = capitals else {
+            at += 1;
+            continue;
+        };
+        for (i, (to, from)) in found.iter_mut().zip(TYPE).enumerate() {
+            let is_capital = capitals >> (TYPE.len() - 1 - i) & 1 == 1;
+            *to = if is_capital { from.to_ascii_uppercase() } else { *from };
+        }
+        at += TYPE.len();
+    }
+}
+
+/// The type of a file as it was sent, in lowercase.
 pub fn original_type(content_type: String) -> String {
-    match content_type.strip_prefix("x-email/") {
-        Some(subtype) => format!("message/{subtype}"),
-        None => content_type,
+    match content_type.split_once('/') {
+        Some((unopened, subtype))
+            if unopened.len() == TYPE.len() && unopened.as_bytes().starts_with(UNOPENED_TYPE) =>
+        {
+            format!("message/{subtype}")
+        }
+        _ => content_type,
     }
 }
 
@@ -58,7 +107,8 @@ pub fn prepare(raw: &[u8]) -> Prepared<'_> {
         Some(encoded_messages) => {
             let mut changed = raw.to_vec();
             for at in encoded_messages {
-                changed[at..at + TYPE.len()].copy_from_slice(UNOPENED_TYPE);
+                let unopened = unopened_type(&raw[at..at + TYPE.len()]);
+                changed[at..at + TYPE.len()].copy_from_slice(&unopened);
             }
             Prepared {
                 raw: Cow::Owned(changed),
@@ -98,6 +148,8 @@ fn scan(raw: &[u8]) -> Option<Vec<usize>> {
         }
     };
 
+    // Where the last header value ended. Others can start in it, which shouldn't be searched again.
+    let mut value_end = 0;
     let mut line_start = 0;
     for (i, &byte) in raw.iter().enumerate() {
         match byte {
@@ -112,7 +164,7 @@ fn scan(raw: &[u8]) -> Option<Vec<usize>> {
                 let is_type = ends_with_name(&raw[..i], b"content-type");
                 let is_disposition = ends_with_name(&raw[..i], b"content-disposition");
                 if is_type || is_disposition {
-                    let value = header_value(raw, i + 1);
+                    let value = &raw[i + 1..end_of_value(raw, i + 1, &mut value_end)];
                     let length = value.len() as u64;
                     parameter_work = parameter_work.saturating_add(length * length);
                     if parameter_work > MAX_PARAMETER_WORK {
@@ -131,11 +183,9 @@ fn scan(raw: &[u8]) -> Option<Vec<usize>> {
                         }
                     }
                 } else if ends_with_name(&raw[..i], b"content-transfer-encoding") {
-                    let value = header_value(raw, i + 1).trim_ascii();
+                    let value = &raw[i + 1..end_of_value(raw, i + 1, &mut value_end)];
                     // Anything else might be decoded.
-                    block.is_encoded |= ![&b"7bit"[..], b"8bit", b"binary", b""]
-                        .iter()
-                        .any(|plain| value.eq_ignore_ascii_case(plain));
+                    block.is_encoded |= !is_plain_encoding(value);
                 }
             }
             _ => {}
@@ -161,15 +211,24 @@ fn ends_with_name(before: &[u8], name: &[u8]) -> bool {
     name.iter().rev().all(|expected| found.next().is_some_and(|b| b.eq_ignore_ascii_case(expected)))
 }
 
-/// The value starting at `from`, with its continuation lines.
-fn header_value(raw: &[u8], from: usize) -> &[u8] {
-    let rest = &raw[from..];
-    let end = rest
-        .iter()
-        .enumerate()
-        .find(|(i, b)| **b == b'\n' && !matches!(rest.get(i + 1), Some(b' ' | b'\t')))
-        .map_or(rest.len(), |(i, _)| i);
-    &rest[..end]
+/// Where the value starting at `from` ends, with its continuation lines. `last` is the previous
+/// result, which is the same for everything before it.
+fn end_of_value(raw: &[u8], from: usize, last: &mut usize) -> usize {
+    if from > *last {
+        *last = (from..raw.len())
+            .find(|&i| raw[i] == b'\n' && !matches!(raw.get(i + 1), Some(b' ' | b'\t')))
+            .unwrap_or(raw.len());
+    }
+    *last
+}
+
+fn is_plain_encoding(value: &[u8]) -> bool {
+    let value = value.trim_ascii_start();
+    // Looks only at the start, as the value can be long.
+    [&b"7bit"[..], b"8bit", b"binary", b""].iter().any(|plain| {
+        value.get(..plain.len()).is_some_and(|start| start.eq_ignore_ascii_case(plain))
+            && value[plain.len()..].iter().all(u8::is_ascii_whitespace)
+    })
 }
 
 /// Where a header value contains `word` other than as part of a longer word or file name.
@@ -189,7 +248,7 @@ fn tokens(value: &[u8], word: &[u8]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sync::mime::{attached_files, parse_message};
+    use crate::sync::mime::{attached_files, attachment_bytes, parse_draft, parse_message};
 
     const TOP: &str = "From: a@example.com\r\nSubject: hi\r\n";
 
@@ -262,6 +321,40 @@ mod tests {
         let prepared = prepare(raw.as_bytes());
         assert!(matches!(prepared.raw, Cow::Borrowed(_)));
         assert!(prepared.parse().unwrap().attachments().next().unwrap().is_message());
+    }
+
+    #[test]
+    fn quoted_headers_stay_as_they_were() {
+        let quoted = "Content-Type: MESSAGE/rfc822\nContent-Transfer-Encoding: base64\n";
+        let raw = format!("{TOP}Content-Type: text/plain\r\n\r\n{quoted}");
+        assert_eq!(parse_message(raw.as_bytes(), None).body_text, quoted);
+        assert_eq!(parse_draft(raw.as_bytes(), None).unwrap().body_text, quoted.trim_end());
+        let raw = format!(
+            "{TOP}Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhi\r\n--b\r\n\
+             Content-Type: text/x-log; name=a.log\r\nContent-Disposition: attachment\r\n\r\n\
+             {quoted}\r\n--b--\r\n"
+        );
+        assert_eq!(attached_files(raw.as_bytes())[0].data, quoted.as_bytes());
+        assert_eq!(attachment_bytes(raw.as_bytes(), 0).unwrap(), quoted.as_bytes());
+    }
+
+    #[test]
+    fn repeated_header_names_in_text_are_read_once() {
+        for text in [
+            "Content-Transfer-Encoding:".repeat(400_000),
+            "Content-Transfer-Encoding: ".repeat(200_000) + &" ".repeat(5_000_000),
+        ] {
+            let raw = format!("{TOP}\r\n{text}\r\n");
+            let started = std::time::Instant::now();
+            assert!(!prepare(raw.as_bytes()).is_too_complex);
+            assert!(started.elapsed().as_secs() < 20);
+        }
+    }
+
+    #[test]
+    fn drafts_that_are_too_complex_are_refused() {
+        let raw = format!("{TOP}\r\n{}", "Content-Type: message/rfc822\r\n".repeat(MAX_NESTED + 1));
+        assert!(parse_draft(raw.as_bytes(), None).is_err());
     }
 
     #[test]

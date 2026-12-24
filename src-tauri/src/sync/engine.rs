@@ -279,7 +279,7 @@ async fn sync_folder(
             _ => items.to_string(),
         };
         let (mut flags, mut labels) = (Vec::new(), Vec::new());
-        for m in conn.fetch_all(&query).await? {
+        for m in conn.fetch_many(local.into_iter().collect(), &query).await? {
             flags.extend(m.flags.map(|f| (m.uid, f)));
             labels.extend(m.gmail_labels.map(|l| (m.uid, l)));
         }
@@ -356,7 +356,12 @@ async fn download(
     let mut delivered: HashSet<u32> = HashSet::new();
 
     for (batch, partial) in batches(&sized) {
-        let fetched = fetch_batch(conn, &batch, partial).await?;
+        let mut fetched = fetch_batch(conn, &batch, partial).await?;
+        for m in fetched.iter_mut().filter(|m| m.size.is_none()) {
+            // Sorted by UID, highest first.
+            let at = sized.binary_search_by(|(uid, _)| m.uid.cmp(uid));
+            m.size = at.ok().map(|at| sized[at].1);
+        }
         delivered.extend(fetched.iter().filter(|m| m.body.is_some()).map(|m| m.uid));
         let db = db.clone();
         let count = batch.len();

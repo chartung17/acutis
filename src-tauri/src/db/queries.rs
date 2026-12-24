@@ -937,6 +937,7 @@ pub fn archive_messages(conn: &mut Connection, ids: &[i64]) -> AppResult<usize> 
                )",
         )?;
         for id in ids {
+            super::sync_store::leave_spam(&tx, *id)?;
             let changed = stmt.execute([id])?;
             if changed > 0 {
                 enqueue(&tx, *id, Change::Location)?;

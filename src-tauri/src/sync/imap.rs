@@ -51,6 +51,8 @@ pub struct Moved {
 }
 
 /// Most messages that one command moves or copies.
+/// Messages whose flags and labels are requested at once.
+const MANY: usize = 20_000;
 const MAX_MOVED: usize = 100_000;
 
 /// Expands a UID set, up to `max` UIDs.
@@ -454,9 +456,21 @@ impl ImapConnection {
         self.fetch(bytes, &uid_set(uids), items, |uid| wanted.contains(&uid)).await
     }
 
-    /// Fetches something small of every message.
-    pub async fn fetch_all(&mut self, items: &str) -> AppResult<Vec<FetchedMessage>> {
-        self.fetch(net::MAX_ANSWER, "1:*", items, |_| true).await
+    /// Fetches something small of these messages, of which there can be any number.
+    pub async fn fetch_many(
+        &mut self,
+        mut uids: Vec<u32>,
+        items: &str,
+    ) -> AppResult<Vec<FetchedMessage>> {
+        uids.sort_unstable();
+        let mut out = Vec::new();
+        // In parts, as the size of each answer is limited.
+        for part in uids.chunks(MANY) {
+            let set = format!("{}:{}", part[0], part[part.len() - 1]);
+            let is_wanted = |uid| part.binary_search(&uid).is_ok();
+            out.extend(self.fetch(net::MAX_ANSWER, &set, items, is_wanted).await?);
+        }
+        Ok(out)
     }
 
     async fn fetch(

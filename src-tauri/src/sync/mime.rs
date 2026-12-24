@@ -7,8 +7,9 @@ use mail_parser::{
 };
 
 use super::compose::{render_html, UPLOAD_HEADER};
-use super::mime_guard::{original_type, prepare};
+use super::mime_guard::{original_type, prepare, Prepared};
 use crate::db::draft_files::DraftFile;
+use crate::error::{AppError, AppResult};
 
 const SNIPPET_CHARS: usize = 140;
 const DAY: i64 = 86_400;
@@ -77,13 +78,14 @@ pub fn parse_message(raw: &[u8], internal_date: Option<i64>) -> ParsedMessage {
     let body_text = if mail.is_too_complex {
         TOO_COMPLEX.to_string()
     } else {
-        msg.body_text(0).map(|t| t.replace("\r\n", "\n")).unwrap_or_default()
+        let text = msg.body_text(0).map(|t| t.replace("\r\n", "\n")).unwrap_or_default();
+        mail.restore_text(text)
     };
     // mail-parser synthesizes HTML from plain text; only keep HTML the sender actually wrote.
     let body_html = msg
         .html_bodies()
         .find_map(|p| match &p.body {
-            PartType::Html(html) => Some(html.to_string()),
+            PartType::Html(html) => Some(mail.restore_text(html.to_string())),
             _ => None,
         });
 
@@ -124,15 +126,19 @@ pub struct ParsedDraft {
     pub loses_formatting: bool,
 }
 
-pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
+/// Fails if the draft can't be shown, as saving it would then lose what is in it.
+pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> AppResult<ParsedDraft> {
     let parsed = parse_message(raw, internal_date);
     let mail = prepare(raw);
+    if mail.is_too_complex {
+        return Err(AppError::InvalidInput("it is too complex".to_string()));
+    }
     let Some(msg) = mail.parse() else {
-        return ParsedDraft {
+        return Ok(ParsedDraft {
             subject: parsed.subject,
             date: parsed.date,
             ..ParsedDraft::default()
-        };
+        });
     };
     // Every part, as some apps put text after an attachment.
     let mut body_text = (0..msg.text_body_count())
@@ -140,21 +146,21 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         .map(|t| t.replace("\r\n", "\n"))
         .collect::<Vec<_>>()
         .join("\n");
+    body_text = mail.restore_text(body_text);
     // A message ends with a line break that isn't part of its text, unless a boundary follows.
     if msg.parts.len() == 1 && body_text.ends_with('\n') {
         body_text.pop();
     }
-    let loses_formatting = mail.is_too_complex
-        || parsed.body_html.is_some_and(|html| {
-            let ours = render_html(&body_text).unwrap_or_default();
-            html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
-        });
+    let loses_formatting = parsed.body_html.is_some_and(|html| {
+        let ours = render_html(&body_text).unwrap_or_default();
+        html.trim_end().replace("\r\n", "\n") != ours && has_formatting(&html)
+    });
     let files = attachments(&msg)
         .into_iter()
         .zip(msg.attachments())
-        .map(|(info, part)| draft_file(&msg, info, part))
+        .map(|(info, part)| draft_file(&mail, &msg, info, part))
         .collect();
-    ParsedDraft {
+    Ok(ParsedDraft {
         upload_id: upload_id(&msg),
         in_reply_to: parsed.in_reply_to,
         references: parsed.references,
@@ -166,7 +172,7 @@ pub fn parse_draft(raw: &[u8], internal_date: Option<i64>) -> ParsedDraft {
         date: parsed.date,
         files,
         loses_formatting,
-    }
+    })
 }
 
 /// The Message-ID of an upload from here, see `UPLOAD_HEADER`.
@@ -294,7 +300,12 @@ fn changes_look(declaration: &str) -> bool {
     !(PLAIN.contains(&property.as_str()) || is_spacing && is_zero)
 }
 
-fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>) -> DraftFile {
+fn draft_file(
+    mail: &Prepared<'_>,
+    msg: &Message<'_>,
+    info: ParsedAttachment,
+    part: &MessagePart<'_>,
+) -> DraftFile {
     let mut content_type = info.content_type;
     let charset = part.content_type().and_then(|ct| ct.attribute("charset"));
     if let Some(charset) = charset.filter(|c| part.is_text() && is_token(c)) {
@@ -303,7 +314,7 @@ fn draft_file(msg: &Message<'_>, info: ParsedAttachment, part: &MessagePart<'_>)
     DraftFile {
         filename: info.filename,
         content_type,
-        data: original_bytes(msg, part),
+        data: mail.restore(original_bytes(msg, part)),
     }
 }
 
@@ -317,7 +328,7 @@ pub fn attached_files(raw: &[u8]) -> Vec<DraftFile> {
         .into_iter()
         .zip(msg.attachments())
         .filter(|(info, _)| !info.is_inline)
-        .map(|(info, part)| draft_file(&msg, info, part))
+        .map(|(info, part)| draft_file(&mail, &msg, info, part))
         .collect()
 }
 
@@ -326,7 +337,7 @@ pub fn attachment_bytes(raw: &[u8], part_index: i64) -> Option<Vec<u8>> {
     let mail = prepare(raw);
     let msg = mail.parse()?;
     let part = msg.attachment(u32::try_from(part_index).ok()?)?;
-    Some(original_bytes(&msg, part))
+    Some(mail.restore(original_bytes(&msg, part)))
 }
 
 fn is_token(value: &str) -> bool {
@@ -524,13 +535,13 @@ mod tests {
 
     #[test]
     fn a_draft_from_another_app_keeps_its_files_and_warns_about_formatting() {
-        let d = parse_draft(MULTIPART.as_bytes(), None);
+        let d = parse_draft(MULTIPART.as_bytes(), None).unwrap();
         assert!(d.loses_formatting);
         assert_eq!(d.files.len(), parse_message(MULTIPART.as_bytes(), None).attachments.len());
 
         let html = |body: &str| {
             let raw = format!("Subject: x\r\nContent-Type: text/html\r\n\r\n{body}\r\n");
-            parse_draft(raw.as_bytes(), None)
+            parse_draft(raw.as_bytes(), None).unwrap()
         };
         let plain = html("<div dir=\"ltr\">hello<div><br></div><div>there</div></div>");
         assert!(!plain.loses_formatting);

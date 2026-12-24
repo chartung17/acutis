@@ -467,7 +467,7 @@ mod tests {
                 let count = files.len();
                 let id = "<x@example.com>";
                 let raw = build_draft("Me", "me@example.com", &d, files, None, id).unwrap();
-                let parsed = parse_draft(&raw, None);
+                let parsed = parse_draft(&raw, None).unwrap();
                 assert_eq!(parsed.body_text, body);
                 assert_eq!(parsed.to_addrs, "Jo Ünal <jo@example.com>");
                 assert_eq!(parsed.cc_addrs, "");

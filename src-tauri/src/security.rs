@@ -240,10 +240,14 @@ fn safe_mailto(url: &Url) -> String {
         .unwrap_or_default()
         .split('&')
         .filter_map(|field| field.split_once('='))
-        .filter(|(name, _)| {
-            ["to", "cc", "bcc", "subject", "body"].iter().any(|n| name.eq_ignore_ascii_case(n))
+        .filter_map(|(name, value)| {
+            // The name can be encoded too.
+            let decoded = Url::parse(&format!("mailto:?{name}")).ok()?;
+            let (name, _) = decoded.query_pairs().next()?;
+            let allowed = ["to", "cc", "bcc", "subject", "body"];
+            let name = allowed.into_iter().find(|n| name.eq_ignore_ascii_case(n))?;
+            Some(format!("{name}={}", encode(value)))
         })
-        .map(|(name, value)| format!("{name}={}", encode(value)))
         .collect();
     let separator = if fields.is_empty() { "" } else { "?" };
     format!("mailto:{}{separator}{}", encode(url.path()), fields.join("&"))
@@ -349,9 +353,10 @@ mod tests {
             ("mailto:?to=a@example.com", "mailto:?to=a@example.com"),
             (
                 "MAILTO:a@example.com,b+c@example.com?Subject=Hi%20you&attach=/etc/passwd&body=1%262",
-                "mailto:a@example.com,b+c@example.com?Subject=Hi%20you&body=1%262",
+                "mailto:a@example.com,b+c@example.com?subject=Hi%20you&body=1%262",
             ),
             ("mailto:a@example.com?%61ttach=x&attachment=y&amp;attach=z&x", "mailto:a@example.com"),
+            ("mailto:a?sub%6Aect=b&B%43C=c", "mailto:a?subject=b&bcc=c"),
             ("mailto:a?subject=b?attach=c", "mailto:a?subject=b%3Fattach=c"),
             ("mailto:a\" --attach \"x", "mailto:a%22%20--attach%20%22x"),
         ] {

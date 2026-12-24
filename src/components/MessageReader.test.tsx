@@ -223,6 +223,7 @@ describe("MessageReader", () => {
     expect(await screen.findByText(/Connection problem/)).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: "Download the rest" }));
     expect(await screen.findByText("All of it")).toBeInTheDocument();
+    expect(screen.queryByText(/Connection problem/)).not.toBeInTheDocument();
     expect(complete).toHaveBeenLastCalledWith(8);
   });
 

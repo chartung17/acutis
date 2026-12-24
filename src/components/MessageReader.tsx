@@ -289,6 +289,8 @@ export function MessageReader({
 
   const [completingIds, setCompletingIds] = useState<Set<number>>(new Set());
   const [notice, setNotice] = useState<{
+    /** The message whose download this is about. */
+    downloadId?: number;
     text: string;
     isError: boolean;
   } | null>(null);
@@ -345,6 +347,7 @@ export function MessageReader({
         .loadFullMessage(id)
         .then((full) => {
           if (cancelled) return;
+          setNotice((prev) => (prev?.downloadId === id ? null : prev));
           setMessages((prev) =>
             prev.map((m) => (m.id === full.id ? withContentOf(m, full) : m))
           );
@@ -352,6 +355,7 @@ export function MessageReader({
         .catch((err) => {
           if (cancelled) return;
           setNotice({
+            downloadId: id,
             text: `Couldn't download the rest of this message: ${String(err)}`,
             isError: true,
           });

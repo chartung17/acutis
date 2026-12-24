@@ -81,12 +81,18 @@ function linkText(link: Element, withHidden: boolean): string {
 }
 
 /** The host in the form browsers use, so that different spellings are the same. */
-function parseHost(host: string): string | null {
+function canonicalHost(host: string): string | null {
   try {
-    return normalizeHost(new URL(`http://${host}`).hostname);
+    return new URL(`http://${host}`).hostname.toLowerCase();
   } catch {
     return null;
   }
+}
+
+function canonicalAddress(address: string): string {
+  const at = address.lastIndexOf("@");
+  const host = canonicalHost(address.slice(at + 1));
+  return `${address.slice(0, at + 1)}${host ?? address.slice(at + 1)}`.toLowerCase();
 }
 
 interface Claims {
@@ -96,12 +102,37 @@ interface Claims {
 
 /** Collects every domain and email address in link text, wherever they are in it. */
 function readClaims(text: string, claims: Claims) {
-  for (const raw of text.split(SEPARATORS)) {
-    const word = raw.replace(/^[^\p{L}\p{N}]+/u, "").slice(0, 2000);
+  // Browsers accept "。" as a dot. Between other scripts it more likely ends a sentence.
+  const dotted = text.replace(/([a-z0-9-])\u3002(?=[a-z0-9])/gi, "$1.");
+  for (const raw of dotted.split(SEPARATORS)) {
+    const word = raw.slice(0, 2000);
+    const start = word.search(/https?:/i);
+    if (start < 0) {
+      readBareClaims(word, claims);
+    } else if (!readBareClaims(word.slice(0, start), claims)) {
+      // Not if it follows a domain: then it's only part of that address.
+      readUrlClaim(word.slice(start).replace(/^https?:[\\/]*/i, ""), claims);
+    }
+  }
+}
+
+/** Reads the host of a URL. As it was marked as one, the host can be anything. */
+function readUrlClaim(rest: string, claims: Claims) {
+  const authority = rest.replace(/\u3002(?=[a-z0-9])/gi, ".").split(/[/\\?#]/, 1)[0];
+  const domain = authority
+    .slice(authority.lastIndexOf("@") + 1)
+    .replace(/[^\p{L}\p{N}]+$/u, "");
+  const host = domain && canonicalHost(domain);
+  if (host) claims.hosts.add(normalizeHost(host));
+}
+
+/** Reads domains and addresses without "https:". Returns whether there are any. */
+function readBareClaims(text: string, claims: Claims): boolean {
+  let isFound = false;
+  for (const raw of text.split("\u3002")) {
+    const word = raw.replace(/^[^\p{L}\p{N}]+/u, "");
     if (!word.includes(".")) continue;
-    const scheme = word.match(/^(?:.*?[^a-z])?https?:[\\/]*/i);
-    const rest = scheme ? word.slice(scheme[0].length) : word;
-    const authority = rest.match(/^[\p{L}\p{M}\p{N}_.:@%+-]*/u)?.[0] ?? "";
+    const authority = word.match(/^[\p{L}\p{M}\p{N}_.:@%+-]*/u)?.[0] ?? "";
     const at = authority.lastIndexOf("@");
     const domain = authority
       .slice(at + 1)
@@ -114,18 +145,18 @@ function readClaims(text: string, claims: Claims) {
       labels.length > 1 &&
       labels.every((l) => /^[\p{L}\p{M}\p{N}_-]+$/u.test(l)) &&
       /^(?:[\p{L}\p{M}]{2,}|xn--[a-z0-9-]+)$/u.test(last) &&
-      !(NOT_DOMAINS.has(last) && !scheme && at < 0);
-    const isIp = Boolean(scheme) && /^\d+(?:\.\d+){3}$/.test(domain);
-    if (!isDomain && !isIp) continue;
-    const host = parseHost(domain);
+      !(NOT_DOMAINS.has(last) && at < 0);
+    const host = isDomain ? canonicalHost(domain) : null;
     if (!host) continue;
-    if (at > 0 && !scheme) {
+    isFound = true;
+    if (at > 0) {
       const name = authority.slice(0, at).replace(/^mailto:/i, "");
       claims.addresses.add(`${name.toLowerCase()}@${host}`);
     } else {
-      claims.hosts.add(host);
+      claims.hosts.add(normalizeHost(host));
     }
   }
+  return isFound;
 }
 
 /** Whether both belong together: the same or one within the other, such as `login.example.com`. */
@@ -146,12 +177,14 @@ function mailRecipients(url: URL): string[] {
   const fields = url.search
     .slice(1)
     .split("&")
-    .filter((f) => /^(?:to|cc|bcc)=/i.test(f))
-    .map((f) => f.slice(f.indexOf("=") + 1));
+    .map((f) => f.split(/=(.*)/s, 2))
+    .filter(([name]) => /^(?:to|cc|bcc)$/i.test(decode(name)))
+    .map(([, value]) => value ?? "");
   return [url.pathname, ...fields]
     .flatMap((list) => decode(list).split(/[,;]/))
-    .map((address) => address.trim().toLowerCase())
-    .filter(Boolean);
+    .map((address) => address.trim())
+    .filter(Boolean)
+    .map(canonicalAddress);
 }
 
 /**
@@ -165,8 +198,8 @@ function findFalseClaim(link: Element, url: URL): string | null {
   readClaims(linkText(link, true), claims);
   if (url.protocol === "mailto:") {
     const recipients = mailRecipients(url);
-    const hosts = recipients.map(
-      (r) => parseHost(r.slice(r.lastIndexOf("@") + 1)) ?? r
+    const hosts = recipients.map((r) =>
+      normalizeHost(r.slice(r.lastIndexOf("@") + 1))
     );
     // With an address as text, nobody else should get the message.
     if (
